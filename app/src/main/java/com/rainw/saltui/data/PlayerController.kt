@@ -374,7 +374,7 @@ class PlayerController(private val context: Context) {
                     runCatching { OnlineMusic.mediaSource(raw, "high") }.getOrNull()
                 }
                 val lyricTask = async {
-                    runCatching { OnlineMusic.lyric(raw) }.getOrNull()
+                    runCatching { OnlineMusic.lyric(raw, OnlinePrefs.lyricSource(context)) }.getOrNull()
                 }
                 sourceTask.await() to lyricTask.await()
             }

@@ -74,7 +74,9 @@ object OnlineDownloader {
                 val cover = loadCover(song.artworkUrl)
                 // 顺带取一次歌词，和内嵌标签一起写进去（原文 + 译文，同时间点两行）
                 val lyrics = song.remoteJson?.let { raw ->
-                    runCatching { OnlineMusic.lyric(raw)?.merged() }.getOrNull()
+                    runCatching {
+                        OnlineMusic.lyric(raw, OnlinePrefs.lyricSource(context))?.merged()
+                    }.getOrNull()
                 }
                 AudioTagWriter.apply(cacheFile, song, cover, lyrics)
             }

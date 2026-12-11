@@ -127,9 +127,9 @@ object OnlineMusic {
         return data.optString("url").takeIf { it.startsWith("http") }
     }
 
-    /** 取歌词：原文 + 译文 */
-    fun lyric(rawJson: String): OnlineLyric? {
-        val args = JSONArray().put(JSONObject(rawJson)).toString()
+    /** 取歌词：原文 + 译文；lyricSource 为「歌词优先源」（auto 表示跟歌曲原平台） */
+    fun lyric(rawJson: String, lyricSource: String = "auto"): OnlineLyric? {
+        val args = JSONArray().put(JSONObject(rawJson).put("lyricSource", lyricSource)).toString()
         val result = call("getLyric", args)
         if (!result.optBoolean("ok")) return null
         val data = result.optJSONObject("data") ?: return null
@@ -311,6 +311,24 @@ object OnlinePrefs {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_PLATFORM, source)
+            .apply()
+    }
+
+    // 换 key 让老版本存的 "auto" 失效：默认统一改成网易云，避免「自动」跨源拿到逐句拆分的词
+    private const val KEY_LYRIC_SOURCE = "lyric_source_v2"
+    private const val LYRIC_DEFAULT = "wy"
+
+    /** 歌词优先源：auto / wy / kw / tx / kg */
+    fun lyricSource(context: Context): String {
+        val value = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_LYRIC_SOURCE, LYRIC_DEFAULT)
+        return value?.takeIf { it.isNotBlank() } ?: LYRIC_DEFAULT
+    }
+
+    fun setLyricSource(context: Context, source: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LYRIC_SOURCE, source)
             .apply()
     }
 }

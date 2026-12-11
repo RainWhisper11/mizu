@@ -24,8 +24,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,6 +48,7 @@ import com.moriafly.salt.ui.UnstableSaltUiApi
 import com.rainw.saltui.data.LibraryState
 import com.rainw.saltui.data.LyricOverlaySettings
 import com.rainw.saltui.data.MediaFolderStore
+import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.data.UpdateManager
 import kotlinx.coroutines.launch
 
@@ -107,6 +110,20 @@ fun SettingsPage(
         if (library.songs.isEmpty() && !library.loading) library.reload()
     }
 
+    var lyricSource by remember { mutableStateOf(OnlinePrefs.lyricSource(context)) }
+    var lyricSourceOpen by remember { mutableStateOf(false) }
+    if (lyricSourceOpen) {
+        LyricSourceDialog(
+            current = lyricSource,
+            onPick = { value ->
+                lyricSource = value
+                OnlinePrefs.setLyricSource(context, value)
+                lyricSourceOpen = false
+            },
+            onDismiss = { lyricSourceOpen = false }
+        )
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 24.dp)
@@ -154,6 +171,14 @@ fun SettingsPage(
                 onClick = { onOpenSubPage(SettingsSub.LyricStyle) },
                 text = "歌词样式",
                 sub = "字号、行距、按压动画",
+                arrowType = ItemArrowType.Arrow
+            )
+        }
+        item {
+            Item(
+                onClick = { lyricSourceOpen = true },
+                text = "联网歌词优先源",
+                sub = lyricSourceLabel(lyricSource),
                 arrowType = ItemArrowType.Arrow
             )
         }
@@ -318,6 +343,71 @@ internal fun ConfirmDialog(
                             onClick = onConfirm
                         )
                         .padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+        }
+    }
+}
+
+/** 歌词优先源的显示名 */
+private fun lyricSourceLabel(value: String): String = when (value) {
+    "wy" -> "网易云"
+    "kw" -> "酷我"
+    "tx" -> "QQ音乐"
+    "kg" -> "酷狗"
+    else -> "自动（跟歌曲原平台）"
+}
+
+/** 歌词优先源选择弹窗 */
+@Composable
+private fun LyricSourceDialog(
+    current: String,
+    onPick: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val options = listOf(
+        "auto" to "自动（跟歌曲原平台）",
+        "wy" to "网易云",
+        "kw" to "酷我",
+        "tx" to "QQ音乐",
+        "kg" to "酷狗"
+    )
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(SaltTheme.colors.popup)
+                .padding(vertical = 12.dp)
+        ) {
+            Text(
+                text = "联网歌词优先源",
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "联网播放时只从这个平台找同一首歌的歌词；「自动」跟歌曲原来的平台取词。",
+                modifier = Modifier.padding(horizontal = 20.dp),
+                color = SaltTheme.colors.subText,
+                fontSize = 13.sp
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            options.forEach { (value, label) ->
+                val picked = value == current
+                Text(
+                    text = if (picked) "$label（当前）" else label,
+                    color = if (picked) SaltTheme.colors.highlight else SaltTheme.colors.text,
+                    fontSize = 15.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { onPick(value) }
+                        )
+                        .padding(horizontal = 20.dp, vertical = 12.dp)
                 )
             }
         }

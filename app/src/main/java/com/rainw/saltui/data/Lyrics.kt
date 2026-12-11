@@ -80,14 +80,43 @@ object LyricsParser {
             grouped.getOrPut(raw2.time) { ArrayList() } += raw2.text
         }
         val lines = grouped.map { (time, texts) ->
+            // 有的源把译文排在原文前面，同一时间点会出现「中文在前、日文/英文在后」，这里纠正回原文在前
+            val ordered = if (texts.size > 1 && translationFirst(texts)) {
+                texts.drop(1) + texts.first()
+            } else {
+                texts
+            }
             LyricLine(
                 timeMs = time,
-                text = texts.first(),
-                translation = texts.drop(1).takeIf { it.isNotEmpty() }?.joinToString(" ")
+                text = ordered.first(),
+                translation = ordered.drop(1).takeIf { it.isNotEmpty() }?.joinToString(" ")
             )
         }
         if (lines.isEmpty()) return null
         return Lyrics(lines = lines, synced = true, credit = credit)
+    }
+
+    private val KANA = '\u3040'..'\u30FF'
+    private val HAN = '\u4E00'..'\u9FFF'
+
+    private fun isLatin(c: Char) = c in 'a'..'z' || c in 'A'..'Z'
+
+    /**
+     * 判断同一时间点上是否译文在前：
+     * 首行是纯中文（不含假名、拉丁字母），而后面的行里有假名或成句的拉丁字母，说明首行是译文。
+     */
+    private fun translationFirst(texts: List<String>): Boolean {
+        val first = texts.first()
+        if (first.any { it in KANA }) return false
+        if (!first.any { it in HAN }) return false
+        if (first.any { isLatin(it) }) return false
+        return texts.drop(1).any { line ->
+            line.any { it in KANA } || run {
+                val letters = line.count { isLatin(it) }
+                val visible = line.count { !it.isWhitespace() }
+                visible > 0 && letters >= visible * 0.6
+            }
+        }
     }
 
     private fun timeOf(match: MatchResult): Long {

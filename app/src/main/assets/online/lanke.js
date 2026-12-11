@@ -2011,6 +2011,79 @@ function lxFindTimed(item, skipSource, budget) {
 	return tryKey();
 }
 
+// 只搜某一个平台（歌词优先源用）
+function lxSearchOne(source, keyword) {
+	if (source === 'wy') return searchNetease(keyword, 1);
+	if (source === 'kw') return searchKuwo(keyword, 1);
+	if (source === 'tx') return searchQQ(keyword, 1);
+	if (source === 'kg') return searchKugou(keyword, 1);
+	return Promise.resolve({ list: [] });
+}
+
+// 把规整后的词转成 MusicFree 的歌词契约
+function lxContract(res, item) {
+	if (!res || !res.raw) return null;
+	var raw = res.raw;
+	if (!res.timed) {
+		var syn = lxSynthesizeTimed(raw, lxDurSec(item));
+		if (syn) raw = syn;
+	}
+	return res.translation ? { rawLrc: raw, translation: res.translation } : { rawLrc: raw };
+}
+
+// 歌词优先源：只在该平台里按「歌名 / 歌手 / 时长」找同一首取词，找不到就交回默认链路
+function lxPreferLyric(item, pref) {
+	var keys = lxSearchKeys(item);
+	var tried = {};
+	var i = 0;
+
+	function tryKey() {
+		if (i >= keys.length) return Promise.resolve(null);
+		var keyword = keys[i++];
+		return lxRace(lxSearchOne(pref, keyword), 5000, { list: [] }).then(function (r) {
+			var list = (r && r.list) || [];
+			var scored = [];
+			for (var j = 0; j < list.length; j++) {
+				var m = lxScoreItem(item, list[j]);
+				if (!lxAcceptCandidate(m)) continue;
+				scored.push({ item: list[j], score: m.score, diff: m.diff });
+			}
+			scored.sort(function (a, b) {
+				if (Math.abs(b.score - a.score) > 0.02) return b.score - a.score;
+				return a.diff - b.diff;
+			});
+			var top = [];
+			for (var k = 0; k < scored.length && top.length < 3; k++) {
+				var cand = scored[k].item;
+				var cid = String(cand.id || '');
+				if (tried[cid]) continue;
+				tried[cid] = true;
+				top.push(cand);
+			}
+			if (!top.length) return tryKey();
+			var tasks = [];
+			for (var q = 0; q < top.length; q++) {
+				(function (cand2) {
+					var info = parseItemId(cand2);
+					tasks.push(lxFetchBySource(pref, info.id, cand2).then(lxWrap, function () { return null; }));
+				})(top[q]);
+			}
+			return Promise.all(tasks).then(function (results) {
+				var plain = null;
+				for (var r2 = 0; r2 < results.length; r2++) {
+					var res = results[r2];
+					if (!res || !res.raw) continue;
+					if (res.timed) return lxContract(res, item);
+					if (!plain) plain = res;
+				}
+				if (plain) return lxContract(plain, item);
+				return tryKey();
+			});
+		});
+	}
+	return tryKey();
+}
+
 
 // ==================== 合并「碳酸歌词」「歌词网」：汽水音乐 + followlyrics 兜底 ====================
 // 汽水音乐（碳酸歌词里的主源）：搜索 → item_id → custom/contents 里拿 lyric_info.lyric_text（本身就是 LRC）
@@ -2238,14 +2311,27 @@ function getLyric(musicItem) {
 		}, function () { return null; });
 	}
 
-	var cacheKey = idKey + '|' + qsNorm(musicItem.title || '');
+	var pref = String((musicItem && musicItem.lyricSource) || 'auto');
+	// 「歌词优先源」：App 里指定了平台时，先只从该平台的同名歌曲取词，
+	// 这样即使播放地址跨源到了别的平台，歌词也不会跟着跳走（各源拆句方式不同，会错位）
+	if (pref !== 'auto' && pref !== info.source) {
+		return lxPreferLyric(musicItem, pref).then(function (got) {
+			return got || getLyricDefault(musicItem, info, idKey, pref);
+		});
+	}
+	return getLyricDefault(musicItem, info, idKey, pref);
+}
+
+function getLyricDefault(musicItem, info, idKey, pref) {
+	var cacheKey = idKey + '|' + qsNorm(musicItem.title || '') + '|' + (pref || 'auto');
 	var hit = _lyricCache[cacheKey];
 	if (hit && Date.now() - hit.ts < LYR_TTL) {
 		if (!hit.value) return Promise.resolve(null);
 		return Promise.resolve(hit.value.translation ? { rawLrc: hit.value.raw, translation: hit.value.translation } : { rawLrc: hit.value.raw });
 	}
 
-	var hint = _lyricHint[idKey];
+	// 指定了优先源时不再跟「实际播放源」，否则跨源播放会把歌词又带回去
+	var hint = (pref && pref !== 'auto') ? null : _lyricHint[idKey];
 	var primary = lxFetchBySource(hint ? hint.source : info.source, hint ? hint.id : info.id, musicItem);
 
 	return primary.then(lxWrap).then(function (res) {
