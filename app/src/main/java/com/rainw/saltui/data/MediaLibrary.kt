@@ -44,7 +44,8 @@ object MediaLibrary {
         "wav", "ape", "wma", "aiff", "aif", "dsf", "dff", "mka"
     )
 
-    fun loadSongs(context: Context): List<Song> {
+    /** 读媒体库；目录名不为空时只取该目录（含其子目录）里的音频 */
+    fun loadSongs(context: Context, relativeDir: String? = null): List<Song> {
         val songs = ArrayList<Song>()
         val projection = arrayOf(
             MediaStore.Audio.Media._ID,
@@ -55,14 +56,23 @@ object MediaLibrary {
             MediaStore.Audio.Media.MIME_TYPE,
             MediaStore.Audio.Media.DATE_MODIFIED
         )
-        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        val selection = if (relativeDir.isNullOrBlank()) {
+            "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        } else {
+            "${MediaStore.Audio.Media.IS_MUSIC} != 0 AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+        }
+        val selectionArgs = if (relativeDir.isNullOrBlank()) {
+            null
+        } else {
+            arrayOf("$relativeDir/%")
+        }
         val sortOrder = "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE ASC"
 
         context.contentResolver.query(
             MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
             projection,
             selection,
-            null,
+            selectionArgs,
             sortOrder
         )?.use { cursor ->
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)

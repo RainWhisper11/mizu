@@ -32,6 +32,15 @@ class LibraryState(private val context: Context) {
         val cached = withContext(Dispatchers.IO) { SongCache.load(context) }
         if (songs.isEmpty() && cached.isNotEmpty()) songs = cached
         if (folders.isEmpty()) folders = MediaFolderStore.folders(context)
+        // 没有白名单时以默认目录 /sdcard/wymusic 为准：目录不存在就建一个空的，
+        // 缓存里的整库扫描结果不再适用，丢掉后按默认目录重扫
+        if (folders.isEmpty()) {
+            val ready = withContext(Dispatchers.IO) { DefaultMusicFolder.ensure(context) }
+            if (ready) {
+                songs = emptyList()
+                reload()
+            }
+        }
     }
 
     suspend fun reload() {
@@ -51,7 +60,10 @@ class LibraryState(private val context: Context) {
                 if (whitelist.isNotEmpty()) {
                     MediaLibrary.loadFolderSongs(context, whitelist.map { Uri.parse(it) })
                 } else {
-                    MediaLibrary.loadSongs(context)
+                    // 没配白名单时用默认目录 /sdcard/wymusic：没有就自己建一个空目录，
+                    // 所以首次打开是空的，把歌放进去就能看到
+                    DefaultMusicFolder.ensure(context)
+                    MediaLibrary.loadSongs(context, DefaultMusicFolder.RELATIVE_PATH)
                 }
             }
             songs = result
@@ -59,7 +71,7 @@ class LibraryState(private val context: Context) {
                 if (whitelist.isNotEmpty()) {
                     append("白名单 ${whitelist.size} 个文件夹 · ${result.size} 首")
                 } else {
-                    append("媒体库 ${result.size} 首")
+                    append("默认目录 ${DefaultMusicFolder.NAME} · ${result.size} 首")
                 }
                 if (invalid.isNotEmpty()) {
                     append("\n已移除 ${invalid.size} 个失效文件夹（可能被重命名或删除）")

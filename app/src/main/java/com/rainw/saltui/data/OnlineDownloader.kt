@@ -100,15 +100,24 @@ object OnlineDownloader {
             }
             Log.d(TAG, "下载完成 ${song.title}，$bytes 字节")
 
-            // 让系统媒体库收录这个新文件，之后刷新列表才看得到
-            val path = MediaFolderStore.filePathOf(created)
-            if (path != null) {
-                withTimeoutOrNull(8000) { scanFile(context, path) }
+            if (target.tree == null) {
+                // 写入默认目录（MediaStore）：结束 pending 后媒体库会自己收录
+                DefaultMusicFolder.finishWriting(context, created)
+            } else {
+                // 让系统媒体库收录这个新文件，之后刷新列表才看得到
+                val path = MediaFolderStore.filePathOf(created)
+                if (path != null) {
+                    withTimeoutOrNull(8000) { scanFile(context, path) }
+                }
             }
         } catch (t: Throwable) {
             // 失败时删掉半成品，避免目录里留下坏文件
             document?.let { created ->
-                runCatching { DocumentsContract.deleteDocument(context.contentResolver, created) }
+                if (target.tree == null) {
+                    runCatching { context.contentResolver.delete(created, null, null) }
+                } else {
+                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, created) }
+                }
             }
             notifyFailed(context, notificationId, song.title, t.message ?: "下载失败")
             throw t

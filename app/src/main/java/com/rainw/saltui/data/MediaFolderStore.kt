@@ -57,16 +57,16 @@ object MediaFolderStore {
         return path.substringAfterLast('/')
     }
 
-    /** 下载目标：媒体库里的某个目录（含子目录），用 SAF 文档 Uri 写入 */
+    /** 下载目标：媒体库里的某个目录（含子目录），用 SAF 文档 Uri 写入；tree 为 null 表示默认目录 */
     data class DownloadTarget(
         val label: String,
-        val tree: Uri,
+        val tree: Uri?,
         val documentId: String
     )
 
     /**
      * 列出可下载的目录：每个媒体文件夹的根目录 + 它下面的子目录。
-     * 只有一个文件夹且没有子目录时，调用方可以直接下载，不必弹出选择菜单。
+     * 一个文件夹都没配时，自动建好默认目录并返回它，保证联网下载始终有地方放。
      */
     fun downloadTargets(context: Context): List<DownloadTarget> {
         val result = ArrayList<DownloadTarget>()
@@ -80,6 +80,9 @@ object MediaFolderStore {
             collectSubDirs(rootDir, "", 0) { relative ->
                 result += DownloadTarget("$rootName/$relative", tree, "$rootId/$relative")
             }
+        }
+        if (result.isEmpty() && DefaultMusicFolder.ensure(context)) {
+            result += DownloadTarget(DefaultMusicFolder.NAME, null, "")
         }
         return result
     }
@@ -108,15 +111,16 @@ object MediaFolderStore {
 
     /** 在指定目录下新建文件，返回可写入的 Uri；失败返回 null */
     fun createDocument(context: Context, target: DownloadTarget, mime: String, fileName: String): Uri? {
+        val tree = target.tree ?: return DefaultMusicFolder.createDocument(context, mime, fileName)
         return runCatching {
             // 旧版本只申请了读权限：这里补一次写权限（拿不到就算了，下面会给出失败提示）
             runCatching {
                 context.contentResolver.takePersistableUriPermission(
-                    target.tree,
+                    tree,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
             }
-            val parent = DocumentsContract.buildDocumentUriUsingTree(target.tree, target.documentId)
+            val parent = DocumentsContract.buildDocumentUriUsingTree(tree, target.documentId)
             DocumentsContract.createDocument(context.contentResolver, parent, mime, fileName)
         }.getOrNull()
     }
