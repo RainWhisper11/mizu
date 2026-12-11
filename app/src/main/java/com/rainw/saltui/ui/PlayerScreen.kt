@@ -1,0 +1,985 @@
+package com.rainw.saltui.ui
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.moriafly.salt.ui.Text
+import com.rainw.saltui.data.LyricLine
+import com.rainw.saltui.data.PlayMode
+import com.rainw.saltui.data.PlayerController
+import kotlinx.coroutines.launch
+import com.rainw.saltui.data.Song
+import com.rainw.saltui.data.formatDuration
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToLong
+
+data class LyricStyle(
+    // 按 SaltPlayer 实测比例：原文:译文 ≈ 90:74，原文-译文间距 ≈ 0.59×原文高度，句子间距 ≈ 1.1×原文高度
+    val highlightSize: Float = 24f,
+    val normalSize: Float = 22f,
+    val translationSize: Float = 17f,
+    val lineSpacing: Float = 8.5f,
+    val translationGap: Float = 6.5f,
+    val sidePadding: Float = 24f,
+    val leadMs: Long = 660L,
+    // 隐藏开关：关闭后歌词行按下不再有任何点击动画（既不显示波浪，也不恢复旧的矩形）
+    val pressWave: Boolean = false
+)
+
+object LyricStyleHolder {
+    var style by mutableStateOf(LyricStyle())
+        private set
+
+    private var prefs: android.content.SharedPreferences? = null
+
+    /** 启动时调用一次：读取上次保存的样式 */
+    fun attach(context: android.content.Context) {
+        if (prefs != null) return
+        val p = context.getSharedPreferences("lyric_style", android.content.Context.MODE_PRIVATE)
+        prefs = p
+        style = LyricStyle(
+            highlightSize = p.getFloat("highlight", 24f),
+            normalSize = p.getFloat("normal", 22f),
+            translationSize = p.getFloat("translation", 17f),
+            lineSpacing = p.getFloat("line_spacing", 8.5f),
+            translationGap = p.getFloat("translation_gap", 6.5f),
+            sidePadding = p.getFloat("side_padding", 24f),
+            leadMs = p.getLong("lead_ms", 660L),
+            pressWave = p.getBoolean("press_wave", false)
+        )
+    }
+
+    /** 修改样式并立即落盘，长期生效 */
+    fun update(next: LyricStyle) {
+        style = next
+        prefs?.edit()
+            ?.putFloat("highlight", next.highlightSize)
+            ?.putFloat("normal", next.normalSize)
+            ?.putFloat("translation", next.translationSize)
+            ?.putFloat("line_spacing", next.lineSpacing)
+            ?.putFloat("translation_gap", next.translationGap)
+            ?.putFloat("side_padding", next.sidePadding)
+            ?.putLong("lead_ms", next.leadMs)
+            ?.putBoolean("press_wave", next.pressWave)
+            ?.apply()
+    }
+}
+
+/** 播放页底部控件间距（dp），由播放页 Aa 面板的滑块调节 */
+object PlayerLayoutHolder {
+    // 三大键与底部功能栏的距离
+    var controlGapDp by mutableStateOf(6f)
+
+    // 三大键与进度条（时间行）的距离
+    var progressGapDp by mutableStateOf(-6f)
+}
+
+/**
+ * 纵向间距，可为负：正值为额外留白；负值压缩布局高度让相邻控件靠近，
+ * 超出部分靠控件自身的按压留白吸收，不会出现负 padding 崩溃。
+ */
+private fun Modifier.spacingHeight(gapDp: Float): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints)
+    val extra = gapDp.dp.roundToPx()
+    val height = (placeable.height + extra).coerceAtLeast(0)
+    layout(placeable.width, height) {
+        placeable.place(0, 0)
+    }
+}
+
+internal fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+    if (edge0 == edge1) return if (x < edge0) 0f else 1f
+    val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+    return t * t * (3f - 2f * t)
+}
+
+/**
+ * smoothstep 的反函数（0..1 → 0..1）。
+ * 拖动时用它把"面板顶边应该移动多少像素"换算回进度，保证手指位移与界面位移完全一致。
+ */
+internal fun inverseSmoothstep(value: Float): Float {
+    val x = value.coerceIn(0f, 1f)
+    return 0.5f - kotlin.math.sin(kotlin.math.asin(1f - 2f * x) / 3f)
+}
+
+internal fun lerpF(from: Float, to: Float, t: Float): Float = from + (to - from) * t
+
+internal fun easeOutCubic(t: Float): Float {
+    val u = 1f - t.coerceIn(0f, 1f)
+    return 1f - u * u * u
+}
+
+internal fun easeInOutCubic(t: Float): Float {
+    val x = t.coerceIn(0f, 1f)
+    return if (x < 0.5f) {
+        4f * x * x * x
+    } else {
+        val u = -2f * x + 2f
+        1f - u * u * u / 2f
+    }
+}
+
+internal fun lerpRect(from: Rect, to: Rect, t: Float): Rect = Rect(
+    left = lerpF(from.left, to.left, t),
+    top = lerpF(from.top, to.top, t),
+    right = lerpF(from.right, to.right, t),
+    bottom = lerpF(from.bottom, to.bottom, t)
+)
+
+@Composable
+fun PlayerScreen(
+    p: Float,
+    controller: PlayerController,
+    page: Int,
+    onPageChange: (Int) -> Unit,
+    onOpenQueue: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val song = controller.current ?: return
+    val pagerState = rememberPagerState(initialPage = page) { 2 }
+
+    // 切歌时页面内容淡出→淡入
+    val contentAlpha = remember { Animatable(0f) }
+    LaunchedEffect(song.key) {
+        contentAlpha.snapTo(0f)
+        contentAlpha.animateTo(1f, tween(durationMillis = 420, delayMillis = 60))
+    }
+
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.currentPage }.collect { onPageChange(it) }
+    }
+
+    Column(modifier = modifier.fillMaxSize()) {
+        PlayerHeader(song = song)
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .graphicsLayer { alpha = contentAlpha.value },
+            // 展开动画期间也允许左右滑动翻页
+            userScrollEnabled = p > 0.05f
+        ) { index ->
+            if (index == 0) {
+                CoverPage(song = song, loading = controller.loading)
+            } else {
+                LyricsPage(controller = controller)
+            }
+        }
+        PlayerBottom(controller = controller, song = song, onOpenQueue = onOpenQueue)
+    }
+}
+
+@Composable
+private fun PlayerHeader(
+    song: Song
+) {
+    // SaltPlayer 实测：标题距屏幕顶端约 230px
+    val density = LocalDensity.current
+    val statusTop = WindowInsets.statusBars.getTop(density)
+    val topPadding = maxOf(
+        with(density) { 230f.toDp() },
+        with(density) { statusTop.toDp() } + 12.dp
+    )
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 24.dp, end = 32.dp, top = topPadding),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 20.dp)) {
+            Text(
+                text = song.title,
+                color = Color.White,
+                fontSize = 22.sp,
+                // 固定行高 + 去掉字体额外内边距：不同文字（拉丁/汉字/日文回退字体）度量不同，
+                // 不固定时切歌会让整行高度变化，分享键和歌手行随之上下移动。
+                lineHeight = 28.sp,
+                style = TextStyle(
+                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                ),
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = song.artist,
+                color = Color.White.copy(alpha = 0.55f),
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                style = TextStyle(
+                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        GlyphIcon(
+            glyph = Glyph.Broadcast,
+            color = Color.White.copy(alpha = 0.85f),
+            modifier = Modifier.size(24.dp)
+        )
+    }
+}
+
+@Composable
+private fun CoverPage(
+    song: Song,
+    loading: Boolean
+) {
+    val art = rememberAlbumArt(song, 720)
+    Column(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+            BoxWithConstraints(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                val cardSize = minOf(maxWidth * 0.75f, maxHeight * 0.94f)
+                Box(
+                    modifier = Modifier
+                        .size(cardSize)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF0B0B0B))
+                ) {
+                    AlbumArtImage(
+                        art = art,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Text(
+                text = when {
+                    song.onlineId != null && loading -> "加载中..."
+                    song.onlineId != null -> "来自网络源"
+                    song.formatInfo.isNotEmpty() -> song.formatInfo
+                    else -> "本地音频"
+                },
+                color = Color.White.copy(alpha = 0.42f),
+                fontSize = 12.sp,
+                maxLines = 1
+            )
+        }
+        Spacer(modifier = Modifier.height(22.dp))
+    }
+}
+
+@Composable
+private fun LyricsPage(
+    controller: PlayerController
+) {
+    val style = LyricStyleHolder.style
+    val lyrics = controller.lyrics
+    val position = controller.lyricPositionMs + style.leadMs
+    var showPanel by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    var anchorPx by remember { mutableStateOf(0) }
+    var viewportPx by remember { mutableStateOf(0) }
+    val currentIndex = if (lyrics != null && lyrics.synced) lyrics.indexAt(position) else -1
+
+    LaunchedEffect(currentIndex, anchorPx, lyrics) {
+        if (lyrics == null || !lyrics.synced || currentIndex < 0 || anchorPx <= 0) {
+            return@LaunchedEffect
+        }
+        // 列表首尾各有一个占位 item（索引整体 +1），所以歌词行的 item 索引是 currentIndex + 1。
+        // 不用 contentPadding，避免偏移语义歧义；改为按当前行实际位置平滑滚动到锚点。
+        val targetItem = currentIndex + 1
+        val visible = listState.layoutInfo.visibleItemsInfo
+            .firstOrNull { it.index == targetItem }
+        if (visible != null) {
+            val delta = visible.offset - anchorPx
+            if (abs(delta) > 2) {
+                listState.animateScrollBy(
+                    delta.toFloat(),
+                    tween(
+                        durationMillis = 700,
+                        easing = CubicBezierEasing(0.42f, 0f, 0.2f, 1f)
+                    )
+                )
+            }
+        } else {
+            listState.scrollToItem(targetItem)
+            val info = listState.layoutInfo.visibleItemsInfo
+                .firstOrNull { it.index == targetItem }
+            if (info != null) {
+                listState.scrollBy((info.offset - anchorPx).toFloat())
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier.fillMaxSize()
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 标题作者行到歌词淡出区上缘留一点距离
+            Spacer(modifier = Modifier.height(12.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .onSizeChanged {
+                        viewportPx = it.height
+                        anchorPx = (it.height * 0.45f).toInt()
+                    }
+                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                    .drawWithContent {
+                        drawContent()
+                        // 顶部较快地渐隐到背景
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                0f to Color.Transparent,
+                                1f to Color.Black,
+                                startY = 0f,
+                                endY = 32.dp.toPx()
+                            ),
+                            blendMode = BlendMode.DstIn
+                        )
+                        // 底部较快地渐隐到背景
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                0f to Color.Black,
+                                1f to Color.Transparent,
+                                startY = size.height - 32.dp.toPx(),
+                                endY = size.height
+                            ),
+                            blendMode = BlendMode.DstIn
+                        )
+                    }
+            ) {
+                if (lyrics == null) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = if (controller.loading) "获取中..." else "暂无歌词",
+                            color = Color.White.copy(alpha = 0.4f),
+                            fontSize = 14.sp
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = style.sidePadding.dp,
+                            end = style.sidePadding.dp
+                        )
+                    ) {
+                        // 首尾占位：让第一行/最后一行也能停在锚点上（用真实 item，偏移更可靠）
+                        item(key = "top-space") {
+                            Spacer(
+                                modifier = Modifier.height(
+                                    with(LocalDensity.current) { anchorPx.toDp() }
+                                )
+                            )
+                        }
+                        items(
+                            count = lyrics.lines.size,
+                            key = { index -> "${index}_${lyrics.lines[index].timeMs}" }
+                        ) { index ->
+                            val line = lyrics.lines[index]
+                            LyricRow(
+                                line = line,
+                                selected = index == currentIndex,
+                                style = style,
+                                onClick = {
+                                    if (lyrics.synced && line.timeMs >= 0) {
+                                        controller.seekTo(line.timeMs)
+                                    }
+                                }
+                            )
+                        }
+                        item(key = "bottom-space") {
+                            Spacer(
+                                modifier = Modifier.height(
+                                    with(LocalDensity.current) {
+                                        (viewportPx - anchorPx).coerceAtLeast(0).toDp()
+                                    }
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            // 歌词淡出区下缘到“词 …”一行只留一点距离
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = style.sidePadding.dp,
+                        end = style.sidePadding.dp,
+                        bottom = 7.dp
+                    ),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "词  ${lyrics?.credit ?: "EMBEDDED"}",
+                    color = Color.White.copy(alpha = 0.4f),
+                    fontSize = 11.sp,
+                    maxLines = 1
+                )
+                Spacer(modifier = Modifier.weight(1f))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { showPanel = !showPanel }
+                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "Aa",
+                        color = if (showPanel) Color.White else Color.White.copy(alpha = 0.55f),
+                        fontSize = 12.sp
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                GlyphIcon(
+                    glyph = Glyph.Translate,
+                    color = Color.White.copy(alpha = 0.55f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        if (showPanel) {
+            PlayerLayoutPanel(onClose = { showPanel = false })
+        }
+    }
+}
+
+@Composable
+private fun LyricRow(
+    line: LyricLine,
+    selected: Boolean,
+    style: LyricStyle,
+    onClick: () -> Unit
+) {
+    val emphasis by animateFloatAsState(
+        targetValue = if (selected) 1f else 0f,
+        animationSpec = tween(800),
+        label = "lyric-emphasis"
+    )
+    val size = style.normalSize + (style.highlightSize - style.normalSize) * emphasis
+    // 假名的左侧字面留白比汉字大，按字号做一点光学补偿，让原文和译文视觉左对齐
+    val first = line.text.firstOrNull()
+    val kanaLead = first != null &&
+        (first in '\u3040'..'\u30FF' || first in '\uFF66'..'\uFF9F')
+    val opticalShift = if (kanaLead) size * 0.1f else 0f
+    // 排版始终按高亮字号计算（换行不跳、行高固定），再用 graphicsLayer 缩放做字号过渡，
+    // 避免每帧重新排版造成的掉帧。
+    val layoutSize = style.highlightSize
+    val visualScale = size / layoutSize
+    val spacing = if (line.translation.isNullOrBlank()) 11f else style.lineSpacing
+
+    // 按下时的波浪：淡透明白色圆角矩形，高度随歌词行高变化，宽度固定为整行
+    val pressing = remember { mutableStateOf(false) }
+    val pressCenter = remember { mutableStateOf(Offset.Zero) }
+    val wave = remember { Animatable(0f) }
+    val waveScope = rememberCoroutineScope()
+    val waveAlpha by animateFloatAsState(
+        targetValue = if (pressing.value && style.pressWave) 1f else 0f,
+        animationSpec = tween(if (pressing.value) 80 else 220),
+        label = "lyric-press-alpha"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = spacing.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .drawBehind {
+                val a = waveAlpha
+                if (a <= 0.01f) return@drawBehind
+                drawRect(Color.White.copy(alpha = 0.10f * a))
+                // 半径取宽高之和，必定覆盖整块，波浪从触点扩散到全部铺满
+                // 外层的 size 是字号局部变量，这里必须显式取 DrawScope 的尺寸
+                val maxRadius = this.size.width + this.size.height
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.16f * a),
+                    radius = maxRadius * wave.value,
+                    center = pressCenter.value
+                )
+            }
+            .pointerInput(style.pressWave) {
+                if (!style.pressWave) {
+                    // 关闭后彻底没有任何点击反馈
+                    detectTapGestures(onTap = { onClick() })
+                    return@pointerInput
+                }
+                detectTapGestures(
+                    onPress = { offset ->
+                        pressCenter.value = offset
+                        pressing.value = true
+                        val spread = waveScope.launch {
+                            wave.snapTo(0f)
+                            wave.animateTo(
+                                targetValue = 1f,
+                                animationSpec = tween(320, easing = LinearOutSlowInEasing)
+                            )
+                        }
+                        try {
+                            tryAwaitRelease()
+                        } finally {
+                            spread.cancel()
+                            pressing.value = false
+                        }
+                    },
+                    onTap = { onClick() },
+                    onLongPress = { }
+                )
+            }
+    ) {
+        Text(
+            text = line.text,
+            color = Color.White.copy(alpha = 0.3f + 0.7f * emphasis),
+            fontSize = layoutSize.sp,
+            fontWeight = FontWeight.Normal,
+            lineHeight = (style.normalSize * 1.42f).sp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset(x = (-opticalShift).dp)
+                .graphicsLayer {
+                    scaleX = visualScale
+                    scaleY = visualScale
+                    transformOrigin = TransformOrigin(0f, 0f)
+                }
+        )
+        val translation = line.translation
+        if (!translation.isNullOrBlank()) {
+            // 未高亮时原文变小，同样的间距看起来偏宽；用绘制偏移收紧（不影响布局高度，滚动不跳）。
+            // 英文原文下方无汉字那种留白，反而显得偏窄，单独下移一点。
+            val head = line.text.trimStart().firstOrNull()
+            val latinLead = head != null && head.isLetter() && head.code < 0x3000
+            val translationShift = if (latinLead) {
+                // 英文原文：非高亮时间距收到 0，再补 1dp
+                (style.translationGap * (1f - emphasis) - 1f).coerceAtLeast(0f)
+            } else {
+                style.translationGap * 0.33f * (1f - emphasis)
+            }
+            Spacer(modifier = Modifier.height(style.translationGap.dp))
+            Text(
+                text = translation,
+                color = Color.White.copy(alpha = 0.22f + 0.4f * emphasis),
+                fontSize = style.translationSize.sp,
+                lineHeight = (style.translationSize * 1.4f).sp,
+                modifier = Modifier.offset(y = (-translationShift).dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.PlayerLayoutPanel(
+    onClose: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xF0141414))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "播放控件间距",
+                color = Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.weight(1f))
+            Text(
+                text = "关闭",
+                color = Color.White.copy(alpha = 0.6f),
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(onClick = onClose)
+                    .padding(horizontal = 8.dp, vertical = 2.dp)
+            )
+        }
+        DebugSlider(
+            "三大键与功能栏",
+            PlayerLayoutHolder.controlGapDp,
+            -40f,
+            40f,
+            0.5f,
+            "dp"
+        ) {
+            PlayerLayoutHolder.controlGapDp = it
+        }
+        DebugSlider(
+            "三大键与进度条",
+            PlayerLayoutHolder.progressGapDp,
+            -40f,
+            40f,
+            0.5f,
+            "dp"
+        ) {
+            PlayerLayoutHolder.progressGapDp = it
+        }
+        Text(
+            text = "歌词样式调节已移到 设置 / 组件 → 歌词样式",
+            color = Color.White.copy(alpha = 0.5f),
+            fontSize = 10.sp
+        )
+    }
+}
+
+private fun fmt(value: Float): String = String.format(Locale.US, "%.1f", value)
+
+@Composable
+private fun DebugSlider(
+    label: String,
+    value: Float,
+    min: Float,
+    max: Float,
+    step: Float,
+    unit: String,
+    onChange: (Float) -> Unit
+) {
+    fun quantize(raw: Float): Float {
+        val clamped = raw.coerceIn(min, max)
+        if (step <= 0f) return clamped
+        return ((clamped / step).roundToLong() * step).coerceIn(min, max)
+    }
+
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = label,
+                color = Color.White.copy(alpha = 0.8f),
+                fontSize = 11.sp
+            )
+            Spacer(modifier = Modifier.weight(1f))
+            Text(
+                text = "${fmt(value)}$unit",
+                color = Color.White.copy(alpha = 0.6f),
+                fontSize = 11.sp
+            )
+        }
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(22.dp)
+                .pointerInput(min, max, step) {
+                    detectTapGestures { offset ->
+                        if (size.width > 0) {
+                            val fraction = (offset.x / size.width).coerceIn(0f, 1f)
+                            onChange(quantize(min + (max - min) * fraction))
+                        }
+                    }
+                }
+                .pointerInput(min, max, step) {
+                    detectDragGestures { change, _ ->
+                        if (size.width > 0) {
+                            val fraction = (change.position.x / size.width).coerceIn(0f, 1f)
+                            onChange(quantize(min + (max - min) * fraction))
+                        }
+                    }
+                }
+        ) {
+            val centerY = size.height / 2f
+            drawLine(
+                color = Color.White.copy(alpha = 0.2f),
+                start = Offset(0f, centerY),
+                end = Offset(size.width, centerY),
+                strokeWidth = 2.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+            val fraction = ((value - min) / (max - min)).coerceIn(0f, 1f)
+            val x = size.width * fraction
+            drawLine(
+                color = Color.White.copy(alpha = 0.85f),
+                start = Offset(0f, centerY),
+                end = Offset(x, centerY),
+                strokeWidth = 2.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+            drawCircle(color = Color.White, radius = 5.dp.toPx(), center = Offset(x, centerY))
+        }
+    }
+}
+
+@Composable
+private fun PlayerBottom(
+    controller: PlayerController,
+    song: Song,
+    onOpenQueue: () -> Unit
+) {
+    val duration = controller.durationMs.takeIf { it > 0L } ?: song.durationMs
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 24.dp)
+            .padding(bottom = 14.dp)
+    ) {
+        // 进度条与时间行：间距滑块为负时整体压缩，与三大键轻微重叠（控件自身留白吸收）
+        Column(modifier = Modifier.spacingHeight(PlayerLayoutHolder.progressGapDp)) {
+            SeekBar(
+                position = controller.positionMs,
+                duration = duration,
+                onSeek = { controller.seekTo(it) }
+            )
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = formatDuration(controller.positionMs),
+                    color = Color.White.copy(alpha = 0.45f),
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.weight(1f))
+                Text(
+                    text = formatDuration(duration),
+                    color = Color.White.copy(alpha = 0.45f),
+                    fontSize = 12.sp
+                )
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .spacingHeight(PlayerLayoutHolder.controlGapDp),
+            horizontalArrangement = Arrangement.spacedBy(26.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PlayerIconButton(glyph = Glyph.SkipPrev, size = 36.dp, wave = true) { controller.previous() }
+            PlayerIconButton(
+                glyph = if (controller.isPlaying) Glyph.Pause else Glyph.Play,
+                size = 58.dp,
+                wave = true
+            ) { controller.toggle() }
+            PlayerIconButton(glyph = Glyph.SkipNext, size = 36.dp, wave = true) { controller.next() }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // 播放模式：列表循环 / 单曲循环 / 列表随机（与播放队列页底部按键联动）
+            PlayerIconButton(
+                glyph = when (controller.playMode) {
+                    PlayMode.ListRepeat -> Glyph.Repeat
+                    PlayMode.RepeatOne -> Glyph.RepeatOne
+                    PlayMode.Shuffle -> Glyph.Shuffle
+                },
+                size = 22.dp,
+                tint = if (controller.playMode == PlayMode.ListRepeat) {
+                    Color.White.copy(alpha = 0.7f)
+                } else {
+                    Color.White
+                },
+                onClick = { controller.cyclePlayMode() }
+            )
+            PlayerIconButton(
+                glyph = Glyph.Timer,
+                size = 22.dp,
+                tint = Color.White.copy(alpha = 0.7f)
+            ) {}
+            PlayerIconButton(
+                glyph = Glyph.Wave,
+                size = 22.dp,
+                tint = Color.White.copy(alpha = 0.7f)
+            ) {}
+            PlayerIconButton(
+                glyph = Glyph.ListBullet,
+                size = 22.dp,
+                tint = Color.White.copy(alpha = 0.7f),
+                onClick = onOpenQueue
+            )
+            PlayerIconButton(
+                glyph = Glyph.More,
+                size = 22.dp,
+                tint = Color.White.copy(alpha = 0.7f)
+            ) {}
+        }
+    }
+}
+
+@Composable
+private fun PlayerIconButton(
+    glyph: Glyph,
+    size: Dp,
+    tint: Color = Color.White,
+    // true 时使用与媒体库列表一致的按压波浪；其余按钮不显示任何按压反馈
+    wave: Boolean = false,
+    onClick: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .size(size + 24.dp)
+            .clip(CircleShape)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        if (wave) {
+            PressRipple(
+                interactionSource = interaction,
+                // 透明度 90%，即只保留 10% 的黑色
+                color = Color.Black.copy(alpha = 0.10f),
+                haloColor = Color.Black.copy(alpha = 0.5f),
+                fromCenter = true,
+                quickFadeMs = 300,
+                fullFadeMs = 450,
+                modifier = Modifier.matchParentSize()
+            )
+        }
+        GlyphIcon(glyph = glyph, color = tint, modifier = Modifier.size(size))
+    }
+}
+
+@Composable
+private fun SeekBar(
+    position: Long,
+    duration: Long,
+    onSeek: (Long) -> Unit
+) {
+    var dragFraction by remember { mutableStateOf<Float?>(null) }
+    val baseFraction = if (duration > 0L) {
+        (position.toFloat() / duration).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val fraction = dragFraction ?: baseFraction
+
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(26.dp)
+            .pointerInput(duration) {
+                detectTapGestures { offset ->
+                    if (duration > 0L && size.width > 0) {
+                        val value = (offset.x / size.width).coerceIn(0f, 1f)
+                        onSeek((value * duration).toLong())
+                    }
+                }
+            }
+            .pointerInput(duration) {
+                detectDragGestures(
+                    onDragStart = { offset ->
+                        if (duration > 0L && size.width > 0) {
+                            dragFraction = (offset.x / size.width).coerceIn(0f, 1f)
+                        }
+                    },
+                    onDragEnd = {
+                        val value = dragFraction
+                        dragFraction = null
+                        if (value != null && duration > 0L) {
+                            onSeek((value * duration).toLong())
+                        }
+                    },
+                    onDragCancel = { dragFraction = null }
+                ) { change, _ ->
+                    if (duration > 0L && size.width > 0) {
+                        dragFraction = (change.position.x / size.width).coerceIn(0f, 1f)
+                    }
+                }
+            }
+    ) {
+        val dotRadius = 3.5.dp.toPx()
+        val lineWidth = 2.dp.toPx()
+        val startX = dotRadius
+        val endX = size.width - dotRadius
+        val centerY = size.height / 2f
+        drawLine(
+            color = Color.White.copy(alpha = 0.2f),
+            start = Offset(startX, centerY),
+            end = Offset(endX, centerY),
+            strokeWidth = lineWidth,
+            cap = StrokeCap.Round
+        )
+        val currentX = startX + (endX - startX) * fraction
+        drawLine(
+            color = Color.White.copy(alpha = 0.92f),
+            start = Offset(startX, centerY),
+            end = Offset(currentX, centerY),
+            strokeWidth = lineWidth,
+            cap = StrokeCap.Round
+        )
+        drawCircle(
+            color = Color.White,
+            radius = dotRadius,
+            center = Offset(currentX, centerY)
+        )
+    }
+}

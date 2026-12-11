@@ -1,0 +1,63 @@
+package com.rainw.saltui.data
+
+import android.content.Context
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+
+/** 媒体库排序方式，长期保存在 SharedPreferences */
+enum class SortMode(val label: String) {
+    TitleAsc("标题 A → Z"),
+    TitleDesc("标题 Z → A"),
+    ArtistAsc("歌手"),
+    AlbumAsc("专辑"),
+    DurationAsc("时长（短 → 长）"),
+    AddedAsc("添加日期（早 → 晚）"),
+    AddedDesc("添加日期（晚 → 早）")
+}
+
+fun sortSongs(songs: List<Song>, mode: SortMode): List<Song> {
+    val byTitle = compareBy(String.CASE_INSENSITIVE_ORDER) { song: Song -> song.title }
+    val byArtist = compareBy(String.CASE_INSENSITIVE_ORDER) { song: Song -> song.artist }
+    val byAlbum = compareBy(String.CASE_INSENSITIVE_ORDER) { song: Song -> song.album }
+    return when (mode) {
+        SortMode.TitleAsc -> songs.sortedWith(byTitle)
+        SortMode.TitleDesc -> songs.sortedWith(byTitle.reversed())
+        SortMode.ArtistAsc -> songs.sortedWith(byArtist.then(byTitle))
+        SortMode.AlbumAsc -> songs.sortedWith(byAlbum.then(byTitle))
+        SortMode.DurationAsc -> songs.sortedBy { it.durationMs }
+        // 按文件日期排序，同日期的按标题
+        SortMode.AddedAsc -> songs.sortedWith(compareBy<Song> { it.addedAtMs }.then(byTitle))
+        SortMode.AddedDesc -> songs.sortedWith(
+            compareByDescending<Song> { it.addedAtMs }.then(byTitle)
+        )
+    }
+}
+
+class SortSettings(context: Context) {
+
+    private val prefs = context.getSharedPreferences("library_sort", Context.MODE_PRIVATE)
+
+    var mode by mutableStateOf(
+        SortMode.entries.getOrElse(prefs.getInt(KEY_MODE, 0)) { SortMode.TitleAsc }
+    )
+        private set
+
+    fun update(mode: SortMode) {
+        this.mode = mode
+        prefs.edit().putInt(KEY_MODE, mode.ordinal).apply()
+    }
+
+    private companion object {
+        const val KEY_MODE = "mode"
+    }
+}
+
+@Composable
+fun rememberSortSettings(): SortSettings {
+    val context = LocalContext.current
+    return remember { SortSettings(context.applicationContext) }
+}

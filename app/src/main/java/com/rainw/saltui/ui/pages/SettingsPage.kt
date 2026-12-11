@@ -1,0 +1,220 @@
+package com.rainw.saltui.ui.pages
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.moriafly.salt.ui.Item
+import com.moriafly.salt.ui.ItemArrowType
+import com.moriafly.salt.ui.ItemButton
+import com.moriafly.salt.ui.ItemSpacer
+import com.moriafly.salt.ui.ItemSwitcher
+import com.moriafly.salt.ui.ItemTip
+import com.moriafly.salt.ui.SaltTheme
+import com.moriafly.salt.ui.Text
+import com.moriafly.salt.ui.UnstableSaltUiApi
+import com.rainw.saltui.data.LibraryState
+import com.rainw.saltui.data.LyricOverlaySettings
+import com.rainw.saltui.data.MediaFolderStore
+import kotlinx.coroutines.launch
+
+/** 设置页的两个子页面；null 表示停留在设置列表 */
+enum class SettingsSub(val title: String) {
+    Overlay("悬浮窗歌词"),
+    LyricStyle("歌词样式")
+}
+
+@OptIn(UnstableSaltUiApi::class)
+@Composable
+fun SettingsPage(
+    isDark: Boolean,
+    followSystem: Boolean,
+    onDarkChange: (Boolean) -> Unit,
+    onFollowSystemChange: (Boolean) -> Unit,
+    overlaySettings: LyricOverlaySettings,
+    library: LibraryState,
+    subPage: SettingsSub?,
+    onOpenSubPage: (SettingsSub) -> Unit
+) {
+    // 子页面的标题与返回键由外层顶栏承担，这里只渲染内容
+    when (subPage) {
+        SettingsSub.Overlay -> {
+            LyricOverlayPage(
+                settings = overlaySettings,
+                themeHighlight = SaltTheme.colors.highlight
+            )
+            return
+        }
+
+        SettingsSub.LyricStyle -> {
+            LyricStylePage()
+            return
+        }
+
+        null -> Unit
+    }
+
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val picker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            MediaFolderStore.add(context, uri)
+            scope.launch { library.reload() }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (library.songs.isEmpty() && !library.loading) library.reload()
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 24.dp)
+    ) {
+        item { SectionTitle(text = "媒体文件夹（白名单）") }
+        items(
+            count = library.folders.size,
+            key = { index -> library.folders[index] }
+        ) { index ->
+            val folder = library.folders[index]
+            Item(
+                onClick = {
+                    MediaFolderStore.remove(context, folder)
+                    scope.launch { library.reload() }
+                },
+                text = MediaFolderStore.displayName(folder),
+                sub = "点击移除此文件夹",
+                arrowType = ItemArrowType.None
+            )
+        }
+        item {
+            ItemButton(
+                onClick = { picker.launch(null) },
+                text = "添加文件夹"
+            )
+        }
+        // 只在读取中或出错时显示提示，不显示使用说明
+        if (library.message.isNotEmpty()) {
+            item { ItemTip(text = library.message) }
+        }
+        item { ItemSpacer() }
+        item { SectionTitle(text = "悬浮窗") }
+        item {
+            Item(
+                onClick = { onOpenSubPage(SettingsSub.Overlay) },
+                text = "悬浮窗歌词",
+                sub = if (overlaySettings.style.enabled) "已开启" else "未开启",
+                arrowType = ItemArrowType.Arrow
+            )
+        }
+        item { ItemSpacer() }
+        item { SectionTitle(text = "歌词") }
+        item {
+            Item(
+                onClick = { onOpenSubPage(SettingsSub.LyricStyle) },
+                text = "歌词样式",
+                sub = "字号、行距、按压动画",
+                arrowType = ItemArrowType.Arrow
+            )
+        }
+        item { ItemSpacer() }
+        item { SectionTitle(text = "外观") }
+        item {
+            ItemSwitcher(
+                state = followSystem,
+                onChange = onFollowSystemChange,
+                text = "跟随系统深色模式"
+            )
+        }
+        item {
+            ItemSwitcher(
+                state = isDark,
+                onChange = onDarkChange,
+                text = "深色主题"
+            )
+        }
+        item {
+            Item(
+                onClick = {},
+                text = "强调色",
+                sub = "SaltUI 默认",
+                arrowType = ItemArrowType.None
+            )
+        }
+    }
+}
+
+/** 分类标题：左侧内边距与 SaltUI 条目的内边距（16dp）对齐，不再额外缩进 */
+@Composable
+internal fun SectionTitle(text: String) {
+    Text(
+        text = text,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .padding(top = 14.dp, bottom = 6.dp),
+        color = SaltTheme.colors.subText,
+        fontSize = 13.sp
+    )
+}
+
+/** 恢复默认按钮：全宽圆角、细描边，按下时底色加深 */
+@Composable
+internal fun ResetDefaultsButton(onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val background by animateColorAsState(
+        targetValue = if (pressed) SaltTheme.colors.stroke else SaltTheme.colors.subBackground,
+        animationSpec = tween(120),
+        label = "resetBackground"
+    )
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .height(48.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(background)
+            .border(1.dp, SaltTheme.colors.stroke.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = "恢复默认设置",
+            color = SaltTheme.colors.highlight,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium
+        )
+    }
+}

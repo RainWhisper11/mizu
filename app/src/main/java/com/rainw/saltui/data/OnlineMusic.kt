@@ -1,0 +1,316 @@
+package com.rainw.saltui.data
+
+import android.content.Context
+import android.util.Log
+import org.json.JSONArray
+import org.json.JSONObject
+import org.mozilla.javascript.BaseFunction
+import org.mozilla.javascript.Context as JsContext
+import org.mozilla.javascript.Function
+import org.mozilla.javascript.Scriptable
+import org.mozilla.javascript.ScriptableObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.charset.Charset
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/** 一条联网搜索结果（保留插件原始条目，取链 / 取词时要原样传回） */
+data class OnlineSong(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val durationSec: Int,
+    val artworkUrl: String,
+    /** 插件里的音源标识：kw / wy / tx / kg */
+    val source: String,
+    val rawJson: String
+) {
+    fun toSong(): Song = Song(
+        id = -id.hashCode().toLong().let { if (it == 0L) -1L else it },
+        title = title.ifBlank { "未知曲目" },
+        artist = artist.ifBlank { "未知艺术家" },
+        album = album,
+        durationMs = durationSec.coerceAtLeast(0) * 1000L,
+        onlineId = id,
+        artworkUrl = artworkUrl.takeIf { it.isNotBlank() },
+        remoteJson = rawJson
+    )
+}
+
+data class OnlinePage(val songs: List<OnlineSong>, val isEnd: Boolean)
+
+/** 在线歌词：原文 + 译文（译文可能没有） */
+data class OnlineLyric(val raw: String, val translation: String?) {
+    /**
+     * 合并成一份 LRC：同一时间点的多行会被歌词解析器归为「正文 + 译文」，
+     * 所以直接把译文接在后面即可。
+     */
+    fun merged(): String {
+        val extra = translation?.trim().orEmpty()
+        return if (extra.isEmpty()) raw else raw + "\n" + extra
+    }
+}
+
+/**
+ * 联网音源：用 Rhino 执行 MusicFree 格式的音源插件（assets/online/lanke.js）。
+ * 插件本身是 ES5 + Promise，宿主只需要提供 request(url, options) 这一层网络实现，
+ * 以及一个同步结算的 Promise 垫片（见 assets/online/prelude.js）。
+ * 所有 JS 调用都串行在同一个后台线程上执行，Rhino 的 Context 也只在该线程内使用。
+ */
+object OnlineMusic {
+
+    private const val TAG = "OnlineMusic"
+    private const val JS_TIMEOUT_SEC = 90L
+    private const val DEFAULT_TIMEOUT_MS = 15000
+
+    private val executor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "online-music-js").apply { isDaemon = true }
+    }
+
+    private var appContext: Context? = null
+    private var jsContext: JsContext? = null
+    private var scope: Scriptable? = null
+    private var callFunction: Function? = null
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    /** 只搜某一个平台（kw / wy / tx / kg），首屏更快 */
+    fun searchPlatform(source: String, keyword: String, page: Int): OnlinePage {
+        val args = JSONArray()
+            .put(source)
+            .put(keyword)
+            .put(page)
+            .toString()
+        return parsePage(call("__searchSource", args))
+    }
+
+    private fun parsePage(result: JSONObject): OnlinePage {
+        if (!result.optBoolean("ok")) {
+            throw IOException(result.optString("error").ifBlank { "搜索失败" })
+        }
+        val payload = result.optJSONObject("data") ?: return OnlinePage(emptyList(), true)
+        val array = payload.optJSONArray("data") ?: JSONArray()
+        val songs = ArrayList<OnlineSong>(array.length())
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            songs += OnlineSong(
+                id = item.optString("id"),
+                title = item.optString("title"),
+                artist = item.optString("artist"),
+                album = item.optString("album"),
+                durationSec = item.optInt("duration"),
+                artworkUrl = item.optString("artwork"),
+                source = item.optString("source"),
+                rawJson = item.toString()
+            )
+        }
+        return OnlinePage(songs, payload.optBoolean("isEnd"))
+    }
+
+    /** 取播放地址，quality 直接用插件口径：standard / high / super（=lossless） */
+    fun mediaSource(rawJson: String, quality: String = "high"): String? {
+        val args = JSONArray()
+            .put(JSONObject(rawJson))
+            .put(quality)
+            .toString()
+        val result = call("getMediaSource", args)
+        if (!result.optBoolean("ok")) {
+            throw IOException(result.optString("error").ifBlank { "获取播放地址失败" })
+        }
+        val data = result.optJSONObject("data") ?: return null
+        return data.optString("url").takeIf { it.startsWith("http") }
+    }
+
+    /** 取歌词：原文 + 译文 */
+    fun lyric(rawJson: String): OnlineLyric? {
+        val args = JSONArray().put(JSONObject(rawJson)).toString()
+        val result = call("getLyric", args)
+        if (!result.optBoolean("ok")) return null
+        val data = result.optJSONObject("data") ?: return null
+        val raw = data.optString("rawLrc")
+        if (raw.isBlank()) return null
+        val translation = data.optString("translation").takeIf { it.isNotBlank() }
+        return OnlineLyric(raw, translation)
+    }
+
+    private fun call(name: String, argsJson: String): JSONObject {
+        val raw = runOnJsThread {
+            val function = callFunction ?: throw IllegalStateException("音源插件未初始化")
+            JsContext.toString(
+                function.call(jsContext, scope, scope, arrayOf<Any>(name, argsJson, 20000.0))
+            )
+        }
+        return runCatching { JSONObject(raw) }
+            .getOrElse { JSONObject().put("ok", false).put("error", "音源返回异常：$raw") }
+    }
+
+    private fun <T> runOnJsThread(block: () -> T): T {
+        return try {
+            executor.submit<T> {
+                ensureEngine()
+                block()
+            }.get(JS_TIMEOUT_SEC, TimeUnit.SECONDS)
+        } catch (e: java.util.concurrent.TimeoutException) {
+            throw IOException("音源响应超时")
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw IOException(e.cause?.message ?: e.message ?: "音源执行失败")
+        }
+    }
+
+    /** 只在 JS 线程内调用 */
+    private fun ensureEngine() {
+        if (scope != null) return
+        val assets = appContext?.assets ?: throw IllegalStateException("OnlineMusic 未初始化")
+        val cx = JsContext.enter()
+        cx.optimizationLevel = -1
+        cx.languageVersion = JsContext.VERSION_ES6
+        val newScope = cx.initStandardObjects()
+
+        val requestFn = object : BaseFunction() {
+            override fun call(
+                cx2: JsContext,
+                sc: Scriptable,
+                thisObj: Scriptable,
+                args: Array<Any?>
+            ): Any {
+                val url = args.getOrNull(0)?.let { JsContext.toString(it) } ?: ""
+                if (url.isEmpty()) throw IllegalArgumentException("缺少请求地址")
+                val options = args.getOrNull(1) as? Scriptable
+                return fetch(url, options)
+            }
+        }
+        ScriptableObject.putProperty(newScope, "request", requestFn)
+
+        val prelude = assets.open("online/prelude.js").use { input ->
+            input.readBytes().toString(Charsets.UTF_8)
+        }
+        val plugin = assets.open("online/lanke.js").use { input ->
+            input.readBytes().toString(Charsets.UTF_8)
+        }
+        val started = System.currentTimeMillis()
+        cx.evaluateString(newScope, prelude, "prelude.js", 1, null)
+        cx.evaluateString(newScope, plugin, "lanke.js", 1, null)
+        Log.d(TAG, "音源插件加载完成 ${System.currentTimeMillis() - started}ms")
+
+        callFunction = newScope.get("__call", newScope) as? Function
+        jsContext = cx
+        scope = newScope
+    }
+
+    /** 插件里 req() 的宿主实现：阻塞式 HTTP，返回响应正文 */
+    private fun fetch(url: String, options: Scriptable?): String {
+        var method = "GET"
+        var body: String? = null
+        var timeout = DEFAULT_TIMEOUT_MS
+        val headers = LinkedHashMap<String, String>()
+        if (options != null) {
+            val methodValue = readProperty(options, "method")
+            if (methodValue is String && methodValue.isNotBlank()) method = methodValue.uppercase()
+            val bodyValue = readProperty(options, "body")
+            if (bodyValue is String) body = bodyValue
+            val timeoutValue = readProperty(options, "timeout")
+            if (timeoutValue is Number) timeout = timeoutValue.toInt().coerceIn(3000, 30000)
+            val headerObject = readProperty(options, "headers")
+            if (headerObject is Scriptable) {
+                for (id in headerObject.ids) {
+                    val key = id?.toString() ?: continue
+                    val value = ScriptableObject.getProperty(headerObject, key)
+                    if (value != null && value !== Scriptable.NOT_FOUND) {
+                        headers[key] = JsContext.toString(value)
+                    }
+                }
+            }
+        }
+        headers["Accept-Encoding"] = "identity"
+
+        var currentUrl = url
+        var redirects = 0
+        while (true) {
+            val connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = timeout
+                readTimeout = timeout
+                instanceFollowRedirects = false
+                for ((key, value) in headers) setRequestProperty(key, value)
+            }
+            try {
+                if (body != null) {
+                    connection.doOutput = true
+                    connection.setRequestProperty(
+                        "Content-Type",
+                        headers["Content-Type"] ?: "application/x-www-form-urlencoded"
+                    )
+                    connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                }
+                val code = connection.responseCode
+                if (code in 300..399) {
+                    val location = connection.getHeaderField("Location")
+                    if (!location.isNullOrBlank() && redirects < 5) {
+                        redirects++
+                        currentUrl = if (location.startsWith("http")) {
+                            location
+                        } else {
+                            URL(URL(currentUrl), location).toString()
+                        }
+                        continue
+                    }
+                }
+                val stream = if (code >= 400) connection.errorStream else connection.inputStream
+                val bytes = stream?.use { input ->
+                    val buffer = ByteArrayOutputStream()
+                    val chunk = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(chunk)
+                        if (read <= 0) break
+                        buffer.write(chunk, 0, read)
+                        if (buffer.size() > 8 * 1024 * 1024) break
+                    }
+                    buffer.toByteArray()
+                } ?: ByteArray(0)
+                val charset = charsetOf(connection.contentType)
+                return bytes.toString(charset)
+            } finally {
+                connection.disconnect()
+            }
+        }
+    }
+
+    private fun readProperty(target: Scriptable, name: String): Any? {
+        val value = ScriptableObject.getProperty(target, name)
+        if (value == null || value === Scriptable.NOT_FOUND) return null
+        return JsContext.jsToJava(value, Any::class.java)
+    }
+
+    private fun charsetOf(contentType: String?): Charset {
+        val match = Regex("charset=([\\w-]+)", RegexOption.IGNORE_CASE).find(contentType ?: "")
+        val name = match?.groupValues?.getOrNull(1)
+        return runCatching { Charset.forName(name ?: "UTF-8") }.getOrDefault(Charsets.UTF_8)
+    }
+}
+
+/** 联网搜索的本地偏好：记住上次选中的平台 */
+object OnlinePrefs {
+
+    private const val PREFS = "saltui_online"
+    private const val KEY_PLATFORM = "platform"
+    private const val DEFAULT = "wy"
+
+    fun platform(context: Context): String {
+        val value = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_PLATFORM, DEFAULT)
+        return value?.takeIf { it.isNotBlank() } ?: DEFAULT
+    }
+
+    fun setPlatform(context: Context, source: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_PLATFORM, source)
+            .apply()
+    }
+}

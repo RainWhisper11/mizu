@@ -1,0 +1,23 @@
+# Gradle / 构建产物
+.gradle/
+.kotlin/
+build/
+app/build/
+
+# 本地环境配置（含本机 SDK 路径）
+local.properties
+
+# 本地备份与截图
+.backup/
+.screenshots/
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# 打包产物
+*.apk
+*.aab
+*.jks
+*.keystore

@@ -1,0 +1,180 @@
+package com.rainw.saltui.ui
+
+import android.content.ContentUris
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.provider.MediaStore
+import android.util.LruCache
+import android.util.Size
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.moriafly.salt.ui.SaltTheme
+import com.rainw.saltui.data.Song
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
+
+object ArtCache {
+
+    private val cache = object : LruCache<String, ImageBitmap>(12 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            value.width * value.height * 4
+    }
+
+    private fun keyOf(song: Song, sizePx: Int) = "${song.key}@$sizePx"
+
+    fun peek(song: Song, sizePx: Int): ImageBitmap? = cache.get(keyOf(song, sizePx))
+
+    fun load(context: Context, song: Song, sizePx: Int): ImageBitmap? {
+        val key = keyOf(song, sizePx)
+        cache.get(key)?.let { return it }
+        val bitmap = decode(context, song, sizePx) ?: return null
+        val image = bitmap.asImageBitmap()
+        cache.put(key, image)
+        return image
+    }
+
+    private fun decode(context: Context, song: Song, sizePx: Int): Bitmap? {
+        // 联网歌曲：封面是远程地址，直接按 URL 下载
+        song.artworkUrl?.let { url ->
+            if (url.isNotBlank()) return loadFromUrl(url, sizePx)
+        }
+        if (song.uri.isNotEmpty()) {
+            return runCatching {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(context, Uri.parse(song.uri))
+                    retriever.embeddedPicture?.let { decodeScaled(it, sizePx) }
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            }.getOrNull()
+        }
+        return runCatching {
+            context.contentResolver.loadThumbnail(
+                ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id),
+                Size(sizePx, sizePx),
+                null
+            )
+        }.getOrNull()
+    }
+
+    private fun loadFromUrl(url: String, target: Int): Bitmap? = runCatching {
+        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 8000
+            readTimeout = 15000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "Mozilla/5.0")
+        }
+        try {
+            val bytes = connection.inputStream.use { it.readBytes() }
+            decodeScaled(bytes, target)
+        } finally {
+            connection.disconnect()
+        }
+    }.getOrNull()
+
+    private fun decodeScaled(bytes: ByteArray, target: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        val maxDimension = maxOf(bounds.outWidth, bounds.outHeight)
+        while (maxDimension / sample > target * 2 && sample < 16) {
+            sample *= 2
+        }
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
+        val currentMax = maxOf(bitmap.width, bitmap.height)
+        if (currentMax <= target) return bitmap
+        val scale = target.toFloat() / currentMax
+        val width = (bitmap.width * scale).toInt().coerceAtLeast(1)
+        val height = (bitmap.height * scale).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(bitmap, width, height, true)
+    }
+}
+
+@Composable
+fun rememberAlbumArt(song: Song, sizePx: Int = 256): ImageBitmap? {
+    val context = LocalContext.current
+    val art by produceState<ImageBitmap?>(
+        initialValue = ArtCache.peek(song, sizePx),
+        key1 = "${song.key}@$sizePx"
+    ) {
+        // 换歌时必须重新读取，不能因为旧封面非空就跳过
+        value = withContext(Dispatchers.IO) { ArtCache.load(context, song, sizePx) }
+    }
+    return art
+}
+
+@Composable
+fun AlbumArtImage(
+    art: ImageBitmap?,
+    modifier: Modifier = Modifier
+) {
+    if (art != null) {
+        Image(
+            bitmap = art,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            filterQuality = FilterQuality.Medium,
+            modifier = modifier
+        )
+    } else {
+        Box(
+            modifier = modifier.background(
+                Brush.linearGradient(
+                    listOf(
+                        SaltTheme.colors.highlight.copy(alpha = 0.35f),
+                        Color(0xFF2A2A2A)
+                    )
+                )
+            ),
+            contentAlignment = Alignment.Center
+        ) {
+            GlyphIcon(
+                glyph = Glyph.Note,
+                color = SaltTheme.colors.subText,
+                modifier = Modifier.size(28.dp)
+            )
+        }
+    }
+}
+
+@Composable
+fun AlbumCover(
+    art: ImageBitmap?,
+    size: Dp = 46.dp,
+    corner: Dp = 8.dp,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(corner)
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(shape)
+    ) {
+        AlbumArtImage(art = art, modifier = Modifier.size(size))
+    }
+}

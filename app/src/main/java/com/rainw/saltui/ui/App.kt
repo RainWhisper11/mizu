@@ -1,0 +1,811 @@
+package com.rainw.saltui.ui
+
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.moriafly.salt.ui.SaltConfigs
+import com.moriafly.salt.ui.SaltDynamicColors
+import com.moriafly.salt.ui.SaltTheme
+import com.moriafly.salt.ui.Text
+import com.moriafly.salt.ui.darkSaltColors
+import com.moriafly.salt.ui.dialog.BottomSheetDialog
+import com.moriafly.salt.ui.lightSaltColors
+import com.rainw.saltui.data.OnlineMusic
+import com.rainw.saltui.data.PlayerController
+import com.rainw.saltui.data.Song
+import com.rainw.saltui.data.rememberLibraryState
+import com.rainw.saltui.data.rememberLyricOverlaySettings
+import com.rainw.saltui.data.rememberPlaylistStore
+import com.rainw.saltui.data.rememberSortSettings
+import com.rainw.saltui.ui.pages.CreatePlaylistDialog
+import com.rainw.saltui.ui.pages.LibraryPage
+import com.rainw.saltui.ui.pages.PlaylistDetailPage
+import com.rainw.saltui.ui.pages.PlaylistRow
+import com.rainw.saltui.ui.pages.PlaylistsPage
+import com.rainw.saltui.ui.pages.SettingsPage
+import com.rainw.saltui.ui.pages.SettingsSub
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class SaltPage(val label: String, val glyph: Glyph) {
+    Library("媒体库", Glyph.Note),
+    Playlists("歌单", Glyph.More),
+    Settings("设置 / 组件", Glyph.Chevron)
+}
+
+/** 整页切换用的状态：页面 + 当前打开的歌单 / 设置子页 + 是否为返回操作 */
+private data class PageState(
+    val page: SaltPage,
+    val playlistId: String?,
+    val settingsSub: String?,
+    val backward: Boolean
+)
+
+@Composable
+fun App() {
+    // 跟随系统深浅色；手动切换后改为自定义
+    val systemDark = isSystemInDarkTheme()
+    var followSystem by rememberSaveable { mutableStateOf(true) }
+    var darkPref by rememberSaveable { mutableStateOf(systemDark) }
+    val isDark = if (followSystem) systemDark else darkPref
+
+    SaltTheme(
+        configs = SaltConfigs.default(isDarkTheme = isDark),
+        dynamicColors = SaltDynamicColors(
+            light = lightSaltColors().copy(
+                background = Color(0xFFF3F3F3)
+            ),
+            dark = darkSaltColors().copy(
+                background = Color.Black,
+                subBackground = Color(0xFF151515),
+                popup = Color(0xFF1E1E1E)
+            )
+        )
+    ) {
+        val context = LocalContext.current
+        // 联网音源插件只需要一次应用级 Context（assets 里的 JS 在后台线程懒加载）
+        remember(context) { OnlineMusic.init(context) }
+        val library = rememberLibraryState()
+        val player = remember(context) { PlayerController(context) }
+        val overlaySettings = rememberLyricOverlaySettings()
+
+        // 列表项「+」：把歌曲设为下一首播放并给出提示
+        val playNextWithToast: (Song) -> Unit = { song ->
+            player.playNext(song)
+            Toast.makeText(context, "已设置为下一首播放", Toast.LENGTH_SHORT).show()
+        }
+
+        // 是否在前台：退到后台时即使播放页展开，悬浮窗也要显示出来
+        var inForeground by remember { mutableStateOf(true) }
+        DisposableEffect(context) {
+            val activity = context as? ComponentActivity
+            val observer = LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_START -> inForeground = true
+                    Lifecycle.Event.ON_STOP -> inForeground = false
+                    else -> Unit
+                }
+            }
+            activity?.lifecycle?.addObserver(observer)
+            onDispose { activity?.lifecycle?.removeObserver(observer) }
+        }
+
+        DisposableEffect(player) {
+            onDispose { player.release() }
+        }
+
+        // 位置轮询放在后台线程，不依赖界面帧调度，退到后台也能继续推进
+        LaunchedEffect(player.isPlaying) {
+            if (!player.isPlaying) return@LaunchedEffect
+            withContext(Dispatchers.Default) {
+                while (isActive) {
+                    player.syncPosition()
+                    // 正常播放时每秒刷新一次进度，减少重绘
+                    delay(1000)
+                }
+            }
+        }
+
+        // 歌词单独用高频时钟驱动（80ms），切行不会慢半拍
+        LaunchedEffect(player.isPlaying) {
+            if (!player.isPlaying) return@LaunchedEffect
+            withContext(Dispatchers.Default) {
+                while (isActive) {
+                    player.syncLyricPosition()
+                    delay(80)
+                }
+            }
+        }
+
+        // 媒体库就绪后恢复上次播放的歌曲与进度（暂停状态）
+        LaunchedEffect(library.songs) {
+            player.restore(library.songs)
+        }
+
+        var pageName by rememberSaveable { mutableStateOf(SaltPage.Library.name) }
+        // 版本升级后旧页面名可能已不存在（如「最近播放」被移除），回退到媒体库
+        val current = SaltPage.entries.firstOrNull { it.name == pageName } ?: SaltPage.Library
+        var searchOpen by rememberSaveable { mutableStateOf(false) }
+        // 联网搜索页：从搜索页里的「前往联网搜索」进入
+        var onlineSearchOpen by rememberSaveable { mutableStateOf(false) }
+        var playerPage by rememberSaveable { mutableStateOf(0) }
+        var metrics by remember { mutableStateOf(MiniMetrics()) }
+        val progress = remember { Animatable(0f) }
+        // 是否处于收起过程：用于让底栏区域在收起动画中仍能点击/上扫打断
+        var closing by remember { mutableStateOf(false) }
+        val scope = rememberCoroutineScope()
+        val entries = remember { SaltPage.entries.map { NavEntry(it.label, it.glyph) } }
+
+        val sortSettings = rememberSortSettings()
+        val playlists = rememberPlaylistStore()
+        // 整页切换方向：false 为前进（新页面从右往左滑入），true 为返回（从左往右）
+        var navBackward by remember { mutableStateOf(false) }
+        // 打开的歌单（歌单页内部二级页面）：空表示停留在歌单列表
+        var openedPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
+        val openedPlaylist = playlists.playlists.firstOrNull { it.id == openedPlaylistId }
+        val openedPlaylistSongs = remember(openedPlaylist, library.songs) {
+            openedPlaylist?.let { playlists.songsOf(it, library.songs) } ?: emptyList()
+        }
+        // 设置页子页面（悬浮窗歌词 / 歌词样式）：空表示停留在设置列表
+        var settingsSubName by rememberSaveable { mutableStateOf<String?>(null) }
+        val settingsSubPage = settingsSubName?.let {
+            SettingsSub.entries.firstOrNull { sub -> sub.name == it }
+        }
+        // 多选模式与选中集合
+        var selectionMode by remember { mutableStateOf(false) }
+        var selectedKeys by remember { mutableStateOf(setOf<String>()) }
+        var playlistPickerOpen by remember { mutableStateOf(false) }
+        var deleteConfirmOpen by remember { mutableStateOf(false) }
+        val exitSelection: () -> Unit = {
+            selectionMode = false
+            selectedKeys = emptySet()
+        }
+        val selectedSongs = library.songs.filter { it.key in selectedKeys }
+
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(SaltTheme.colors.background)
+        ) {
+            val screenHeightPx = constraints.maxHeight.toFloat()
+            // 拖动期间累积的目标顶边（-1 表示尚未开始拖动）
+            var dragTop by remember { mutableFloatStateOf(-1f) }
+
+            val openPlayer: (Int) -> Unit = { target ->
+                if (player.current != null) {
+                    playerPage = target
+                    closing = false
+                    dragTop = -1f
+                    scope.launch {
+                        progress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = tween(
+                                durationMillis = 1320,
+                                // 起步更快、收尾保持缓慢
+                                easing = CubicBezierEasing(0.08f, 0.72f, 0.22f, 1f)
+                            )
+                        )
+                    }
+                }
+            }
+            val closePlayer: () -> Unit = {
+                closing = true
+                dragTop = -1f
+                scope.launch {
+                    progress.animateTo(
+                        targetValue = 0f,
+                        animationSpec = tween(
+                            durationMillis = 720,
+                            // 一按下就立刻有反馈，收尾仍偏缓
+                            easing = CubicBezierEasing(0.15f, 0.55f, 0.25f, 1f)
+                        )
+                    )
+                }
+            }
+            // 拖动期间累积的目标顶边（-1 表示尚未开始拖动）。
+            // 不能每次都从 progress 反算，否则同一帧里连续到达的位移会互相覆盖，表现为拖不动。
+            val currentDragProgress: () -> Float = {
+                val barTop = metrics.barTop
+                if (dragTop >= 0f && barTop > 0f) {
+                    val grow = ((barTop - dragTop) / barTop).coerceIn(0f, 1f)
+                    (inverseSmoothstep(grow) * 0.90f).coerceIn(0f, 1f)
+                } else {
+                    progress.value
+                }
+            }
+            // 按住拖动时 1:1 跟手：手指移动多少像素，面板顶边就移动多少像素。
+            // 面板顶边 = barTop * (1 - smoothstep(0, 0.9, p))，所以先算目标顶边，再反推进度。
+            val dragProgress: (Float) -> Unit = { delta ->
+                val barTop = metrics.barTop
+                if (barTop <= 0f) {
+                    scope.launch {
+                        progress.snapTo(
+                            (progress.value - delta / screenHeightPx).coerceIn(0f, 1f)
+                        )
+                    }
+                } else {
+                    if (dragTop < 0f) {
+                        dragTop = barTop * (1f - smoothstep(0f, 0.90f, progress.value))
+                    }
+                    // delta 向下为正：面板顶边跟着手指同向移动（上滑 delta<0，顶边上移）
+                    dragTop = (dragTop + delta).coerceIn(0f, barTop)
+                    val grow = ((barTop - dragTop) / barTop).coerceIn(0f, 1f)
+                    val next = (inverseSmoothstep(grow) * 0.90f).coerceIn(0f, 1f)
+                    scope.launch { progress.snapTo(next) }
+                }
+            }
+            // 覆盖层与底栏的显示/隐藏共用同一个阈值，避免两者错开导致闪烁
+            val overlayMounted = progress.value > 0.005f
+            // 侧栏展开进度：浮层要和页面内容同步右移，否则收起动画中的底栏会错位
+            var drawerProgress by remember { mutableStateOf(0f) }
+            val drawer = remember { DrawerController() }
+            val drawerPx = with(LocalDensity.current) { SidebarPanelWidth.toPx() }
+            val settleOpen: (Float) -> Unit = { velocity ->
+                // 轻扫（速度）或已经滑出一段距离（进度）都直接完成过渡
+                val now = currentDragProgress()
+                val target = when {
+                    velocity < -600f -> 1f
+                    velocity > 600f -> 0f
+                    now > 0.10f -> 1f
+                    else -> 0f
+                }
+                closing = target <= 0f
+                dragTop = -1f
+                scope.launch {
+                    progress.animateTo(
+                        targetValue = target,
+                        animationSpec = tween(
+                            durationMillis = if (target > 0f) 1050 else 620,
+                            easing = if (target > 0f) {
+                                CubicBezierEasing(0.08f, 0.72f, 0.22f, 1f)
+                            } else {
+                                CubicBezierEasing(0.15f, 0.55f, 0.25f, 1f)
+                            }
+                        )
+                    )
+                }
+            }
+            val settleClose: (Float) -> Unit = { velocity ->
+                val now = currentDragProgress()
+                val target = when {
+                    velocity > 600f -> 0f
+                    velocity < -600f -> 1f
+                    now < 0.90f -> 0f
+                    else -> 1f
+                }
+                closing = target <= 0f
+                dragTop = -1f
+                scope.launch {
+                    progress.animateTo(
+                        targetValue = target,
+                        animationSpec = tween(
+                            durationMillis = if (target > 0f) 740 else 850,
+                            easing = if (target > 0f) {
+                                CubicBezierEasing(0.08f, 0.72f, 0.22f, 1f)
+                            } else {
+                                CubicBezierEasing(0.15f, 0.55f, 0.25f, 1f)
+                            }
+                        )
+                    )
+                }
+            }
+
+            // 非媒体库页面按返回：回到媒体库
+            BackHandler(enabled = current != SaltPage.Library) {
+                exitSelection()
+                navBackward = true
+                openedPlaylistId = null
+                settingsSubName = null
+                pageName = SaltPage.Library.name
+            }
+            // 歌单详情按返回：先回到歌单列表
+            BackHandler(enabled = current == SaltPage.Playlists && openedPlaylist != null) {
+                navBackward = true
+                openedPlaylistId = null
+            }
+            // 设置子页面按返回：先回到设置列表
+            BackHandler(enabled = current == SaltPage.Settings && settingsSubPage != null) {
+                navBackward = true
+                settingsSubName = null
+            }
+            // 多选模式：返回键先退出多选
+            BackHandler(enabled = selectionMode) { exitSelection() }
+
+            SidebarScaffold(
+                title = when {
+                    current == SaltPage.Playlists && openedPlaylist != null -> openedPlaylist.name
+                    current == SaltPage.Settings && settingsSubPage != null -> settingsSubPage.title
+                    else -> current.label
+                },
+                entries = entries,
+                selectedIndex = current.ordinal,
+                onSelect = {
+                    exitSelection()
+                    navBackward = false
+                    openedPlaylistId = null
+                    settingsSubName = null
+                    pageName = SaltPage.entries[it].name
+                },
+                // 设置子页面：顶栏左侧换成返回键
+                onBack = if (current == SaltPage.Settings && settingsSubPage != null) {
+                    {
+                        navBackward = true
+                        settingsSubName = null
+                    }
+                } else {
+                    null
+                },
+                onSearch = { searchOpen = true },
+                // 搜索键只在歌曲列表页出现：媒体库、歌单详情；歌单列表无搜索
+                showSearch = current == SaltPage.Library ||
+                    (current == SaltPage.Playlists && openedPlaylist != null),
+                miniPlayer = {
+                    // 多选操作栏固定在底栏上方
+                    Column {
+                        if (selectionMode) {
+                            SelectionBar(
+                                count = selectedKeys.size,
+                                onDelete = { deleteConfirmOpen = true },
+                                onAddToPlaylist = { playlistPickerOpen = true },
+                                onPlaySelected = {
+                                    val queued = selectedSongs
+                                    if (queued.isNotEmpty()) {
+                                        player.play(queued.first(), queued)
+                                        exitSelection()
+                                    }
+                                }
+                            )
+                        }
+                        MiniPlayerBar(
+                            controller = player,
+                            onOpen = { openPlayer(playerPage) },
+                            onDragUp = dragProgress,
+                            onDragEnd = settleOpen,
+                            onMetrics = { metrics = it },
+                            // 转场期间由播放页内的底栏副本接管（它从面板顶边随面板落回原位）
+                            alpha = if (overlayMounted) 0f else 1f
+                        )
+                    }
+                },
+                onDrawerProgress = { drawerProgress = it },
+                drawerController = drawer,
+                // 浮层在上面压了同款遮罩，这里把自带的关掉，避免叠成双倍
+                scrimScale = if (overlayMounted) 0f else 1f
+            ) {
+                // 整页切换：前进时新页面从右往左滑入，返回时从左往右
+                AnimatedContent(
+                    targetState = PageState(current, openedPlaylistId, settingsSubName, navBackward),
+                    transitionSpec = {
+                        slideInHorizontally(
+                            animationSpec = tween(
+                                durationMillis = 320,
+                                easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                            )
+                        ) { if (targetState.backward) -it else it } togetherWith
+                            fadeOut(tween(200))
+                    },
+                    label = "pageSwitch"
+                ) { state ->
+                    when (state.page) {
+                        SaltPage.Library -> LibraryPage(
+                            library = library,
+                            currentKey = player.current?.key,
+                            sortSettings = sortSettings,
+                            selectionMode = selectionMode,
+                            selectedKeys = selectedKeys,
+                            onToggleSelection = { song ->
+                                selectedKeys = if (song.key in selectedKeys) {
+                                    selectedKeys - song.key
+                                } else {
+                                    selectedKeys + song.key
+                                }
+                            },
+                            onEnterSelection = {
+                                selectionMode = true
+                                selectedKeys = emptySet()
+                            },
+                            onExitSelection = exitSelection,
+                            onPlay = { song ->
+                                // 点正在播放的歌：直接展开播放界面，而不是从头重播
+                                if (song.key == player.current?.key) {
+                                    openPlayer(playerPage)
+                                } else {
+                                    player.play(song, library.songs)
+                                }
+                            },
+                            // 随机播放一首，不展开播放页
+                            onShufflePlay = {
+                                val pool = library.songs.filter { it.key != player.current?.key }
+                                val pick = pool.randomOrNull() ?: library.songs.randomOrNull()
+                                if (pick != null) player.play(pick, library.songs)
+                            },
+                            onPlayNext = playNextWithToast
+                        )
+
+                        SaltPage.Playlists -> {
+                            val playlist = playlists.playlists.firstOrNull {
+                                it.id == state.playlistId
+                            }
+                            if (playlist != null) {
+                                val songs = playlists.songsOf(playlist, library.songs)
+                                PlaylistDetailPage(
+                                    songs = songs,
+                                    sortSettings = sortSettings,
+                                    currentKey = player.current?.key,
+                                    onPlay = { song -> player.play(song, songs) },
+                                    onPlayNext = playNextWithToast,
+                                    onShufflePlay = {
+                                        val pool = songs.filter {
+                                            it.key != player.current?.key
+                                        }
+                                        val pick = pool.randomOrNull() ?: songs.randomOrNull()
+                                        if (pick != null) player.play(pick, songs)
+                                    }
+                                )
+                            } else {
+                                PlaylistsPage(
+                                    store = playlists,
+                                    library = library.songs,
+                                    onOpenPlaylist = { target ->
+                                        navBackward = false
+                                        openedPlaylistId = target.id
+                                    }
+                                )
+                            }
+                        }
+                        SaltPage.Settings -> SettingsPage(
+                            isDark = isDark,
+                            followSystem = followSystem,
+                            onDarkChange = {
+                                darkPref = it
+                                followSystem = false
+                            },
+                            // 重新开启跟随后，深色开关回到系统当前值
+                            onFollowSystemChange = {
+                                followSystem = it
+                                darkPref = systemDark
+                            },
+                            overlaySettings = overlaySettings,
+                            library = library,
+                            subPage = state.settingsSub?.let { name ->
+                                SettingsSub.entries.firstOrNull { it.name == name }
+                            },
+                            onOpenSubPage = { sub ->
+                                navBackward = false
+                                settingsSubName = sub.name
+                            }
+                        )
+                    }
+                }
+            }
+
+            // 侧栏展开时，系统返回优先收起侧栏
+            BackHandler(enabled = drawerProgress > 0.001f) { drawer.close() }
+
+            // 搜索页：从右侧滑入，滑出收起
+            AnimatedVisibility(
+                visible = searchOpen,
+                modifier = Modifier.fillMaxSize(),
+                enter = slideInHorizontally(
+                    animationSpec = tween(
+                        durationMillis = 320,
+                        easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                    )
+                ) { it },
+                exit = slideOutHorizontally(
+                    animationSpec = tween(
+                        durationMillis = 240,
+                        easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                    )
+                ) { it }
+            ) {
+                SearchScreen(
+                    // 歌单详情里的搜索只作用于歌单内的歌曲
+                    songs = if (current == SaltPage.Playlists && openedPlaylist != null) {
+                        openedPlaylistSongs
+                    } else {
+                        library.songs
+                    },
+                    currentKey = player.current?.key,
+                    onClose = {
+                        searchOpen = false
+                        onlineSearchOpen = false
+                    },
+                    onPlay = { song ->
+                        val scope = if (current == SaltPage.Playlists && openedPlaylist != null) {
+                            openedPlaylistSongs
+                        } else {
+                            library.songs
+                        }
+                        player.play(song, scope)
+                    },
+                    onPlayNext = playNextWithToast,
+                    onOpenOnlineSearch = { onlineSearchOpen = true },
+                    backEnabled = !onlineSearchOpen
+                )
+            }
+
+            // 联网搜索页：压在搜索页之上，从右侧滑入
+            AnimatedVisibility(
+                visible = onlineSearchOpen,
+                modifier = Modifier.fillMaxSize(),
+                enter = slideInHorizontally(
+                    animationSpec = tween(
+                        durationMillis = 320,
+                        easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                    )
+                ) { it },
+                exit = slideOutHorizontally(
+                    animationSpec = tween(
+                        durationMillis = 240,
+                        easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                    )
+                ) { it }
+            ) {
+                OnlineSearchScreen(
+                    controller = player,
+                    currentKey = player.current?.key,
+                    playerOpen = overlayMounted,
+                    onClose = { onlineSearchOpen = false },
+                    onOpenPlayer = { openPlayer(playerPage) },
+                    onDragUp = dragProgress,
+                    onDragEnd = settleOpen,
+                    onMetrics = { metrics = it },
+                    onPlay = { song, list -> player.play(song, list) },
+                    onPlayNext = playNextWithToast,
+                    onDownloaded = { scope.launch { library.reload() } }
+                )
+            }
+
+            // 播放浮层画在搜索页之上：联网搜索里点底栏可以直接展开播放器
+            // 返回键注册在搜索页之后：浮层展开时优先收起浮层，回到联网搜索结果，而不是退回本地搜索
+            BackHandler(enabled = progress.value > 0.001f) { closePlayer() }
+            if (overlayMounted && player.current != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { translationX = drawerPx * drawerProgress }
+                ) {
+                    PlayerOverlay(
+                        p = progress.value,
+                        mini = metrics,
+                        page = playerPage,
+                        controller = player,
+                        closing = closing,
+                        onPageChange = { playerPage = it },
+                        onVerticalDrag = dragProgress,
+                        onDragEnd = settleClose,
+                        onBarDragEnd = settleOpen,
+                        onReopen = { openPlayer(playerPage) }
+                    )
+                }
+            }
+
+            // 浮层画在 scaffold 之上，会盖掉侧栏自带的遮罩：这里补一层同位移、同圆角的遮罩压在最上面
+            if (overlayMounted && drawerProgress > 0.001f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            translationX = drawerPx * drawerProgress
+                            shape = RoundedCornerShape(28.dp * drawerProgress)
+                            clip = true
+                        }
+                        .background(Color.Black.copy(alpha = 0.35f * drawerProgress))
+                )
+            }
+
+            // 添加到歌单：从多选操作栏打开，点歌单后加入并退出多选
+            if (playlistPickerOpen) {
+                var showCreatePlaylist by remember { mutableStateOf(false) }
+                AppBottomSheet(onDismissRequest = { playlistPickerOpen = false }) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            // 固定高度：歌单再少也保持同样的高度，下方留白
+                            .fillMaxHeight(0.55f)
+                            .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                            .background(SaltTheme.colors.popup)
+                            .navigationBarsPadding()
+                            .padding(vertical = 10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 20.dp, end = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "添加到歌单",
+                                modifier = Modifier.weight(1f),
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            // 直接在菜单里新建歌单
+                            GlyphButton(
+                                glyph = Glyph.Plus,
+                                onClick = { showCreatePlaylist = true },
+                                indication = null
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        val light = SaltTheme.colors.background.luminance() > 0.5f
+                        val rippleColor = if (light) RippleColorLight else RippleColorDark
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            if (playlists.playlists.isEmpty()) {
+                                Text(
+                                    text = "还没有歌单，点右上角「+」新建",
+                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+                                    color = SaltTheme.colors.subText,
+                                    fontSize = 14.sp
+                                )
+                            } else {
+                                playlists.playlists.forEach { playlist ->
+                                    val songs = playlists.songsOf(playlist, library.songs)
+                                    PlaylistRow(
+                                        playlist = playlist,
+                                        count = songs.size,
+                                        // 与歌单列表一致：封面取最后加入的歌曲
+                                        coverSong = songs.lastOrNull(),
+                                        rippleColor = rippleColor,
+                                        onClick = {
+                                            playlists.addSongs(
+                                                playlist.id,
+                                                selectedKeys.toList()
+                                            )
+                                            playlistPickerOpen = false
+                                            exitSelection()
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (showCreatePlaylist) {
+                    CreatePlaylistDialog(
+                        onDismiss = { showCreatePlaylist = false },
+                        onCreate = { name ->
+                            playlists.create(name)
+                            showCreatePlaylist = false
+                        }
+                    )
+                }
+            }
+
+            // 永久删除确认
+            if (deleteConfirmOpen) {
+                Dialog(onDismissRequest = { deleteConfirmOpen = false }) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(SaltTheme.colors.popup)
+                            .padding(20.dp)
+                    ) {
+                        Text(
+                            text = "永久删除",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "将删除选中的 ${selectedKeys.size} 个音频文件，删除后无法恢复。",
+                            color = SaltTheme.colors.subText,
+                            fontSize = 14.sp
+                        )
+                        Spacer(modifier = Modifier.height(18.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "取消",
+                                color = SaltTheme.colors.subText,
+                                fontSize = 14.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null
+                                    ) { deleteConfirmOpen = false }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "删除",
+                                color = Color(0xFFE5484D),
+                                fontSize = 14.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null
+                                    ) {
+                                        deleteConfirmOpen = false
+                                        val targets = selectedSongs
+                                        exitSelection()
+                                        scope.launch { library.deleteSongs(targets) }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 系统悬浮窗歌词：展开播放页或暂停时淡出
+            LyricOverlayWindow(
+                controller = player,
+                settings = overlaySettings,
+                hidden = (overlayMounted && inForeground) || !player.isPlaying,
+                highlightColor = SaltTheme.colors.highlight,
+                secondaryColor = SaltTheme.colors.subText
+            )
+        }
+    }
+}
