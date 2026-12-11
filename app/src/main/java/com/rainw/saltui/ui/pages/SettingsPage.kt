@@ -41,12 +41,14 @@ import com.moriafly.salt.ui.UnstableSaltUiApi
 import com.rainw.saltui.data.LibraryState
 import com.rainw.saltui.data.LyricOverlaySettings
 import com.rainw.saltui.data.MediaFolderStore
+import com.rainw.saltui.data.UpdateManager
 import kotlinx.coroutines.launch
 
-/** 设置页的两个子页面；null 表示停留在设置列表 */
+/** 设置页的子页面；null 表示停留在设置列表 */
 enum class SettingsSub(val title: String) {
     Overlay("悬浮窗歌词"),
-    LyricStyle("歌词样式")
+    LyricStyle("歌词样式"),
+    Debug("功能调试")
 }
 
 @OptIn(UnstableSaltUiApi::class)
@@ -58,6 +60,7 @@ fun SettingsPage(
     onFollowSystemChange: (Boolean) -> Unit,
     overlaySettings: LyricOverlaySettings,
     library: LibraryState,
+    update: UpdateManager,
     subPage: SettingsSub?,
     onOpenSubPage: (SettingsSub) -> Unit
 ) {
@@ -73,6 +76,11 @@ fun SettingsPage(
 
         SettingsSub.LyricStyle -> {
             LyricStylePage()
+            return
+        }
+
+        SettingsSub.Debug -> {
+            DebugPage(onTriggerUpdate = { update.showLatestAnyway() })
             return
         }
 
@@ -166,6 +174,33 @@ fun SettingsPage(
                 text = "强调色",
                 sub = "SaltUI 默认",
                 arrowType = ItemArrowType.None
+            )
+        }
+        item { ItemSpacer() }
+        item { SectionTitle(text = "更新") }
+        item {
+            ItemSwitcher(
+                state = update.autoCheck,
+                onChange = { update.updateAutoCheck(it) },
+                text = "自动检查更新"
+            )
+        }
+        item {
+            Item(
+                onClick = { update.check(manual = true) },
+                text = "立即检查更新",
+                sub = if (update.checking) "正在检查…" else "当前版本 ${update.currentVersion}",
+                arrowType = ItemArrowType.None
+            )
+        }
+        item { ItemSpacer() }
+        item { SectionTitle(text = "调试") }
+        item {
+            Item(
+                onClick = { onOpenSubPage(SettingsSub.Debug) },
+                text = "功能调试",
+                sub = "调试用功能",
+                arrowType = ItemArrowType.Arrow
             )
         }
     }

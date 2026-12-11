@@ -73,6 +73,7 @@ import com.rainw.saltui.data.rememberLibraryState
 import com.rainw.saltui.data.rememberLyricOverlaySettings
 import com.rainw.saltui.data.rememberPlaylistStore
 import com.rainw.saltui.data.rememberSortSettings
+import com.rainw.saltui.data.rememberUpdateManager
 import com.rainw.saltui.ui.pages.CreatePlaylistDialog
 import com.rainw.saltui.ui.pages.LibraryPage
 import com.rainw.saltui.ui.pages.PlaylistDetailPage
@@ -127,6 +128,7 @@ fun App() {
         val library = rememberLibraryState()
         val player = remember(context) { PlayerController(context) }
         val overlaySettings = rememberLyricOverlaySettings()
+        val update = rememberUpdateManager()
 
         // 列表项「+」：把歌曲设为下一首播放并给出提示
         val playNextWithToast: (Song) -> Unit = { song ->
@@ -142,6 +144,8 @@ fun App() {
                 when (event) {
                     Lifecycle.Event.ON_START -> inForeground = true
                     Lifecycle.Event.ON_STOP -> inForeground = false
+                    // 从「安装未知应用」授权页返回后接着装
+                    Lifecycle.Event.ON_RESUME -> update.retryPendingInstall()
                     else -> Unit
                 }
             }
@@ -179,6 +183,18 @@ fun App() {
         // 媒体库就绪后恢复上次播放的歌曲与进度（暂停状态）
         LaunchedEffect(library.songs) {
             player.restore(library.songs)
+        }
+
+        // 打开软件时自动检查一次更新（开关关闭时不做任何请求）
+        LaunchedEffect(Unit) {
+            if (update.autoCheck) update.check(manual = false)
+        }
+
+        // 检查结果的一次性提示
+        LaunchedEffect(update.toast) {
+            val message = update.toast ?: return@LaunchedEffect
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            update.toast = null
         }
 
         var pageName by rememberSaveable { mutableStateOf(SaltPage.Library.name) }
@@ -526,6 +542,7 @@ fun App() {
                             },
                             overlaySettings = overlaySettings,
                             library = library,
+                            update = update,
                             subPage = state.settingsSub?.let { name ->
                                 SettingsSub.entries.firstOrNull { it.name == name }
                             },
@@ -806,6 +823,18 @@ fun App() {
                 highlightColor = SaltTheme.colors.highlight,
                 secondaryColor = SaltTheme.colors.subText
             )
+
+            // 更新提示：下载途中允许关掉，下载与安装由 UpdateManager 自己接着做
+            val updateInfo = update.latest
+            if (update.dialogVisible && updateInfo != null) {
+                UpdateDialog(
+                    info = updateInfo,
+                    progress = update.progress,
+                    downloading = update.downloading,
+                    onDismiss = { update.dialogVisible = false },
+                    onUpdate = { update.download() }
+                )
+            }
         }
     }
 }
