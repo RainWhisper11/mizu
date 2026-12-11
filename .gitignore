@@ -21,3 +21,6 @@ local.properties
 *.aab
 *.jks
 *.keystore
+
+# 本地约定文件（不随仓库发布）
+AGENTS.md
