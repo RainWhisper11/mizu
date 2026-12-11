@@ -48,15 +48,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.moriafly.salt.ui.Item
 import com.moriafly.salt.ui.ItemArrowType
 import com.moriafly.salt.ui.ItemSpacer
 import com.moriafly.salt.ui.ItemSwitcher
-import com.moriafly.salt.ui.ItemTip
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
-import com.moriafly.salt.ui.dialog.YesNoDialog
 import com.rainw.saltui.data.LyricOverlaySettings
 import com.rainw.saltui.data.LyricOverlayStyle
 import com.rainw.saltui.ui.Glyph
@@ -112,15 +109,6 @@ fun LyricOverlayPage(
                     text = "显示悬浮窗歌词"
                 )
             }
-            item {
-                ItemTip(
-                    text = when {
-                        style.enabled && permitted -> "播放中显示在屏幕上层；展开播放页或暂停时淡出。"
-                        !permitted -> "尚未授予「显示在其他应用上层」权限，打开开关后会跳转授权。"
-                        else -> "打开后会申请悬浮窗权限。"
-                    }
-                )
-            }
             item { SectionTitle("文字") }
             item {
                 OverlaySlider(
@@ -169,9 +157,6 @@ fun LyricOverlayPage(
                 )
             }
             item {
-                ItemTip(text = "淡出距离默认取半个原文行高，这里在此基础上加减。")
-            }
-            item {
                 Item(
                     onClick = { showColorDialog = true },
                     text = "颜色",
@@ -183,24 +168,12 @@ fun LyricOverlayPage(
                     arrowType = ItemArrowType.Arrow
                 )
             }
-            item {
-                ItemTip(text = "原文与译文共用同一个颜色和透明度；默认跟随主题强调色。")
-            }
             item { SectionTitle("对齐与位置") }
             item {
                 ItemSwitcher(
                     state = style.alignLeft,
                     onChange = { settings.update { s -> s.copy(alignLeft = it) } },
                     text = "靠左对齐"
-                )
-            }
-            item {
-                ItemTip(
-                    text = if (style.alignLeft) {
-                        "当前靠左对齐，横向偏移为 0 时贴左侧留白。"
-                    } else {
-                        "当前居中，横向偏移为 0 时保持居中。"
-                    }
                 )
             }
             item {
@@ -227,28 +200,20 @@ fun LyricOverlayPage(
                     onChange = { settings.update { s -> s.copy(yFraction = it) } }
                 )
             }
-            item { ItemTip(text = "纵向位置允许负值，可把歌词顶到状态栏以外。") }
             item { ItemSpacer() }
             item { ResetDefaultsButton(onClick = { confirmReset = true }) }
-            item {
-                ItemTip(text = "恢复默认会重置字号、位置、颜色等全部悬浮窗设置。")
-            }
         }
     }
 
     if (confirmReset) {
-        YesNoDialog(
-            {
+        ConfirmDialog(
+            title = "恢复默认设置",
+            message = "确定要把悬浮窗歌词的全部设置恢复为默认值吗？",
+            onConfirm = {
                 settings.update { LyricOverlayStyle() }
                 confirmReset = false
             },
-            { confirmReset = false },
-            DialogProperties(),
-            "恢复默认设置",
-            "确定要把悬浮窗歌词的全部设置恢复为默认值吗？",
-            {},
-            "恢复",
-            "取消"
+            onDismiss = { confirmReset = false }
         )
     }
 

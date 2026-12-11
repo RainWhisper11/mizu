@@ -27,10 +27,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.DialogProperties
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
-import com.moriafly.salt.ui.dialog.YesNoDialog
 import com.rainw.saltui.ui.LyricStyle
 import com.rainw.saltui.ui.LyricStyleHolder
 import java.util.Locale
@@ -96,11 +94,6 @@ fun LyricStylePage() {
                     .padding(horizontal = 12.dp, vertical = 4.dp)
             )
         }
-        Text(
-            text = "修改立即生效并长期保存。",
-            color = SaltTheme.colors.subText,
-            fontSize = 12.sp
-        )
         Spacer(modifier = Modifier.height(24.dp))
         // 恢复默认（与悬浮窗歌词设置页共用同一个按钮样式）
         ResetDefaultsButton(onClick = { confirmReset = true })
@@ -108,18 +101,14 @@ fun LyricStylePage() {
     }
 
     if (confirmReset) {
-        YesNoDialog(
-            {
+        ConfirmDialog(
+            title = "恢复默认设置",
+            message = "确定要把歌词样式恢复为默认值吗？",
+            onConfirm = {
                 LyricStyleHolder.update(LyricStyle())
                 confirmReset = false
             },
-            { confirmReset = false },
-            DialogProperties(),
-            "恢复默认设置",
-            "确定要把歌词样式恢复为默认值吗？",
-            {},
-            "恢复",
-            "取消"
+            onDismiss = { confirmReset = false }
         )
     }
 }
