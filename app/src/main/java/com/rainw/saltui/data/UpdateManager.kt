@@ -49,8 +49,8 @@ class UpdateManager(private val context: Context) {
     private val prefs = context.getSharedPreferences("update", Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
-    /** 自动检查更新开关，改动立即落盘 */
-    var autoCheck by mutableStateOf(prefs.getBoolean(KEY_AUTO_CHECK, false))
+    /** 自动检查更新开关，默认打开，改动立即落盘 */
+    var autoCheck by mutableStateOf(prefs.getBoolean(KEY_AUTO_CHECK, true))
         private set
 
     fun updateAutoCheck(value: Boolean) {
