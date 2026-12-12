@@ -52,6 +52,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -101,6 +102,14 @@ data class LyricStyle(
     val highlightSize: Float = 24f,
     val normalSize: Float = 22f,
     val translationSize: Float = 17f,
+    // 假名标注字号：0 表示不显示
+    val rubySize: Float = 13f,
+    // 假名与原文的间距（可为负，往下压）
+    val rubyGap: Float = 0f,
+    // 折行后（第二行起）单独使用的假名与原文间距
+    val rubyGapWrap: Float = 0f,
+    // 有假名时额外的换行间距
+    val rubyLineSpacing: Float = 0f,
     val lineSpacing: Float = 8.5f,
     val translationGap: Float = 6.5f,
     val sidePadding: Float = 24f,
@@ -124,6 +133,10 @@ object LyricStyleHolder {
             highlightSize = p.getFloat("highlight", 24f),
             normalSize = p.getFloat("normal", 22f),
             translationSize = p.getFloat("translation", 17f),
+            rubySize = p.getFloat("ruby_size", 13f),
+            rubyGap = p.getFloat("ruby_gap", 0f),
+            rubyGapWrap = p.getFloat("ruby_gap_wrap", 0f),
+            rubyLineSpacing = p.getFloat("ruby_line_spacing", 0f),
             lineSpacing = p.getFloat("line_spacing", 8.5f),
             translationGap = p.getFloat("translation_gap", 6.5f),
             sidePadding = p.getFloat("side_padding", 24f),
@@ -139,6 +152,10 @@ object LyricStyleHolder {
             ?.putFloat("highlight", next.highlightSize)
             ?.putFloat("normal", next.normalSize)
             ?.putFloat("translation", next.translationSize)
+            ?.putFloat("ruby_size", next.rubySize)
+            ?.putFloat("ruby_gap", next.rubyGap)
+            ?.putFloat("ruby_gap_wrap", next.rubyGapWrap)
+            ?.putFloat("ruby_line_spacing", next.rubyLineSpacing)
             ?.putFloat("line_spacing", next.lineSpacing)
             ?.putFloat("translation_gap", next.translationGap)
             ?.putFloat("side_padding", next.sidePadding)
@@ -373,22 +390,33 @@ private fun LyricsPage(
     val listState = rememberLazyListState()
     var anchorPx by remember { mutableStateOf(0) }
     var viewportPx by remember { mutableStateOf(0) }
+    val density = LocalDensity.current
+    // 粗略的一行高度的一半：让首行在滚动到最顶时正好落在锚点（居中）
+    val halfRowPx = with(density) { (style.normalSize * 1.42f / 2f).dp.toPx() }
     val currentIndex = if (lyrics != null && lyrics.synced) lyrics.indexAt(position) else -1
 
     LaunchedEffect(currentIndex, anchorPx, lyrics) {
-        if (lyrics == null || !lyrics.synced || currentIndex < 0 || anchorPx <= 0) {
+        if (lyrics == null || !lyrics.synced || anchorPx <= 0) {
+            return@LaunchedEffect
+        }
+        // 还没有高亮行（刚开播 / 第一行还没到）：直接回到最顶，让第一行歌词居中
+        if (currentIndex < 0) {
+            if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
+                listState.scrollToItem(0)
+            }
             return@LaunchedEffect
         }
         // 列表首尾各有一个占位 item（索引整体 +1），所以歌词行的 item 索引是 currentIndex + 1。
         // 不用 contentPadding，避免偏移语义歧义；改为按当前行实际位置平滑滚动到锚点。
+        // 对齐的是行中心而不是行顶边：首行滚到最顶时也能居中。
         val targetItem = currentIndex + 1
         val visible = listState.layoutInfo.visibleItemsInfo
             .firstOrNull { it.index == targetItem }
         if (visible != null) {
-            val delta = visible.offset - anchorPx
+            val delta = visible.offset + visible.size / 2f - anchorPx
             if (abs(delta) > 2) {
                 listState.animateScrollBy(
-                    delta.toFloat(),
+                    delta,
                     tween(
                         durationMillis = 700,
                         easing = CubicBezierEasing(0.42f, 0f, 0.2f, 1f)
@@ -397,10 +425,12 @@ private fun LyricsPage(
             }
         } else {
             listState.scrollToItem(targetItem)
+            // 布局信息要等下一帧才更新，否则读到旧位置会导致停在行顶而不是居中
+            withFrameNanos { }
             val info = listState.layoutInfo.visibleItemsInfo
                 .firstOrNull { it.index == targetItem }
             if (info != null) {
-                listState.scrollBy((info.offset - anchorPx).toFloat())
+                listState.scrollBy(info.offset + info.size / 2f - anchorPx)
             }
         }
     }
@@ -461,11 +491,14 @@ private fun LyricsPage(
                             end = style.sidePadding.dp
                         )
                     ) {
-                        // 首尾占位：让第一行/最后一行也能停在锚点上（用真实 item，偏移更可靠）
+                        // 首尾占位：让第一行/最后一行也能停在锚点上（用真实 item，偏移更可靠）。
+                        // 顶部占位少半行，首行滚到最顶时正好居中。
                         item(key = "top-space") {
                             Spacer(
                                 modifier = Modifier.height(
-                                    with(LocalDensity.current) { anchorPx.toDp() }
+                                    with(density) {
+                                        (anchorPx - halfRowPx).coerceAtLeast(0f).toDp()
+                                    }
                                 )
                             )
                         }
@@ -621,12 +654,16 @@ private fun LyricRow(
                 )
             }
     ) {
-        Text(
+        RubyText(
             text = line.text,
+            hasTranslation = !line.translation.isNullOrBlank(),
             color = Color.White.copy(alpha = 0.3f + 0.7f * emphasis),
-            fontSize = layoutSize.sp,
-            fontWeight = FontWeight.Normal,
-            lineHeight = (style.normalSize * 1.42f).sp,
+            fontSizeSp = layoutSize,
+            lineHeightSp = style.normalSize * 1.42f,
+            rubySizeSp = style.rubySize,
+            rubyGapDp = style.rubyGap,
+            rubyGapWrapDp = style.rubyGapWrap,
+            rubyLineSpacingDp = style.rubyLineSpacing,
             modifier = Modifier
                 .fillMaxWidth()
                 .offset(x = (-opticalShift).dp)

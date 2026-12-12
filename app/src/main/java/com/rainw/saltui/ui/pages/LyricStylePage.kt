@@ -18,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +59,20 @@ fun LyricStylePage() {
         }
         StyleSlider("译文字号", style.translationSize, 8f, 24f, 0.5f, "sp") {
             LyricStyleHolder.update(style.copy(translationSize = it))
+        }
+        // 日文汉字的假名标注字号，0 表示不显示
+        StyleSlider("假名大小", style.rubySize, 0f, 26f, 0.5f, "sp") {
+            LyricStyleHolder.update(LyricStyleHolder.style.copy(rubySize = it))
+        }
+        StyleSlider("假名与原文间距", style.rubyGap, -20f, 12f, 0.5f, "dp") {
+            LyricStyleHolder.update(LyricStyleHolder.style.copy(rubyGap = it))
+        }
+        // 折行后（第二行起）单独调，方便对齐第一行
+        StyleSlider("假名间距（换行后）", style.rubyGapWrap, -20f, 12f, 0.5f, "dp") {
+            LyricStyleHolder.update(LyricStyleHolder.style.copy(rubyGapWrap = it))
+        }
+        StyleSlider("假名换行间距", style.rubyLineSpacing, 0f, 30f, 0.5f, "dp") {
+            LyricStyleHolder.update(LyricStyleHolder.style.copy(rubyLineSpacing = it))
         }
         StyleSlider("左右边距", style.sidePadding, 0f, 64f, 1f, "dp") {
             LyricStyleHolder.update(style.copy(sidePadding = it))
@@ -140,6 +155,9 @@ private fun StyleSlider(
         return ((clamped / step).roundToLong() * step).coerceIn(min, max)
     }
 
+    // pointerInput 只创建一次，闭包里必须拿最新回调，否则拖动时会用旧样式把其它项覆盖掉
+    val currentOnChange by rememberUpdatedState(onChange)
+
     Column(modifier = Modifier.padding(vertical = 6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(text = label, fontSize = 14.sp)
@@ -162,7 +180,7 @@ private fun StyleSlider(
                     detectTapGestures { offset ->
                         if (size.width > 0) {
                             val fraction = (offset.x / size.width).coerceIn(0f, 1f)
-                            onChange(quantize(min + (max - min) * fraction))
+                            currentOnChange(quantize(min + (max - min) * fraction))
                         }
                     }
                 }
@@ -170,7 +188,7 @@ private fun StyleSlider(
                     detectDragGestures { change, _ ->
                         if (size.width > 0) {
                             val fraction = (change.position.x / size.width).coerceIn(0f, 1f)
-                            onChange(quantize(min + (max - min) * fraction))
+                            currentOnChange(quantize(min + (max - min) * fraction))
                         }
                     }
                 }
