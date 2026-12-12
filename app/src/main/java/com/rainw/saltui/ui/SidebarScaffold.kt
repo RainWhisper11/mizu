@@ -371,7 +371,7 @@ private fun SidebarPanel(
         }
         Spacer(modifier = Modifier.weight(1f))
         Text(
-            text = "phase 1 · build 0.2",
+            text = "phase 2 · build 0.3",
             modifier = Modifier
                 .navigationBarsPadding()
                 .padding(start = 22.dp, end = 22.dp, top = 22.dp, bottom = 18.dp),
