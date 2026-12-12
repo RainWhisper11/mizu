@@ -134,7 +134,7 @@ fun LyricOverlayPage(
             }
             item {
                 OverlaySlider(
-                    label = "译文间距",
+                    label = "译文间距（日文原文）",
                     value = style.lineGapDp,
                     min = -40f,
                     max = 80f,
@@ -142,6 +142,18 @@ fun LyricOverlayPage(
                     unit = "dp",
                     signed = true,
                     onChange = { settings.update { s -> s.copy(lineGapDp = it) } }
+                )
+            }
+            item {
+                OverlaySlider(
+                    label = "译文间距（英文原文）",
+                    value = style.lineGapEnDp,
+                    min = -40f,
+                    max = 80f,
+                    step = 0.5f,
+                    unit = "dp",
+                    signed = true,
+                    onChange = { settings.update { s -> s.copy(lineGapEnDp = it) } }
                 )
             }
             item {

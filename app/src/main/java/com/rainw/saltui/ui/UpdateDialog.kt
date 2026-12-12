@@ -22,6 +22,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -76,7 +77,8 @@ fun UpdateDialog(
                         .weight(1f)
                         .height(48.dp)
                         .clip(RoundedCornerShape(14.dp))
-                        .background(SaltTheme.colors.subBackground)
+                        // 亮色下 subBackground 和弹窗底色几乎一样，用文字色蒙一层保证分得清
+                        .background(SaltTheme.colors.text.copy(alpha = 0.08f))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -113,6 +115,7 @@ fun UpdateDialog(
                 ) {
                     Text(
                         text = if (downloading) "${progress.coerceIn(0, 100)}%" else "更新",
+                        color = if (downloading) SaltTheme.colors.subText else Color.White,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold
                     )

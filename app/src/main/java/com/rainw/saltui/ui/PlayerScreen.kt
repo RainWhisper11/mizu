@@ -1,5 +1,11 @@
 package com.rainw.saltui.ui
 
+import android.content.Context
+import android.content.Intent
+import android.media.audiofx.AudioEffect
+import android.os.SystemClock
+import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
@@ -40,6 +46,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -64,6 +71,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
@@ -72,15 +80,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.moriafly.salt.ui.ItemSwitcher
+import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
+import com.moriafly.salt.ui.UnstableSaltUiApi
 import com.rainw.saltui.data.LyricLine
 import com.rainw.saltui.data.PlayMode
 import com.rainw.saltui.data.PlayerController
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.rainw.saltui.data.Song
 import com.rainw.saltui.data.formatDuration
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 data class LyricStyle(
@@ -135,7 +148,7 @@ object LyricStyleHolder {
     }
 }
 
-/** 播放页底部控件间距（dp），由播放页 Aa 面板的滑块调节 */
+/** 播放页底部控件间距（dp），由设置 → 歌词样式页的滑块调节 */
 object PlayerLayoutHolder {
     // 三大键与底部功能栏的距离
     var controlGapDp by mutableStateOf(6f)
@@ -203,6 +216,10 @@ fun PlayerScreen(
     page: Int,
     onPageChange: (Int) -> Unit,
     onOpenQueue: () -> Unit = {},
+    // 右下角横三点：打开当前歌曲的操作菜单
+    onMore: () -> Unit = {},
+    // 歌词页 Aa：跳到设置的歌词样式页
+    onOpenLyricStyle: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val song = controller.current ?: return
@@ -233,10 +250,15 @@ fun PlayerScreen(
             if (index == 0) {
                 CoverPage(song = song, loading = controller.loading)
             } else {
-                LyricsPage(controller = controller)
+                LyricsPage(controller = controller, onOpenLyricStyle = onOpenLyricStyle)
             }
         }
-        PlayerBottom(controller = controller, song = song, onOpenQueue = onOpenQueue)
+        PlayerBottom(
+            controller = controller,
+            song = song,
+            onOpenQueue = onOpenQueue,
+            onMore = onMore
+        )
     }
 }
 
@@ -342,12 +364,12 @@ private fun CoverPage(
 
 @Composable
 private fun LyricsPage(
-    controller: PlayerController
+    controller: PlayerController,
+    onOpenLyricStyle: () -> Unit
 ) {
     val style = LyricStyleHolder.style
     val lyrics = controller.lyrics
     val position = controller.lyricPositionMs + style.leadMs
-    var showPanel by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     var anchorPx by remember { mutableStateOf(0) }
     var viewportPx by remember { mutableStateOf(0) }
@@ -497,12 +519,12 @@ private fun LyricsPage(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable { showPanel = !showPanel }
+                        .clickable { onOpenLyricStyle() }
                         .padding(horizontal = 8.dp, vertical = 2.dp)
                 ) {
                     Text(
                         text = "Aa",
-                        color = if (showPanel) Color.White else Color.White.copy(alpha = 0.55f),
+                        color = Color.White.copy(alpha = 0.55f),
                         fontSize = 12.sp
                     )
                 }
@@ -513,10 +535,6 @@ private fun LyricsPage(
                     modifier = Modifier.size(18.dp)
                 )
             }
-        }
-
-        if (showPanel) {
-            PlayerLayoutPanel(onClose = { showPanel = false })
         }
     }
 }
@@ -643,146 +661,15 @@ private fun LyricRow(
 }
 
 @Composable
-private fun BoxScope.PlayerLayoutPanel(
-    onClose: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .align(Alignment.BottomCenter)
-            .padding(horizontal = 16.dp, vertical = 10.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xF0141414))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = "播放控件间距",
-                color = Color.White,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(modifier = Modifier.weight(1f))
-            Text(
-                text = "关闭",
-                color = Color.White.copy(alpha = 0.6f),
-                fontSize = 12.sp,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(onClick = onClose)
-                    .padding(horizontal = 8.dp, vertical = 2.dp)
-            )
-        }
-        DebugSlider(
-            "三大键与功能栏",
-            PlayerLayoutHolder.controlGapDp,
-            -40f,
-            40f,
-            0.5f,
-            "dp"
-        ) {
-            PlayerLayoutHolder.controlGapDp = it
-        }
-        DebugSlider(
-            "三大键与进度条",
-            PlayerLayoutHolder.progressGapDp,
-            -40f,
-            40f,
-            0.5f,
-            "dp"
-        ) {
-            PlayerLayoutHolder.progressGapDp = it
-        }
-        Text(
-            text = "歌词样式调节已移到 设置 / 组件 → 歌词样式",
-            color = Color.White.copy(alpha = 0.5f),
-            fontSize = 10.sp
-        )
-    }
-}
-
-private fun fmt(value: Float): String = String.format(Locale.US, "%.1f", value)
-
-@Composable
-private fun DebugSlider(
-    label: String,
-    value: Float,
-    min: Float,
-    max: Float,
-    step: Float,
-    unit: String,
-    onChange: (Float) -> Unit
-) {
-    fun quantize(raw: Float): Float {
-        val clamped = raw.coerceIn(min, max)
-        if (step <= 0f) return clamped
-        return ((clamped / step).roundToLong() * step).coerceIn(min, max)
-    }
-
-    Column {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = label,
-                color = Color.White.copy(alpha = 0.8f),
-                fontSize = 11.sp
-            )
-            Spacer(modifier = Modifier.weight(1f))
-            Text(
-                text = "${fmt(value)}$unit",
-                color = Color.White.copy(alpha = 0.6f),
-                fontSize = 11.sp
-            )
-        }
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(22.dp)
-                .pointerInput(min, max, step) {
-                    detectTapGestures { offset ->
-                        if (size.width > 0) {
-                            val fraction = (offset.x / size.width).coerceIn(0f, 1f)
-                            onChange(quantize(min + (max - min) * fraction))
-                        }
-                    }
-                }
-                .pointerInput(min, max, step) {
-                    detectDragGestures { change, _ ->
-                        if (size.width > 0) {
-                            val fraction = (change.position.x / size.width).coerceIn(0f, 1f)
-                            onChange(quantize(min + (max - min) * fraction))
-                        }
-                    }
-                }
-        ) {
-            val centerY = size.height / 2f
-            drawLine(
-                color = Color.White.copy(alpha = 0.2f),
-                start = Offset(0f, centerY),
-                end = Offset(size.width, centerY),
-                strokeWidth = 2.dp.toPx(),
-                cap = StrokeCap.Round
-            )
-            val fraction = ((value - min) / (max - min)).coerceIn(0f, 1f)
-            val x = size.width * fraction
-            drawLine(
-                color = Color.White.copy(alpha = 0.85f),
-                start = Offset(0f, centerY),
-                end = Offset(x, centerY),
-                strokeWidth = 2.dp.toPx(),
-                cap = StrokeCap.Round
-            )
-            drawCircle(color = Color.White, radius = 5.dp.toPx(), center = Offset(x, centerY))
-        }
-    }
-}
-
-@Composable
 private fun PlayerBottom(
     controller: PlayerController,
     song: Song,
-    onOpenQueue: () -> Unit
+    onOpenQueue: () -> Unit,
+    onMore: () -> Unit
 ) {
     val duration = controller.durationMs.takeIf { it > 0L } ?: song.durationMs
+    val context = LocalContext.current
+    var timerOpen by remember { mutableStateOf(false) }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -849,13 +736,19 @@ private fun PlayerBottom(
             PlayerIconButton(
                 glyph = Glyph.Timer,
                 size = 22.dp,
-                tint = Color.White.copy(alpha = 0.7f)
-            ) {}
+                tint = if (controller.sleepTimerEndsAt > 0L) {
+                    Color.White
+                } else {
+                    Color.White.copy(alpha = 0.7f)
+                },
+                onClick = { timerOpen = true }
+            )
             PlayerIconButton(
                 glyph = Glyph.Wave,
                 size = 22.dp,
-                tint = Color.White.copy(alpha = 0.7f)
-            ) {}
+                tint = Color.White.copy(alpha = 0.7f),
+                onClick = { openSystemEqualizer(context, controller) }
+            )
             PlayerIconButton(
                 glyph = Glyph.ListBullet,
                 size = 22.dp,
@@ -865,9 +758,225 @@ private fun PlayerBottom(
             PlayerIconButton(
                 glyph = Glyph.More,
                 size = 22.dp,
-                tint = Color.White.copy(alpha = 0.7f)
-            ) {}
+                tint = Color.White.copy(alpha = 0.7f),
+                onClick = onMore
+            )
         }
+    }
+    if (timerOpen) {
+        SleepTimerSheet(controller = controller, onDismiss = { timerOpen = false })
+    }
+}
+
+/** 定时停止：未计时时是可拖的分钟滑块，计时中锁定为剩余时间进度条 */
+@OptIn(UnstableSaltUiApi::class)
+@Composable
+private fun SleepTimerSheet(controller: PlayerController, onDismiss: () -> Unit) {
+    val timerActive = controller.sleepTimerEndsAt > 0L
+    // 未计时时默认 30 分钟
+    var minutes by remember { mutableFloatStateOf(30f) }
+    var extend by remember { mutableStateOf(false) }
+    // 计时中每秒刷新剩余时间
+    var now by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(controller.sleepTimerEndsAt) {
+        while (controller.sleepTimerEndsAt > 0L) {
+            now = SystemClock.elapsedRealtime()
+            delay(1000L)
+        }
+    }
+
+    AppBottomSheetList(title = "定时停止", onDismiss = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(top = 4.dp, bottom = 8.dp)
+        ) {
+            if (timerActive) {
+                // 计时中：滑块锁住，换成按设定总时长收束的剩余时间进度条
+                val remaining = (controller.sleepTimerEndsAt - now).coerceAtLeast(0L)
+                val total = controller.sleepTimerTotalMs.coerceAtLeast(1L)
+                Text(
+                    text = "剩余 ${formatRemaining(remaining)}",
+                    fontSize = 14.sp,
+                    color = SaltTheme.colors.subText
+                )
+                TimerProgressBar(fraction = remaining.toFloat() / total)
+            } else {
+                Text(
+                    text = "${minutes.roundToInt()} 分钟后停止播放",
+                    fontSize = 14.sp,
+                    color = SaltTheme.colors.subText
+                )
+                TimerSlider(
+                    value = minutes,
+                    onValueChange = { minutes = it },
+                    valueRange = 1f..120f
+                )
+            }
+        }
+        if (timerActive) {
+            AppBottomSheetItem(onClick = {
+                controller.cancelSleepTimer()
+                onDismiss()
+            }) {
+                Text(
+                    text = "取消计时",
+                    fontSize = 15.sp,
+                    color = Color(0xFFE57373)
+                )
+            }
+        } else {
+            ItemSwitcher(
+                state = extend,
+                onChange = { extend = it },
+                text = "延长到整首歌播完",
+                sub = "时间到时如果还在播，等当前这首放完再停止"
+            )
+            // 直接点击生效、不关闭面板，滑块立刻锁定为剩余时间进度条
+            SheetActionRow(
+                text = "开始计时",
+                color = SaltTheme.colors.highlight
+            ) {
+                controller.setSleepTimer(minutes.roundToInt(), extend)
+            }
+        }
+    }
+}
+
+/** 只有点击、不带收起动画的面板行（用于「开始计时」这种不关闭面板的操作） */
+@Composable
+private fun SheetActionRow(text: String, color: Color, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text = text, fontSize = 15.sp, color = color)
+    }
+}
+
+/** 剩余时间转成 mm:ss；超过一小时显示 hh:mm:ss */
+private fun formatRemaining(ms: Long): String {
+    val totalSeconds = (ms / 1000L).coerceAtLeast(0L)
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+    } else {
+        String.format(Locale.US, "%02d:%02d", minutes, seconds)
+    }
+}
+
+/** 只读的剩余时间进度条 */
+@Composable
+private fun TimerProgressBar(fraction: Float) {
+    val trackColor = SaltTheme.colors.stroke
+    val activeColor = SaltTheme.colors.highlight
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(36.dp)
+    ) {
+        val centerY = size.height / 2f
+        val trackHeight = 4.dp.toPx()
+        val fill = fraction.coerceIn(0f, 1f)
+        drawLine(
+            color = trackColor,
+            start = Offset(0f, centerY),
+            end = Offset(size.width, centerY),
+            strokeWidth = trackHeight,
+            cap = StrokeCap.Round
+        )
+        if (fill > 0f) {
+            drawLine(
+                color = activeColor,
+                start = Offset(0f, centerY),
+                end = Offset(size.width * fill, centerY),
+                strokeWidth = trackHeight,
+                cap = StrokeCap.Round
+            )
+        }
+    }
+}
+
+/** 定时停止用的分钟滑块：整分钟吸附，点按 / 拖动都能改 */
+@Composable
+private fun TimerSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    valueRange: ClosedFloatingPointRange<Float>
+) {
+    val span = valueRange.endInclusive - valueRange.start
+    fun quantize(positionX: Float, width: Float): Float {
+        if (width <= 0f) return value
+        val fraction = (positionX / width).coerceIn(0f, 1f)
+        return (valueRange.start + fraction * span).roundToInt().toFloat()
+    }
+    val trackColor = SaltTheme.colors.stroke
+    val activeColor = SaltTheme.colors.highlight
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(36.dp)
+            .pointerInput(valueRange) {
+                detectTapGestures { offset ->
+                    onValueChange(quantize(offset.x, size.width.toFloat()))
+                }
+            }
+            .pointerInput(valueRange) {
+                detectDragGestures(
+                    onDragStart = { offset ->
+                        onValueChange(quantize(offset.x, size.width.toFloat()))
+                    },
+                    onDrag = { change, _ ->
+                        onValueChange(quantize(change.position.x, size.width.toFloat()))
+                    }
+                )
+            }
+    ) {
+        val centerY = size.height / 2f
+        val trackHeight = 4.dp.toPx()
+        val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
+        val thumbX = size.width * fraction
+        drawLine(
+            color = trackColor,
+            start = Offset(0f, centerY),
+            end = Offset(size.width, centerY),
+            strokeWidth = trackHeight,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = activeColor,
+            start = Offset(0f, centerY),
+            end = Offset(thumbX, centerY),
+            strokeWidth = trackHeight,
+            cap = StrokeCap.Round
+        )
+        drawCircle(color = activeColor, radius = 8.dp.toPx(), center = Offset(thumbX, centerY))
+    }
+}
+
+/** 打开系统音效 / 均衡器面板，没有面板时退回系统声音设置 */
+private fun openSystemEqualizer(context: Context, controller: PlayerController) {
+    val panel = Intent(AudioEffect.ACTION_DISPLAY_AUDIO_EFFECT_CONTROL_PANEL).apply {
+        putExtra(AudioEffect.EXTRA_AUDIO_SESSION, controller.audioSessionId)
+        putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_MUSIC)
+        putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.packageName)
+    }
+    if (runCatching { context.startActivity(panel) }.isSuccess) return
+    val fallback = runCatching {
+        context.startActivity(Intent(Settings.ACTION_SOUND_SETTINGS))
+    }.isSuccess
+    if (!fallback) {
+        Toast.makeText(context, "系统没有提供均衡器界面", Toast.LENGTH_SHORT).show()
     }
 }
 

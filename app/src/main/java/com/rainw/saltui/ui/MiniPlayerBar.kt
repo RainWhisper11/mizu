@@ -66,7 +66,9 @@ fun MiniPlayerBar(
     onDragUp: (Float) -> Unit,
     onDragEnd: (Float) -> Unit,
     onMetrics: (MiniMetrics) -> Unit,
-    alpha: Float = 1f
+    alpha: Float = 1f,
+    // 右侧横三点：打开当前播放歌曲的操作菜单
+    onMore: () -> Unit = {}
 ) {
     val song = controller.current
     val art = song?.let { rememberAlbumArt(it) }
@@ -195,7 +197,7 @@ fun MiniPlayerBar(
                 onClick = { controller.toggle() },
                 indication = null
             )
-            GlyphButton(glyph = Glyph.More, onClick = {}, indication = null)
+            GlyphButton(glyph = Glyph.More, onClick = onMore, indication = null)
         }
     }
 }

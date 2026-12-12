@@ -124,7 +124,11 @@ fun PlayerOverlay(
     onVerticalDrag: (Float) -> Unit,
     onDragEnd: (Float) -> Unit,
     onBarDragEnd: (Float) -> Unit,
-    onReopen: () -> Unit
+    onReopen: () -> Unit,
+    // 播放页右下角横三点：打开当前歌曲的操作菜单
+    onMore: () -> Unit = {},
+    // 歌词页 Aa：跳到设置的歌词样式页
+    onOpenLyricStyle: () -> Unit = {}
 ) {
     val song = controller.current ?: return
     val density = LocalDensity.current
@@ -334,6 +338,8 @@ fun PlayerOverlay(
                 page = page,
                 onPageChange = onPageChange,
                 onOpenQueue = openQueue,
+                onMore = onMore,
+                onOpenLyricStyle = onOpenLyricStyle,
                 modifier = Modifier.fillMaxSize()
             )
         }

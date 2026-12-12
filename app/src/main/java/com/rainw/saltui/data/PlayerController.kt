@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -79,6 +80,55 @@ class PlayerController(private val context: Context) {
     // 播放模式：列表循环 / 单曲循环 / 列表随机（随机模式会立即打乱队列顺序）
     var playMode by mutableStateOf(PlayMode.ListRepeat)
         private set
+
+    /** 定时停止的到点时刻（elapsedRealtime），0 表示未开启 */
+    var sleepTimerEndsAt by mutableStateOf(0L)
+        private set
+
+    /** 本次定时设定的总时长，用于显示剩余时间进度条 */
+    var sleepTimerTotalMs by mutableStateOf(0L)
+        private set
+
+    private var sleepJob: Job? = null
+
+    // 定时到点但勾选了「延长到整首歌播完」：等这首播完再停
+    private var stopAtTrackEnd = false
+
+    /** 当前播放器的音频会话号，打开系统均衡器时用 */
+    val audioSessionId: Int
+        get() = synchronized(lock) { player?.audioSessionId ?: 0 }
+
+    /** 开启定时停止；extendToTrackEnd 为 true 时到点后等当前歌曲播完再停 */
+    fun setSleepTimer(minutes: Int, extendToTrackEnd: Boolean) {
+        sleepJob?.cancel()
+        stopAtTrackEnd = false
+        if (minutes <= 0) {
+            sleepTimerEndsAt = 0L
+            sleepTimerTotalMs = 0L
+            return
+        }
+        sleepTimerEndsAt = SystemClock.elapsedRealtime() + minutes * 60_000L
+        sleepTimerTotalMs = minutes * 60_000L
+        sleepJob = scope.launch {
+            delay(minutes * 60_000L)
+            sleepTimerEndsAt = 0L
+            sleepTimerTotalMs = 0L
+            if (extendToTrackEnd && current != null && isPlaying) {
+                stopAtTrackEnd = true
+            } else {
+                pause()
+            }
+        }
+    }
+
+    /** 取消定时停止 */
+    fun cancelSleepTimer() {
+        sleepJob?.cancel()
+        sleepJob = null
+        stopAtTrackEnd = false
+        sleepTimerEndsAt = 0L
+        sleepTimerTotalMs = 0L
+    }
 
     // 进入随机模式前的原始队列顺序，切回循环模式时恢复
     private var baseQueue: List<Song>? = null
@@ -244,6 +294,18 @@ class PlayerController(private val context: Context) {
         queue = queue.filterIndexed { i, _ -> i != index }
     }
 
+    /** 把歌曲追加到播放队列末尾；已在队列里则移动到末尾 */
+    fun enqueue(song: Song) {
+        val playing = current
+        if (playing == null) {
+            // 还没有在播放的歌曲：直接开始播放这首歌
+            play(song, listOf(song))
+            return
+        }
+        queue = queue.filter { it.key != song.key } + song
+        baseQueue = baseQueue?.let { base -> base.filter { it.key != song.key } + song }
+    }
+
     /** 长按拖动排序：把 from 位置的歌曲移动到 to 位置 */
     fun moveInQueue(from: Int, to: Int) {
         if (from == to) return
@@ -258,6 +320,25 @@ class PlayerController(private val context: Context) {
     fun clearQueue() {
         val song = current ?: return
         queue = listOf(song)
+    }
+
+    /** 调试用：清空当前播放状态，让底栏回到「未在播放」 */
+    fun clearPlayback() {
+        cancelSleepTimer()
+        lyricJob?.cancel()
+        releasePlayer()
+        current = null
+        queue = emptyList()
+        isPlaying = false
+        positionMs = 0L
+        lyricPositionMs = 0L
+        durationMs = 0L
+        lyrics = null
+        loading = false
+        error = null
+        // 清掉上次播放记录，重启后也不会再恢复这首歌
+        PlaybackStore.save(context, null, 0L)
+        publishMedia()
     }
 
     fun syncPosition() {
@@ -298,6 +379,7 @@ class PlayerController(private val context: Context) {
     fun release() {
         saveState()
         lyricJob?.cancel()
+        sleepJob?.cancel()
         releasePlayer()
         media.release()
     }
@@ -444,6 +526,14 @@ class PlayerController(private val context: Context) {
                     }
                 }
                 mp.setOnCompletionListener {
+                    // 定时停止选了「延长到整首歌播完」：这首放完就停，不再切下一首
+                    if (stopAtTrackEnd) {
+                        stopAtTrackEnd = false
+                        positionMs = durationMs
+                        lyricPositionMs = durationMs
+                        pause()
+                        return@setOnCompletionListener
+                    }
                     // 单曲循环：直接从头重播当前曲目
                     if (playMode == PlayMode.RepeatOne) {
                         positionMs = 0L

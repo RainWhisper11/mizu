@@ -11,6 +11,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -52,7 +54,7 @@ import com.rainw.saltui.ui.Glyph
 import com.rainw.saltui.ui.GlyphIcon
 import com.rainw.saltui.ui.SongRow
 
-@OptIn(UnstableSaltUiApi::class)
+@OptIn(UnstableSaltUiApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun LibraryPage(
     library: LibraryState,
@@ -65,7 +67,13 @@ fun LibraryPage(
     onExitSelection: () -> Unit,
     onPlay: (Song) -> Unit,
     onPlayNext: (Song) -> Unit,
-    onShufflePlay: () -> Unit
+    onShufflePlay: () -> Unit,
+    // 点右侧竖三点：打开歌曲操作菜单（第二个参数为当前列表，用作播放队列）
+    onShowActions: (Song, List<Song>) -> Unit,
+    // 空媒体库提示里的三个入口
+    onOpenFolderSettings: () -> Unit,
+    onImportNetease: () -> Unit,
+    onOpenSearch: () -> Unit
 ) {
     val context = LocalContext.current
     val permission = remember {
@@ -129,22 +137,26 @@ fun LibraryPage(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 16.dp),
+                    .padding(horizontal = 24.dp),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text(
-                    text = if (library.folders.isEmpty()) {
-                        "媒体库里没有歌曲"
-                    } else {
-                        "白名单文件夹里没有找到音频"
-                    },
-                    color = SaltTheme.colors.subText
-                )
+                Text(text = "无文件", color = SaltTheme.colors.subText, fontSize = 15.sp)
+                Spacer(modifier = Modifier.height(12.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.Center,
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    EmptyHintLink(text = "在设置中添加本地文件夹", onClick = onOpenFolderSettings)
+                    Text(text = "、", color = SaltTheme.colors.subText, fontSize = 14.sp)
+                    EmptyHintLink(text = "从网易云导入歌单", onClick = onImportNetease)
+                    Text(text = "或", color = SaltTheme.colors.subText, fontSize = 14.sp)
+                    EmptyHintLink(text = "直接搜索歌曲", onClick = onOpenSearch)
+                }
                 if (library.message.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(12.dp))
                     Text(
                         text = library.message,
-                        modifier = Modifier.padding(top = 8.dp),
                         color = SaltTheme.colors.subText,
                         style = SaltTheme.textStyles.sub
                     )
@@ -180,7 +192,8 @@ fun LibraryPage(
                             onClick = {
                                 if (selectionMode) onToggleSelection(song) else onPlay(song)
                             },
-                            onPlayNext = { onPlayNext(song) }
+                            onPlayNext = { onPlayNext(song) },
+                            onMore = { onShowActions(song, songs) }
                         )
                     }
                 }
@@ -198,5 +211,23 @@ fun LibraryPage(
             onDismiss = { sortOpen = false }
         )
     }
+}
+
+/** 空媒体库提示里的可点击入口：高亮色、无按压背景 */
+@Composable
+private fun EmptyHintLink(text: String, onClick: () -> Unit) {
+    Text(
+        text = text,
+        color = SaltTheme.colors.highlight,
+        fontSize = 14.sp,
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 2.dp, vertical = 2.dp)
+    )
 }
 

@@ -16,6 +16,8 @@ data class LyricOverlayStyle(
     val translationSizeSp: Float = 7.5f,
     /** 原文与译文之间的间距（dp） */
     val lineGapDp: Float = 0f,
+    /** 原文是英文时的译文间距（dp）：英文行高比日文矮，间距要单独收一点 */
+    val lineGapEnDp: Float = -1.5f,
     /** 在自动算出的淡出距离上叠加的偏移（dp），可为负 */
     val fadeOffsetDp: Float = -6f,
     /** 是否靠左对齐；关闭时为居中 */
@@ -46,6 +48,7 @@ class LyricOverlaySettings(context: Context) {
             .putFloat(KEY_ORIGINAL_SIZE, next.originalSizeSp)
             .putFloat(KEY_TRANSLATION_SIZE, next.translationSizeSp)
             .putFloat(KEY_LINE_GAP, next.lineGapDp)
+            .putFloat(KEY_LINE_GAP_EN, next.lineGapEnDp)
             .putFloat(KEY_FADE_OFFSET, next.fadeOffsetDp)
             .putBoolean(KEY_ALIGN_LEFT, next.alignLeft)
             .putFloat(KEY_X_OFFSET, next.xOffset)
@@ -60,6 +63,7 @@ class LyricOverlaySettings(context: Context) {
         originalSizeSp = prefs.getFloat(KEY_ORIGINAL_SIZE, 9.4f),
         translationSizeSp = prefs.getFloat(KEY_TRANSLATION_SIZE, 7.5f),
         lineGapDp = prefs.getFloat(KEY_LINE_GAP, 0f),
+        lineGapEnDp = prefs.getFloat(KEY_LINE_GAP_EN, -1.5f),
         fadeOffsetDp = prefs.getFloat(KEY_FADE_OFFSET, -6f),
         alignLeft = prefs.getBoolean(KEY_ALIGN_LEFT, false),
         xOffset = prefs.getFloat(KEY_X_OFFSET, 0f),
@@ -73,6 +77,7 @@ class LyricOverlaySettings(context: Context) {
         const val KEY_ORIGINAL_SIZE = "original_size"
         const val KEY_TRANSLATION_SIZE = "translation_size"
         const val KEY_LINE_GAP = "line_gap"
+        const val KEY_LINE_GAP_EN = "line_gap_en"
         const val KEY_FADE_OFFSET = "fade_offset"
         const val KEY_ALIGN_LEFT = "align_left"
         const val KEY_X_OFFSET = "x_offset"

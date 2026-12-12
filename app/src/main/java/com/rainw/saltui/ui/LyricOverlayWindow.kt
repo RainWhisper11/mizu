@@ -224,6 +224,7 @@ private fun OverlayLyricContent(
     val originalLineHeight = with(density) { (style.originalSizeSp * 1.45f).sp.toDp() }
     val translationLineHeight = with(density) { (style.translationSizeSp * 1.45f).sp.toDp() }
     val gapHeight = style.lineGapDp.dp
+    val gapEnPx = with(density) { style.lineGapEnDp.dp.toPx() }
     val textAlign = if (style.alignLeft) TextAlign.Start else TextAlign.Center
     // 水平位移只由相对偏移决定，0 时保持居中（或靠左）不动
     val shift = (screenWidth * style.xOffset * 0.5f).roundToInt()
@@ -236,12 +237,18 @@ private fun OverlayLyricContent(
         .coerceAtLeast(0f)
     val lines = lyrics?.lines.orEmpty()
 
+    // 原文是英文的行用单独的译文间距（英文行更矮，需要收得更紧）
+    fun gapPxAt(i: Int): Float {
+        val text = lines.getOrNull(i)?.text ?: return gapPx
+        return if (isLatinText(text)) gapEnPx else gapPx
+    }
+
     fun lineHeightPx(i: Int): Float {
         // 间距允许为负，但行高本身不能小于 1px，否则布局会崩
         val height = if (lines.getOrNull(i)?.translation.isNullOrBlank()) {
             originalHpx
         } else {
-            originalHpx + gapPx + translationHpx
+            originalHpx + gapPxAt(i) + translationHpx
         }
         return height.coerceAtLeast(1f)
     }
@@ -260,7 +267,7 @@ private fun OverlayLyricContent(
     val scroll = remember { Animatable(0f) }
     var lastIndex by remember { mutableStateOf(-1) }
     // 行号变化时滚动；仅字号/间距变化时直接对齐，避免内容错位露出其他行
-    LaunchedEffect(index, originalHpx, translationHpx, gapPx) {
+    LaunchedEffect(index, originalHpx, translationHpx, gapPx, gapEnPx) {
         if (index < 0) return@LaunchedEffect
         val target = -lineTopPx(index)
         if (index != lastIndex) {
@@ -359,7 +366,7 @@ private fun OverlayLyricContent(
                         modifier = Modifier
                             .fillMaxWidth()
                             .offset {
-                                IntOffset(0, (originalHpx + gapPx).roundToInt())
+                                IntOffset(0, (originalHpx + gapPxAt(i)).roundToInt())
                             }
                     )
                 }
@@ -369,3 +376,10 @@ private fun OverlayLyricContent(
 }
 
 private val OverlayLyricEasing = CubicBezierEasing(0.42f, 0f, 0.2f, 1f)
+
+/** 原文是否以拉丁字母为主（英文原文），用来决定用哪一套译文间距 */
+private fun isLatinText(text: String): Boolean {
+    val letters = text.count { it in 'a'..'z' || it in 'A'..'Z' }
+    val visible = text.count { !it.isWhitespace() }
+    return visible > 0 && letters >= visible * 0.6f
+}

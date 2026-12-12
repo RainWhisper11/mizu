@@ -33,33 +33,49 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
+import com.rainw.saltui.data.PlayerController
 import com.rainw.saltui.data.Song
 import kotlinx.coroutines.delay
 
 @Composable
 fun SearchScreen(
     songs: List<Song>,
+    controller: PlayerController,
     currentKey: String?,
     onClose: () -> Unit,
     onPlay: (Song) -> Unit,
     onPlayNext: (Song) -> Unit,
+    // 点右侧竖三点：打开歌曲操作菜单
+    onShowActions: (Song, List<Song>) -> Unit,
+    onDragUp: (Float) -> Unit,
+    onDragEnd: (Float) -> Unit,
+    onMetrics: (MiniMetrics) -> Unit,
+    // 底栏横三点：打开当前播放歌曲的操作菜单
+    onShowCurrentActions: () -> Unit,
     onOpenOnlineSearch: () -> Unit = {},
+    // 点正在播放的那首歌：直接展开播放页，和媒体库一致
+    onOpenPlayer: () -> Unit = {},
     // 联网搜索页盖在上面时禁用本地搜索的返回键，避免一次返回把两层页面一起关掉
-    backEnabled: Boolean = true
+    backEnabled: Boolean = true,
+    // 直接进联网搜索时不为本地搜索框抢焦点
+    autoFocus: Boolean = true
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     val focusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
 
     BackHandler(enabled = backEnabled) { onClose() }
 
     LaunchedEffect(Unit) {
+        if (!autoFocus) return@LaunchedEffect
         // 等滑入动画开始后再请求焦点，避免输入法被界面切换打断
         delay(200)
         focusRequester.requestFocus()
@@ -83,6 +99,14 @@ fun SearchScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(SaltTheme.colors.background)
+            // 点空白处 / 列表任意位置都退出输入焦点，避免键盘收起后还留着光标和拖动水滴
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {
+                focusManager.clearFocus()
+                keyboard?.hide()
+            }
     ) {
         Row(
             modifier = Modifier
@@ -135,9 +159,9 @@ fun SearchScreen(
             // 未输入时不展示任何内容，只在中央提示可搜索的歌曲数
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .imePadding()
-                    .navigationBarsPadding(),
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .imePadding(),
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -180,9 +204,9 @@ fun SearchScreen(
             )
             LazyColumn(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .imePadding()
-                    .navigationBarsPadding(),
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .imePadding(),
                 contentPadding = PaddingValues(bottom = 24.dp)
             ) {
                 items(
@@ -194,13 +218,33 @@ fun SearchScreen(
                         song = song,
                         selected = song.key == currentKey,
                         onClick = {
-                            onPlay(song)
-                            onClose()
+                            focusManager.clearFocus()
+                            keyboard?.hide()
+                            if (song.key == currentKey) {
+                                // 正在播放：只展开播放页，不重播、也不关搜索页
+                                onOpenPlayer()
+                            } else {
+                                // 播放后停留在搜索结果，方便连着挑歌
+                                onPlay(song)
+                            }
                         },
-                        onPlayNext = { onPlayNext(song) }
+                        onPlayNext = { onPlayNext(song) },
+                        onMore = { onShowActions(song, results) }
                     )
                 }
             }
+        }
+
+        // 底栏：搜索结果页同样可以播放 / 展开播放器
+        ImeAwareBottomBar {
+            MiniPlayerBar(
+                controller = controller,
+                onOpen = onOpenPlayer,
+                onDragUp = onDragUp,
+                onDragEnd = onDragEnd,
+                onMetrics = onMetrics,
+                onMore = onShowCurrentActions
+            )
         }
     }
 }

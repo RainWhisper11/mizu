@@ -43,6 +43,22 @@ data class OnlineSong(
 
 data class OnlinePage(val songs: List<OnlineSong>, val isEnd: Boolean)
 
+/** 联网歌单（目前只有网易云） */
+data class OnlineSheet(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val artworkUrl: String,
+    val count: Int
+)
+
+/** 歌单歌曲的一页；title 用来给新建的本地歌单命名 */
+data class OnlineSheetPage(
+    val songs: List<OnlineSong>,
+    val isEnd: Boolean,
+    val title: String?
+)
+
 /** 在线歌词：原文 + 译文（译文可能没有） */
 data class OnlineLyric(val raw: String, val translation: String?) {
     /**
@@ -137,6 +153,61 @@ object OnlineMusic {
         if (raw.isBlank()) return null
         val translation = data.optString("translation").takeIf { it.isNotBlank() }
         return OnlineLyric(raw, translation)
+    }
+
+    /** 某个网易云用户公开的歌单列表（免登录，私密歌单拿不到） */
+    fun userPlaylists(uid: String): List<OnlineSheet> {
+        val result = call("wyUserPlaylists", JSONArray().put(uid).toString())
+        if (!result.optBoolean("ok")) {
+            throw IOException(result.optString("error").ifBlank { "获取歌单列表失败" })
+        }
+        val array = result.optJSONArray("data") ?: return emptyList()
+        val sheets = ArrayList<OnlineSheet>(array.length())
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            sheets += OnlineSheet(
+                id = item.optString("id"),
+                title = item.optString("title"),
+                artist = item.optString("artist"),
+                artworkUrl = item.optString("artwork"),
+                count = item.optInt("worksNum")
+            )
+        }
+        return sheets
+    }
+
+    /** 取一页歌单歌曲；sheetId 形如 wy|18586762612 */
+    fun sheetSongs(sheetId: String, page: Int): OnlineSheetPage {
+        val args = JSONArray()
+            .put(JSONObject().put("id", sheetId).put("source", "wy"))
+            .put(page)
+            .toString()
+        val result = call("getMusicSheetInfo", args)
+        if (!result.optBoolean("ok")) {
+            throw IOException(result.optString("error").ifBlank { "获取歌单失败" })
+        }
+        val data = result.optJSONObject("data") ?: return OnlineSheetPage(emptyList(), true, null)
+        val array = data.optJSONArray("musicList") ?: JSONArray()
+        val songs = ArrayList<OnlineSong>(array.length())
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            songs += OnlineSong(
+                id = item.optString("id"),
+                title = item.optString("title"),
+                artist = item.optString("artist"),
+                album = item.optString("album"),
+                durationSec = item.optInt("duration"),
+                artworkUrl = item.optString("artwork"),
+                source = item.optString("source"),
+                rawJson = item.toString()
+            )
+        }
+        val sheet = data.optJSONObject("sheetItem")
+        return OnlineSheetPage(
+            songs = songs,
+            isEnd = data.optBoolean("isEnd"),
+            title = sheet?.optString("title")?.takeIf { it.isNotBlank() }
+        )
     }
 
     private fun call(name: String, argsJson: String): JSONObject {
@@ -329,6 +400,20 @@ object OnlinePrefs {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_LYRIC_SOURCE, source)
+            .apply()
+    }
+
+    private const val KEY_DEFAULT_ONLINE_SEARCH = "default_online_search"
+
+    /** 点搜索时是否直接进入联网搜索页，默认关 */
+    fun defaultOnlineSearch(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DEFAULT_ONLINE_SEARCH, false)
+
+    fun setDefaultOnlineSearch(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_DEFAULT_ONLINE_SEARCH, enabled)
             .apply()
     }
 }

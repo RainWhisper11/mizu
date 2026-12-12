@@ -50,6 +50,7 @@ import com.rainw.saltui.data.LyricOverlaySettings
 import com.rainw.saltui.data.MediaFolderStore
 import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.data.UpdateManager
+import com.rainw.saltui.ui.AppOptionDialog
 import kotlinx.coroutines.launch
 
 /** 设置页的子页面；null 表示停留在设置列表 */
@@ -70,7 +71,9 @@ fun SettingsPage(
     library: LibraryState,
     update: UpdateManager,
     subPage: SettingsSub?,
-    onOpenSubPage: (SettingsSub) -> Unit
+    onOpenSubPage: (SettingsSub) -> Unit,
+    // 调试页：清空当前播放状态
+    onClearPlayback: () -> Unit
 ) {
     // 子页面的标题与返回键由外层顶栏承担，这里只渲染内容
     when (subPage) {
@@ -88,7 +91,10 @@ fun SettingsPage(
         }
 
         SettingsSub.Debug -> {
-            DebugPage(onTriggerUpdate = { update.showLatestAnyway() })
+            DebugPage(
+                onTriggerUpdate = { update.showLatestAnyway() },
+                onClearPlayback = onClearPlayback
+            )
             return
         }
 
@@ -112,15 +118,25 @@ fun SettingsPage(
 
     var lyricSource by remember { mutableStateOf(OnlinePrefs.lyricSource(context)) }
     var lyricSourceOpen by remember { mutableStateOf(false) }
+    var defaultOnlineSearch by remember { mutableStateOf(OnlinePrefs.defaultOnlineSearch(context)) }
     if (lyricSourceOpen) {
-        LyricSourceDialog(
-            current = lyricSource,
+        AppOptionDialog(
+            title = "联网歌词优先源",
+            message = "联网歌词时的歌词源。\n「自动」为跟随原平台。",
+            options = listOf(
+                "auto" to "自动",
+                "wy" to "网易云",
+                "kw" to "酷我",
+                "tx" to "QQ音乐",
+                "kg" to "酷狗"
+            ),
+            selected = lyricSource,
             onPick = { value ->
                 lyricSource = value
                 OnlinePrefs.setLyricSource(context, value)
                 lyricSourceOpen = false
             },
-            onDismiss = { lyricSourceOpen = false }
+            onDismissRequest = { lyricSourceOpen = false }
         )
     }
 
@@ -180,6 +196,18 @@ fun SettingsPage(
                 text = "联网歌词优先源",
                 sub = lyricSourceLabel(lyricSource),
                 arrowType = ItemArrowType.Arrow
+            )
+        }
+        item { ItemSpacer() }
+        item { SectionTitle(text = "搜索") }
+        item {
+            ItemSwitcher(
+                state = defaultOnlineSearch,
+                onChange = {
+                    defaultOnlineSearch = it
+                    OnlinePrefs.setDefaultOnlineSearch(context, it)
+                },
+                text = "默认使用联网搜索"
             )
         }
         item { ItemSpacer() }
@@ -356,60 +384,4 @@ private fun lyricSourceLabel(value: String): String = when (value) {
     "tx" -> "QQ音乐"
     "kg" -> "酷狗"
     else -> "自动（跟歌曲原平台）"
-}
-
-/** 歌词优先源选择弹窗 */
-@Composable
-private fun LyricSourceDialog(
-    current: String,
-    onPick: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val options = listOf(
-        "auto" to "自动（跟歌曲原平台）",
-        "wy" to "网易云",
-        "kw" to "酷我",
-        "tx" to "QQ音乐",
-        "kg" to "酷狗"
-    )
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(20.dp))
-                .background(SaltTheme.colors.popup)
-                .padding(vertical = 12.dp)
-        ) {
-            Text(
-                text = "联网歌词优先源",
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                fontSize = 17.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = "联网播放时只从这个平台找同一首歌的歌词；「自动」跟歌曲原来的平台取词。",
-                modifier = Modifier.padding(horizontal = 20.dp),
-                color = SaltTheme.colors.subText,
-                fontSize = 13.sp
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            options.forEach { (value, label) ->
-                val picked = value == current
-                Text(
-                    text = if (picked) "$label（当前）" else label,
-                    color = if (picked) SaltTheme.colors.highlight else SaltTheme.colors.text,
-                    fontSize = 15.sp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = { onPick(value) }
-                        )
-                        .padding(horizontal = 20.dp, vertical = 12.dp)
-                )
-            }
-        }
-    }
 }

@@ -8,7 +8,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.rainw.saltui.ui.App
+import com.rainw.saltui.ui.ImeState
 
 class MainActivity : ComponentActivity() {
 
@@ -22,6 +25,11 @@ class MainActivity : ComponentActivity() {
         // 读取上次保存的歌词样式
         com.rainw.saltui.ui.LyricStyleHolder.attach(applicationContext)
         enableEdgeToEdge()
+        // 输入法可见性以 View 层 insets 为准：Compose 的 isImeVisible 在本机一直是 false
+        ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { view, insets ->
+            ImeState.visible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            ViewCompat.onApplyWindowInsets(view, insets)
+        }
         setContent {
             App()
         }

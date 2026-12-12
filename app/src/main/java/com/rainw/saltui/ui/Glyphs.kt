@@ -14,6 +14,7 @@ import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MoreVert
@@ -44,7 +45,7 @@ enum class Glyph {
     Menu, Search, Play, Pause, More, Note, Chevron,
     SkipPrev, SkipNext, Repeat, Timer, Wave, ListBullet, Broadcast, Down, Translate,
     Back, Close, MoreVert, Plus, Shuffle, Sort, Checklist, Delete, PlaylistAdd, Remove, Check,
-    RepeatOne, Download
+    RepeatOne, Download, LibraryAdd
 }
 
 private fun Glyph.vector(): ImageVector = when (this) {
@@ -77,6 +78,7 @@ private fun Glyph.vector(): ImageVector = when (this) {
     Glyph.Check -> Icons.Rounded.Check
     Glyph.RepeatOne -> Icons.Rounded.RepeatOne
     Glyph.Download -> Icons.Rounded.FileDownload
+    Glyph.LibraryAdd -> Icons.Rounded.LibraryAdd
 }
 
 @Composable

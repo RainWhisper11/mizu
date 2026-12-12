@@ -31,7 +31,9 @@ fun PlaylistDetailPage(
     currentKey: String?,
     onPlay: (Song) -> Unit,
     onPlayNext: (Song) -> Unit,
-    onShufflePlay: () -> Unit
+    onShufflePlay: () -> Unit,
+    // 点右侧竖三点：打开歌曲操作菜单（第二个参数为当前列表，用作播放队列）
+    onShowActions: (Song, List<Song>) -> Unit
 ) {
     var sortOpen by remember { mutableStateOf(false) }
     val sorted = remember(songs, sortSettings.mode) { sortSongs(songs, sortSettings.mode) }
@@ -60,7 +62,8 @@ fun PlaylistDetailPage(
                         song = song,
                         selected = song.key == currentKey,
                         onClick = { onPlay(song) },
-                        onPlayNext = { onPlayNext(song) }
+                        onPlayNext = { onPlayNext(song) },
+                        onMore = { onShowActions(song, sorted) }
                     )
                 }
             }

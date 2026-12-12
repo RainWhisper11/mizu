@@ -118,7 +118,9 @@ fun SongRow(
     selectionMode: Boolean = false,
     checked: Boolean = false,
     // 联网搜索列表：额外的下载按钮（本地列表不传）
-    onDownload: (() -> Unit)? = null
+    onDownload: (() -> Unit)? = null,
+    // 右侧竖三点：点击展开歌曲操作菜单
+    onMore: (() -> Unit)? = null
 ) {
     val art = rememberAlbumArt(song)
     // 按主题背景亮度区分亮/暗配色，波浪与加号按钮各自有独立取值
@@ -165,7 +167,8 @@ fun SongRow(
             .combinedClickable(
                 interactionSource = interaction,
                 indication = null,
-                onLongClick = {}, // 长按松手不切歌，只保留波浪
+                // 长按震动后直接展开操作菜单，和右侧竖三点一致；多选模式下不弹
+                onLongClick = { if (!selectionMode) onMore?.invoke() },
                 onClick = onClick
             )
     ) {
@@ -179,7 +182,8 @@ fun SongRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(71.dp)
-                .padding(start = 16.dp, end = 26.dp),
+                // 竖三点按钮的可点区域比图标大，右侧少留一点内边距抵消，保持内容更靠右
+                .padding(start = 16.dp, end = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             AlbumCover(art = art, size = 50.dp, corner = 5.dp)
@@ -251,8 +255,25 @@ fun SongRow(
                         )
                     }
                 }
-                Spacer(modifier = Modifier.width(16.dp))
-                GlyphIcon(glyph = Glyph.MoreVert, color = moreColorNow, modifier = Modifier.size(20.dp))
+                Spacer(modifier = Modifier.width(12.dp))
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            enabled = onMore != null,
+                            onClick = { onMore?.invoke() }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    GlyphIcon(
+                        glyph = Glyph.MoreVert,
+                        color = moreColorNow,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
     }

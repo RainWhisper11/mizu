@@ -1,6 +1,5 @@
 package com.rainw.saltui.ui
 
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.CubicBezierEasing
@@ -20,12 +19,13 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -36,7 +36,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -53,17 +52,14 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
-import com.rainw.saltui.data.MediaFolderStore
-import com.rainw.saltui.data.OnlineDownloader
 import com.rainw.saltui.data.OnlineMusic
 import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.data.PlayerController
@@ -98,6 +94,7 @@ private data class PlatformData(
  * 联网搜索页：只加载当前选中平台的歌曲，切换平台时按需加载，
  * 一边下滑一边预取下一页；支持流媒体播放与下载。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OnlineSearchScreen(
     controller: PlayerController,
@@ -110,11 +107,16 @@ fun OnlineSearchScreen(
     onMetrics: (MiniMetrics) -> Unit,
     onPlay: (Song, List<Song>) -> Unit,
     onPlayNext: (Song) -> Unit,
-    onDownloaded: () -> Unit
+    onDownload: (Song) -> Unit,
+    // 点右侧竖三点：打开歌曲操作菜单
+    onShowActions: (Song, List<Song>) -> Unit,
+    // 底栏横三点：打开当前播放歌曲的操作菜单
+    onShowCurrentActions: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     val focusRequester = remember { FocusRequester() }
 
     var query by rememberSaveable { mutableStateOf("") }
@@ -124,11 +126,16 @@ fun OnlineSearchScreen(
     var states by remember { mutableStateOf<Map<String, PlatformData>>(emptyMap()) }
     // 每次新搜索 +1，用于丢弃过期的返回结果
     var token by remember { mutableStateOf(0) }
-    // 下载目录选择
-    var pickingSong by remember { mutableStateOf<Song?>(null) }
-    var pickTargets by remember { mutableStateOf<List<MediaFolderStore.DownloadTarget>>(emptyList()) }
 
     BackHandler(enabled = !playerOpen) { onClose() }
+
+    // 展开播放页时退出输入焦点，否则光标和拖动水滴会跟到播放页上
+    LaunchedEffect(playerOpen) {
+        if (playerOpen) {
+            focusManager.clearFocus()
+            keyboard?.hide()
+        }
+    }
 
     LaunchedEffect(Unit) {
         delay(200)
@@ -201,45 +208,18 @@ fun OnlineSearchScreen(
         }
     }
 
-    val startDownload: (Song, MediaFolderStore.DownloadTarget) -> Unit = { song, target ->
-        scope.launch {
-            val outcome = runCatching { OnlineDownloader.download(context, song, target) }
-            outcome
-                .onSuccess {
-                    Toast.makeText(context, "已下载到 ${target.label}", Toast.LENGTH_SHORT).show()
-                    onDownloaded()
-                }
-                .onFailure {
-                    Toast.makeText(
-                        context,
-                        "下载失败：${it.message ?: "未知错误"}",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-        }
-    }
-
-    val requestDownload: (Song) -> Unit = { song ->
-        val targets = MediaFolderStore.downloadTargets(context)
-        when {
-            targets.isEmpty() -> Toast.makeText(
-                context,
-                "请先在设置里添加媒体文件夹",
-                Toast.LENGTH_SHORT
-            ).show()
-
-            targets.size == 1 -> startDownload(song, targets.first())
-            else -> {
-                pickTargets = targets
-                pickingSong = song
-            }
-        }
-    }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(SaltTheme.colors.background)
+            // 点空白处 / 列表任意位置都退出输入焦点，避免键盘收起后还留着光标和拖动水滴
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {
+                focusManager.clearFocus()
+                keyboard?.hide()
+            }
     ) {
         Row(
             modifier = Modifier
@@ -373,9 +353,19 @@ fun OnlineSearchScreen(
                                 SongRow(
                                     song = song,
                                     selected = song.key == currentKey,
-                                    onClick = { onPlay(song, data.songs) },
+                                    onClick = {
+                                        focusManager.clearFocus()
+                                        keyboard?.hide()
+                                        // 点正在播放的歌：直接展开播放页，和媒体库一致
+                                        if (song.key == currentKey) {
+                                            onOpenPlayer()
+                                        } else {
+                                            onPlay(song, data.songs)
+                                        }
+                                    },
                                     onPlayNext = { onPlayNext(song) },
-                                    onDownload = { requestDownload(song) }
+                                    onDownload = { onDownload(song) },
+                                    onMore = { onShowActions(song, data.songs) }
                                 )
                             }
                             if (data.loading) {
@@ -401,71 +391,16 @@ fun OnlineSearchScreen(
         }
 
         // 底栏：联网搜索到的歌曲同样可以播放 / 展开播放器
-        MiniPlayerBar(
-            controller = controller,
-            onOpen = onOpenPlayer,
-            onDragUp = onDragUp,
-            onDragEnd = onDragEnd,
-            onMetrics = onMetrics
-        )
-    }
-
-    // 多个下载目录（或含子目录）：弹底部菜单选择
-    val songToPick = pickingSong
-    if (songToPick != null) {
-        AppBottomSheet(onDismissRequest = {
-            pickingSong = null
-            pickTargets = emptyList()
-        }) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.55f)
-                    .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
-                    .background(SaltTheme.colors.popup)
-                    .navigationBarsPadding()
-                    .padding(bottom = 10.dp)
-            ) {
-                Text(
-                    text = "选择下载目录",
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp)
-                        .height(1.dp)
-                        .background(SaltTheme.colors.stroke)
-                )
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .verticalScroll(rememberScrollState())
-                        .padding(top = 6.dp)
-                ) {
-                    pickTargets.forEach { target ->
-                        Text(
-                            text = target.label,
-                            fontSize = 15.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null
-                                ) {
-                                    pickingSong = null
-                                    pickTargets = emptyList()
-                                    startDownload(songToPick, target)
-                                }
-                                .padding(horizontal = 20.dp, vertical = 14.dp)
-                        )
-                    }
-                }
-            }
+        // 键盘弹起时藏掉，收起时从下方滑入
+        ImeAwareBottomBar {
+            MiniPlayerBar(
+                controller = controller,
+                onOpen = onOpenPlayer,
+                onDragUp = onDragUp,
+                onDragEnd = onDragEnd,
+                onMetrics = onMetrics,
+                onMore = onShowCurrentActions
+            )
         }
     }
 }

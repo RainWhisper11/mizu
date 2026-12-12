@@ -14,8 +14,20 @@ import kotlinx.coroutines.withContext
 
 class LibraryState(private val context: Context) {
 
-    var songs by mutableStateOf<List<Song>>(emptyList())
+    /** 手动加入媒体库的联网歌曲：不下载文件，与本地歌曲混排 */
+    private val onlineStore = OnlineLibraryStore(context)
+
+    /** 本地扫描到的歌曲 */
+    var localSongs by mutableStateOf<List<Song>>(emptyList())
         private set
+
+    /** 列表展示用：本地歌曲 + 联网歌曲 */
+    val songs: List<Song>
+        get() = localSongs + onlineStore.songs
+
+    /** 媒体库里的联网歌曲 */
+    val onlineSongs: List<Song>
+        get() = onlineStore.songs
 
     var loading by mutableStateOf(false)
         private set
@@ -28,16 +40,16 @@ class LibraryState(private val context: Context) {
 
     /** 冷启动先用磁盘缓存秒开，完整扫描交给页面按需触发 */
     suspend fun hydrate() {
-        if (songs.isNotEmpty()) return
+        if (localSongs.isNotEmpty()) return
         val cached = withContext(Dispatchers.IO) { SongCache.load(context) }
-        if (songs.isEmpty() && cached.isNotEmpty()) songs = cached
+        if (localSongs.isEmpty() && cached.isNotEmpty()) localSongs = cached
         if (folders.isEmpty()) folders = MediaFolderStore.folders(context)
         // 没有白名单时以默认目录 /sdcard/wymusic 为准：目录不存在就建一个空的，
         // 缓存里的整库扫描结果不再适用，丢掉后按默认目录重扫
         if (folders.isEmpty()) {
             val ready = withContext(Dispatchers.IO) { DefaultMusicFolder.ensure(context) }
             if (ready) {
-                songs = emptyList()
+                localSongs = emptyList()
                 reload()
             }
         }
@@ -66,7 +78,7 @@ class LibraryState(private val context: Context) {
                     MediaLibrary.loadSongs(context, DefaultMusicFolder.RELATIVE_PATH)
                 }
             }
-            songs = result
+            localSongs = result
             message = buildString {
                 if (whitelist.isNotEmpty()) {
                     append("白名单 ${whitelist.size} 个文件夹 · ${result.size} 首")
@@ -85,10 +97,14 @@ class LibraryState(private val context: Context) {
         }
     }
 
-    /** 永久删除选中的音频文件，然后重新扫描媒体库 */
+    /** 永久删除选中的歌曲：联网条目只从媒体库移除，本地歌曲删除文件后重新扫描 */
     suspend fun deleteSongs(songs: List<Song>) {
+        val onlineKeys = songs.filter { it.onlineId != null }.map { it.key }
+        onlineKeys.forEach { onlineStore.remove(it) }
+        val local = songs.filter { it.onlineId == null }
+        if (local.isEmpty()) return
         withContext(Dispatchers.IO) {
-            songs.forEach { song ->
+            local.forEach { song ->
                 runCatching {
                     if (song.uri.startsWith("file://")) {
                         val path = Uri.parse(song.uri).path
@@ -100,6 +116,15 @@ class LibraryState(private val context: Context) {
             }
         }
         reload()
+    }
+
+    /** 把联网歌曲加入媒体库（只存条目，不下载文件） */
+    fun addOnlineSong(song: Song) {
+        onlineStore.add(song)
+    }
+
+    fun removeOnlineSong(key: String) {
+        onlineStore.remove(key)
     }
 }
 

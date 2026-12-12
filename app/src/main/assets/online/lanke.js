@@ -2911,6 +2911,21 @@ function _wwyPlCachePutSafe(k, v) {
 	try { _wyPlCachePut(k, v); } catch (e) {}
 }
 
+// 用户公开歌单列表（免登录：只能拿到该用户公开的歌单）
+function wyUserPlaylists(uid) {
+	var id = String(uid == null ? '' : uid).trim();
+	if (!/^\d+$/.test(id)) return Promise.reject(new Error('网易云用户 ID 必须是数字'));
+	return wyApi('/api/user/playlist?uid=' + encodeURIComponent(id) + '&limit=1000&offset=0').then(function (d) {
+		var arr = d.playlist || [];
+		var out = [];
+		for (var i = 0; i < arr.length; i++) {
+			var it = wySheetItem(arr[i]);
+			if (it) out.push(it);
+		}
+		return out;
+	});
+}
+
 // 分页取歌单歌曲
 function wyPlaylistSongsPage(id, page) {
 	var pageSize = SHEET_PAGE_SIZE;
@@ -4549,5 +4564,7 @@ module.exports = {
 	getMusicComments: getMusicComments,
 	// 导入单曲 / 导入歌单
 	importMusicItem: importMusicItem,
-	importMusicSheet: importMusicSheet
+	importMusicSheet: importMusicSheet,
+	// 网易云账号歌单（公开歌单，免登录）
+	wyUserPlaylists: wyUserPlaylists
 };

@@ -1,5 +1,6 @@
 package com.rainw.saltui.ui.pages
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -16,18 +17,23 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.TextStyle
@@ -38,25 +44,55 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
+import com.rainw.saltui.data.OnlineMusic
+import com.rainw.saltui.data.OnlineSheet
+import com.rainw.saltui.data.OnlineSong
 import com.rainw.saltui.data.Playlist
 import com.rainw.saltui.data.PlaylistStore
 import com.rainw.saltui.data.Song
 import com.rainw.saltui.ui.AlbumArtImage
+import com.rainw.saltui.ui.AppOptionDialog
 import com.rainw.saltui.ui.Glyph
 import com.rainw.saltui.ui.GlyphIcon
 import com.rainw.saltui.ui.PressRipple
 import com.rainw.saltui.ui.RippleColorDark
 import com.rainw.saltui.ui.RippleColorLight
 import com.rainw.saltui.ui.rememberAlbumArt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun PlaylistsPage(
     store: PlaylistStore,
     library: List<Song>,
-    onOpenPlaylist: (Playlist) -> Unit
+    onOpenPlaylist: (Playlist) -> Unit,
+    // 从联网歌单导入成功后回调（用来判断是否是「第一条歌单」）
+    onNeteaseImported: () -> Unit = {},
+    // 空媒体库里的「从网易云导入歌单」入口：由外层置 true 直接打开导入弹窗
+    startImport: Boolean = false,
+    onImportStarted: () -> Unit = {},
+    // 导入网易云歌单时，把歌单里的歌曲一并加入媒体库
+    onAddOnlineToLibrary: (List<Song>) -> Unit = {}
 ) {
+    var showNewMenu by remember { mutableStateOf(false) }
     var showCreate by remember { mutableStateOf(false) }
+    var showImport by remember { mutableStateOf(false) }
+    // 长按任意歌单进入编辑状态：右侧换成移除键
+    var editMode by remember { mutableStateOf(false) }
+    var pendingRemove by remember { mutableStateOf<Playlist?>(null) }
     val playlists = store.playlists
+
+    // 编辑状态下返回键先退出编辑
+    BackHandler(enabled = editMode) { editMode = false }
+
+    // 从空媒体库的入口进来：直接打开导入弹窗
+    LaunchedEffect(startImport) {
+        if (startImport) {
+            onImportStarted()
+            showImport = true
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -72,9 +108,9 @@ fun PlaylistsPage(
                 style = SaltTheme.textStyles.sub
             )
             Spacer(modifier = Modifier.weight(1f))
-            // 右上角新建键
+            // 右上角新建键；编辑状态下换成「完成」
             Text(
-                text = "新建",
+                text = if (editMode) "完成" else "新建",
                 color = SaltTheme.colors.highlight,
                 fontSize = 14.sp,
                 modifier = Modifier
@@ -82,16 +118,26 @@ fun PlaylistsPage(
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
-                    ) { showCreate = true }
+                    ) { if (editMode) editMode = false else showNewMenu = true }
                     .padding(horizontal = 14.dp, vertical = 8.dp)
             )
         }
 
         if (playlists.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
                 Text(
-                    text = "还没有歌单，点击右上角「新建」",
+                    text = "还没有歌单( ′ 3`)",
                     color = SaltTheme.colors.subText
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = "在右上角新建或导入吧~",
+                    color = SaltTheme.colors.subText,
+                    style = SaltTheme.textStyles.sub
                 )
             }
         } else {
@@ -112,11 +158,29 @@ fun PlaylistsPage(
                         // 封面用最后加入的那首歌的专辑封面
                         coverSong = store.songsOf(playlist, library).lastOrNull(),
                         rippleColor = rippleColor,
-                        onClick = { onOpenPlaylist(playlist) }
+                        editing = editMode,
+                        onClick = { if (!editMode) onOpenPlaylist(playlist) },
+                        onLongPress = { editMode = true },
+                        onRemove = { pendingRemove = playlist }
                     )
                 }
             }
         }
+    }
+
+    if (showNewMenu) {
+        AppOptionDialog(
+            title = "新建歌单",
+            options = listOf(
+                "empty" to "创建空歌单",
+                "wy" to "从网易云导入"
+            ),
+            onPick = { value ->
+                showNewMenu = false
+                if (value == "empty") showCreate = true else showImport = true
+            },
+            onDismissRequest = { showNewMenu = false }
+        )
     }
 
     if (showCreate) {
@@ -128,6 +192,32 @@ fun PlaylistsPage(
             }
         )
     }
+
+    if (showImport) {
+        NeteaseImportDialog(
+            store = store,
+            onDismiss = { showImport = false },
+            onImported = { playlist ->
+                showImport = false
+                onNeteaseImported()
+                onOpenPlaylist(playlist)
+            },
+            onSongsImported = onAddOnlineToLibrary
+        )
+    }
+
+    pendingRemove?.let { playlist ->
+        ConfirmDialog(
+            title = "移除歌单",
+            message = "确认移除「${playlist.name}」吗？该操作不影响本地文件与媒体库。",
+            onConfirm = {
+                store.remove(playlist.id)
+                pendingRemove = null
+                if (store.playlists.isEmpty()) editMode = false
+            },
+            onDismiss = { pendingRemove = null }
+        )
+    }
 }
 
 /** 与媒体库歌曲项相同的行样式：标题位置为歌单名，副标题为歌曲数量 */
@@ -137,7 +227,10 @@ internal fun PlaylistRow(
     count: Int,
     coverSong: Song?,
     rippleColor: androidx.compose.ui.graphics.Color,
-    onClick: () -> Unit
+    editing: Boolean = false,
+    onClick: () -> Unit,
+    onLongPress: () -> Unit = {},
+    onRemove: () -> Unit = {}
 ) {
     val interaction = remember { MutableInteractionSource() }
     val art = coverSong?.let { rememberAlbumArt(it) }
@@ -148,7 +241,7 @@ internal fun PlaylistRow(
             .combinedClickable(
                 interactionSource = interaction,
                 indication = null,
-                onLongClick = {},
+                onLongClick = onLongPress,
                 onClick = onClick
             )
     ) {
@@ -188,11 +281,35 @@ internal fun PlaylistRow(
                 )
             }
             Spacer(modifier = Modifier.width(8.dp))
-            GlyphIcon(
-                glyph = Glyph.Chevron,
-                color = SaltTheme.colors.subText,
-                modifier = Modifier.size(18.dp)
-            )
+            if (editing) {
+                // 编辑状态的移除键：红底白横杠，尺寸与多选模式的圆形复选框一致
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFE5484D))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onRemove
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(9.dp)
+                            .height(2.dp)
+                            .clip(RoundedCornerShape(1.dp))
+                            .background(Color.White)
+                    )
+                }
+            } else {
+                GlyphIcon(
+                    glyph = Glyph.Chevron,
+                    color = SaltTheme.colors.subText,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
     }
 }
@@ -201,8 +318,7 @@ internal fun PlaylistRow(
 internal fun CreatePlaylistDialog(
     onDismiss: () -> Unit,
     onCreate: (String) -> Unit
-) {
-    var name by remember { mutableStateOf("") }
+) {    var name by remember { mutableStateOf("") }
     Dialog(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
@@ -278,4 +394,241 @@ internal fun CreatePlaylistDialog(
             }
         }
     }
+}
+
+/** 一次导入最多翻多少页（每页 100 首） */
+private const val MAX_IMPORT_PAGES = 20
+
+/**
+ * 从网易云导入歌单：
+ * 填用户 ID（个人主页链接里的数字）→ 列出该账号的公开歌单；
+ * 粘歌单链接 → 直接导入那个歌单。
+ */
+@Composable
+internal fun NeteaseImportDialog(
+    store: PlaylistStore,
+    onDismiss: () -> Unit,
+    onImported: (Playlist) -> Unit,
+    // 导入成功时把歌单里的歌曲交给外层（用于自动加入媒体库）
+    onSongsImported: (List<Song>) -> Unit = {}
+) {
+    val scope = rememberCoroutineScope()
+    var input by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var tip by remember { mutableStateOf<String?>(null) }
+    var sheets by remember { mutableStateOf<List<OnlineSheet>>(emptyList()) }
+
+    fun importSheet(id: String, name: String?) {
+        if (busy) return
+        busy = true
+        tip = if (name.isNullOrBlank()) "正在导入…" else "正在导入《$name》…"
+        scope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) { fetchSheetSongs("wy|$id") }
+            }
+            busy = false
+            result.onSuccess { (title, songs) ->
+                if (songs.isEmpty()) {
+                    tip = "这个歌单没有可导入的歌曲（私密歌单无法导入）"
+                } else {
+                    val converted = songs.map { it.toSong() }
+                    // 导入的歌单歌曲同时加入媒体库
+                    onSongsImported(converted)
+                    onImported(
+                        store.createWithSongs(name ?: title ?: "网易云歌单", converted)
+                    )
+                }
+            }.onFailure { tip = it.message ?: "导入失败" }
+        }
+    }
+
+    fun load() {
+        if (busy) return
+        val text = input.trim()
+        if (text.isEmpty()) {
+            tip = "请输入网易云用户 ID 或歌单链接"
+            return
+        }
+        val playlistId = parseNeteasePlaylistId(text)
+        if (playlistId != null) {
+            importSheet(playlistId, null)
+            return
+        }
+        if (!text.matches(Regex("\\d+"))) {
+            tip = "请输入网易云用户 ID 或歌单链接"
+            return
+        }
+        busy = true
+        tip = null
+        sheets = emptyList()
+        scope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) { OnlineMusic.userPlaylists(text) }
+            }
+            busy = false
+            result.onSuccess { list ->
+                sheets = list
+                if (list.isEmpty()) tip = "这个账号没有公开歌单（私密歌单无法导入）"
+            }.onFailure { tip = it.message ?: "获取歌单失败" }
+        }
+    }
+
+    Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(SaltTheme.colors.popup)
+                .padding(20.dp)
+        ) {
+            Text(text = "从网易云导入", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "使用网易云用户 ID：「我的」→ 右上角「···」→「编辑资料」→「用户 ID」→ 点击复制\n" +
+                    "该方法需要用户的个人隐私设置里把自己的歌单设为“所有人”\n\n" +
+                    "使用歌单链接：进入一个歌单页面 →「分享」→「复制链接」\n" +
+                    "该方法只需确保歌单不是私密歌单，个人隐私设置无影响\n\n" +
+                    "若个人隐私设置中“我喜欢的音乐”不公开且需导入该歌单，上述两种方法都受影响\n\n" +
+                    "软件会自动处理前后跟随的广告文案",
+                color = SaltTheme.colors.subText,
+                fontSize = 13.sp
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SaltTheme.colors.background)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                if (input.isEmpty()) {
+                    Text(
+                        text = "用户 ID 或歌单链接",
+                        color = SaltTheme.colors.subText,
+                        fontSize = 15.sp
+                    )
+                }
+                BasicTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        color = SaltTheme.colors.text,
+                        fontSize = 15.sp
+                    ),
+                    cursorBrush = SolidColor(SaltTheme.colors.highlight),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            if (!tip.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(text = tip.orEmpty(), color = SaltTheme.colors.subText, fontSize = 13.sp)
+            }
+            if (sheets.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                LazyColumn(modifier = Modifier.heightIn(max = 260.dp)) {
+                    items(count = sheets.size, key = { sheets[it].id }) { index ->
+                        val sheet = sheets[index]
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    enabled = !busy
+                                ) { importSheet(sheet.id, sheet.title) }
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = sheet.title,
+                                    fontSize = 15.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${sheet.count} 首",
+                                    color = SaltTheme.colors.subText,
+                                    style = SaltTheme.textStyles.sub,
+                                    maxLines = 1
+                                )
+                            }
+                            GlyphIcon(
+                                glyph = Glyph.Chevron,
+                                color = SaltTheme.colors.subText,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "取消",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 14.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            enabled = !busy
+                        ) { onDismiss() }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = if (busy) "处理中…" else "获取歌单",
+                    color = if (busy) {
+                        SaltTheme.colors.subText.copy(alpha = 0.4f)
+                    } else {
+                        SaltTheme.colors.highlight
+                    },
+                    fontSize = 14.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            enabled = !busy
+                        ) { load() }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+        }
+    }
+}
+
+/** 从分享文案里抠歌单 id：先取出链接本体，忽略「分享歌单: 歌名 歌手」这类前后文字 */
+private fun parseNeteasePlaylistId(text: String): String? {
+    val url = Regex("(?:https?://)?[\\w.-]*music\\.163\\.com/\\S+", RegexOption.IGNORE_CASE)
+        .find(text)?.value
+    val source = url ?: text
+    if (!source.contains("playlist", ignoreCase = true)) return null
+    Regex("[?&#]id=(\\d+)").find(source)?.let { return it.groupValues[1] }
+    Regex("/playlist/(\\d+)").find(source)?.let { return it.groupValues[1] }
+    return null
+}
+
+/** 逐页取完整个歌单，返回歌单名与全部歌曲 */
+private suspend fun fetchSheetSongs(sheetId: String): Pair<String?, List<OnlineSong>> {
+    val all = ArrayList<OnlineSong>()
+    var title: String? = null
+    var page = 1
+    while (page <= MAX_IMPORT_PAGES) {
+        val res = OnlineMusic.sheetSongs(sheetId, page)
+        if (title == null) title = res.title
+        if (res.songs.isEmpty()) break
+        all += res.songs
+        if (res.isEnd) break
+        page++
+    }
+    return title to all
 }

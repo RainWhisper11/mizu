@@ -12,6 +12,7 @@ import android.util.Size
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -22,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -142,21 +144,18 @@ fun AlbumArtImage(
             modifier = modifier
         )
     } else {
+        // 无封面占位：淡灰底 + 稍深一点的灰色音符，不再用高亮渐变
+        val light = SaltTheme.colors.background.luminance() > 0.5f
+        val placeholderBg = if (light) Color(0xFFEDEDED) else Color(0xFF2C2C2C)
+        val placeholderFg = if (light) Color(0xFFBDBDBD) else Color(0xFF4A4A4A)
         Box(
-            modifier = modifier.background(
-                Brush.linearGradient(
-                    listOf(
-                        SaltTheme.colors.highlight.copy(alpha = 0.35f),
-                        Color(0xFF2A2A2A)
-                    )
-                )
-            ),
+            modifier = modifier.background(placeholderBg),
             contentAlignment = Alignment.Center
         ) {
             GlyphIcon(
                 glyph = Glyph.Note,
-                color = SaltTheme.colors.subText,
-                modifier = Modifier.size(28.dp)
+                color = placeholderFg,
+                modifier = Modifier.fillMaxSize(0.56f)
             )
         }
     }

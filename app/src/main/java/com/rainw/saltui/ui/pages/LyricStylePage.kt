@@ -31,6 +31,7 @@ import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.saltui.ui.LyricStyle
 import com.rainw.saltui.ui.LyricStyleHolder
+import com.rainw.saltui.ui.PlayerLayoutHolder
 import java.util.Locale
 import kotlin.math.roundToLong
 
@@ -70,6 +71,13 @@ fun LyricStylePage() {
         StyleSlider("提前过渡", style.leadMs.toFloat(), 0f, 800f, 10f, "ms", decimals = 0) {
             LyricStyleHolder.update(style.copy(leadMs = it.roundToLong()))
         }
+        // 播放页底部控件间距（原播放页 Aa 面板里的两个滑块）
+        StyleSlider("三大键与功能栏", PlayerLayoutHolder.controlGapDp, -40f, 40f, 0.5f, "dp") {
+            PlayerLayoutHolder.controlGapDp = it
+        }
+        StyleSlider("三大键与进度条", PlayerLayoutHolder.progressGapDp, -40f, 40f, 0.5f, "dp") {
+            PlayerLayoutHolder.progressGapDp = it
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -106,6 +114,8 @@ fun LyricStylePage() {
             message = "确定要把歌词样式恢复为默认值吗？",
             onConfirm = {
                 LyricStyleHolder.update(LyricStyle())
+                PlayerLayoutHolder.controlGapDp = 6f
+                PlayerLayoutHolder.progressGapDp = -6f
                 confirmReset = false
             },
             onDismiss = { confirmReset = false }
