@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.FuriganaEngine
+import com.rainw.saltui.data.FuriganaOverrides
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.max
@@ -51,7 +52,13 @@ fun RubyText(
     rubyLineSpacingDp: Float,
     modifier: Modifier = Modifier
 ) {
-    val spans by produceState(initialValue = FuriganaEngine.peek(text), key1 = text) {
+    // 保存手改标注后 version 自增，这一行会重新取标注
+    val overrideVersion = FuriganaOverrides.version
+    val spans by produceState(
+        initialValue = FuriganaEngine.peek(text),
+        key1 = text,
+        key2 = overrideVersion
+    ) {
         value = withContext(Dispatchers.Default) { FuriganaEngine.spans(text) }
     }
     val list = spans.orEmpty()

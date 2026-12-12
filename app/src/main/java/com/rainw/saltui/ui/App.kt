@@ -75,6 +75,9 @@ import com.moriafly.salt.ui.Text
 import com.moriafly.salt.ui.darkSaltColors
 import com.moriafly.salt.ui.dialog.BottomSheetDialog
 import com.moriafly.salt.ui.lightSaltColors
+import com.rainw.saltui.data.FuriganaEngine
+import com.rainw.saltui.data.FuriganaOverrides
+import com.rainw.saltui.data.Lyrics
 import com.rainw.saltui.data.OnlineMusic
 import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.data.MediaFolderStore
@@ -88,6 +91,7 @@ import com.rainw.saltui.data.rememberSortSettings
 import com.rainw.saltui.data.rememberUpdateManager
 import com.rainw.saltui.ui.pages.CreatePlaylistDialog
 import com.rainw.saltui.ui.pages.ConfirmDialog
+import com.rainw.saltui.ui.pages.FuriganaEditorDialog
 import com.rainw.saltui.ui.pages.LibraryPage
 import com.rainw.saltui.ui.pages.PlaylistDetailPage
 import com.rainw.saltui.ui.pages.PlaylistRow
@@ -121,6 +125,12 @@ private data class SongActionTarget(
     val playlistId: String?,
     val searchResult: Boolean = false
 )
+
+/** 这首歌有没有会被自动标注假名的歌词行：有译文且原文含汉字 */
+private fun hasFuriganaLines(lyrics: Lyrics?): Boolean =
+    lyrics != null && lyrics.lines.any {
+        !it.translation.isNullOrBlank() && FuriganaEngine.hasKanji(it.text)
+    }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -263,6 +273,8 @@ fun App() {
         var actionTarget by remember { mutableStateOf<SongActionTarget?>(null) }
         // 单曲删除的二次确认
         var pendingDeleteSong by remember { mutableStateOf<Song?>(null) }
+        // 假名编辑：当前正在编辑标注的那首歌
+        var furiganaSong by remember { mutableStateOf<Song?>(null) }
         // 联网歌曲下载：多个目录时先选目录
         var downloadSong by remember { mutableStateOf<Song?>(null) }
         var downloadTargets by remember {
@@ -1043,6 +1055,15 @@ fun App() {
                             actionTarget = null
                         }
                     )
+                    // 正在播放的这首歌有假名标注时，允许手改读音
+                    if (song.key == player.current?.key && hasFuriganaLines(player.lyrics)) {
+                        add(
+                            SongAction(Glyph.Translate, "假名编辑") {
+                                actionTarget = null
+                                furiganaSong = song
+                            }
+                        )
+                    }
                     if (online && target.searchResult) {
                         add(
                             SongAction(Glyph.Download, "下载") {
@@ -1098,6 +1119,28 @@ fun App() {
                     title = song.title,
                     actions = actions,
                     onDismiss = { actionTarget = null }
+                )
+            }
+
+            // 假名编辑：把歌词按「漢字<かんじ>」展开，手改后永久保存
+            val rubySong = furiganaSong
+            if (rubySong != null) {
+                FuriganaEditorDialog(
+                    song = rubySong,
+                    lyrics = player.lyrics,
+                    onDismiss = { furiganaSong = null },
+                    onSave = { marked ->
+                        FuriganaOverrides.save(context, rubySong.key, marked)
+                        player.refreshLyrics(rubySong)
+                        Toast.makeText(context, "已保存假名标注", Toast.LENGTH_SHORT).show()
+                        furiganaSong = null
+                    },
+                    onRestore = {
+                        FuriganaOverrides.clear(context, rubySong.key)
+                        player.refreshLyrics(rubySong)
+                        Toast.makeText(context, "已恢复自动标注", Toast.LENGTH_SHORT).show()
+                        furiganaSong = null
+                    }
                 )
             }
 

@@ -413,6 +413,8 @@ class PlayerController(private val context: Context) {
         saveState()
         media.updateMetadata(song)
         publishMedia()
+        // 上一首的自定义标注不能带到下一首
+        FuriganaOverrides.setActive(emptyMap())
 
         lyricJob?.cancel()
         // 联网歌曲：先解析真实播放地址，再交给 MediaPlayer 流式播放
@@ -422,6 +424,8 @@ class PlayerController(private val context: Context) {
         }
 
         lyricJob = scope.launch {
+            // 手改过假名标注的歌直接用存档的歌词
+            if (useOverride(song)) return@launch
             val text = withContext(Dispatchers.IO) {
                 runCatching { TagReader.loadLyricsText(context, song) }.getOrNull()
             }
@@ -462,9 +466,11 @@ class PlayerController(private val context: Context) {
             }
             if (current?.key != song.key) return@launch
 
-            val lyric = resolved.second
-            if (lyric != null) {
-                lyrics = LyricsParser.parse(lyric.merged(), credit = "ONLINE")
+            if (!useOverride(song)) {
+                val lyric = resolved.second
+                if (lyric != null) {
+                    lyrics = LyricsParser.parse(lyric.merged(), credit = "ONLINE")
+                }
             }
 
             val url = resolved.first
@@ -475,6 +481,46 @@ class PlayerController(private val context: Context) {
                 return@launch
             }
             preparePlayer(song, autoPlay, startAtMs) { mp -> mp.setDataSource(url) }
+        }
+    }
+
+    /**
+     * 有用户手改过的假名标注时直接用它。
+     * 返回 false 表示没有存档（或存档解析不出歌词），仍走原来的歌词来源。
+     */
+    private fun useOverride(song: Song): Boolean {
+        val saved = FuriganaOverrides.saved(context, song.key) ?: return false
+        val (base, spans) = FuriganaOverrides.decode(saved)
+        val data = LyricsParser.parse(base) ?: return false
+        FuriganaOverrides.setActive(spans)
+        lyrics = data
+        return true
+    }
+
+    /** 假名编辑保存 / 恢复自动之后，刷新当前歌曲的歌词显示 */
+    fun refreshLyrics(song: Song) {
+        if (current?.key != song.key) return
+        lyricJob?.cancel()
+        if (useOverride(song)) return
+        // 存档已清掉：回到自动分词，重新读一遍原始歌词
+        FuriganaOverrides.setActive(emptyMap())
+        if (song.onlineId != null) {
+            val raw = song.remoteJson ?: return
+            lyricJob = scope.launch {
+                val lyric = withContext(Dispatchers.IO) {
+                    runCatching { OnlineMusic.lyric(raw, OnlinePrefs.lyricSource(context)) }.getOrNull()
+                }
+                if (current?.key == song.key && lyric != null) {
+                    lyrics = LyricsParser.parse(lyric.merged(), credit = "ONLINE")
+                }
+            }
+        } else {
+            lyricJob = scope.launch {
+                val text = withContext(Dispatchers.IO) {
+                    runCatching { TagReader.loadLyricsText(context, song) }.getOrNull()
+                }
+                if (current?.key == song.key) lyrics = LyricsParser.parse(text)
+            }
         }
     }
 
