@@ -281,10 +281,17 @@ fun PlayerOverlay(
                 animationSpec = tween(900),
                 label = "backdrop"
             ) { image ->
-                FluidBackdrop(
-                    image = image,
-                    modifier = Modifier.fillMaxSize()
-                )
+                if (BackdropStyle.meshEnabled) {
+                    MeshBackdrop(
+                        image = image,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    FluidBackdrop(
+                        image = image,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
             Box(
                 modifier = Modifier

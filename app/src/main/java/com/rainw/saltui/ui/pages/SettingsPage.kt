@@ -51,6 +51,7 @@ import com.rainw.saltui.data.MediaFolderStore
 import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.data.UpdateManager
 import com.rainw.saltui.ui.AppOptionDialog
+import com.rainw.saltui.ui.BackdropStyle
 import kotlinx.coroutines.launch
 
 /** 设置页的子页面；null 表示停留在设置列表 */
@@ -119,6 +120,7 @@ fun SettingsPage(
     var lyricSource by remember { mutableStateOf(OnlinePrefs.lyricSource(context)) }
     var lyricSourceOpen by remember { mutableStateOf(false) }
     var defaultOnlineSearch by remember { mutableStateOf(OnlinePrefs.defaultOnlineSearch(context)) }
+    var meshBackdrop by remember { mutableStateOf(BackdropStyle.meshEnabled) }
     if (lyricSourceOpen) {
         AppOptionDialog(
             title = "联网歌词优先源",
@@ -232,6 +234,17 @@ fun SettingsPage(
                 text = "强调色",
                 sub = "SaltUI 默认",
                 arrowType = ItemArrowType.None
+            )
+        }
+        item {
+            ItemSwitcher(
+                state = meshBackdrop,
+                onChange = {
+                    meshBackdrop = it
+                    BackdropStyle.setMeshEnabled(context, it)
+                },
+                text = "播放页网格流光背景",
+                sub = "封面色驱动的流动渐变，关闭则用原来的流光背景"
             )
         }
         item { ItemSpacer() }

@@ -149,6 +149,7 @@ fun App() {
         remember(context) { OnlineMusic.init(context) }
         // 调试浮窗开关：从本地配置读回一次
         remember(context) { DebugFlags.init(context) }
+        remember(context) { BackdropStyle.init(context) }
         val library = rememberLibraryState()
         val player = remember(context) { PlayerController(context) }
         val overlaySettings = rememberLyricOverlaySettings()

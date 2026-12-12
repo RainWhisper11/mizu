@@ -103,11 +103,11 @@ data class LyricStyle(
     val normalSize: Float = 22f,
     val translationSize: Float = 17f,
     // 假名标注字号：0 表示不显示
-    val rubySize: Float = 13f,
+    val rubySize: Float = 11.5f,
     // 假名与原文的间距（可为负，往下压）
-    val rubyGap: Float = 0f,
+    val rubyGap: Float = -5f,
     // 折行后（第二行起）单独使用的假名与原文间距
-    val rubyGapWrap: Float = 0f,
+    val rubyGapWrap: Float = -4f,
     // 有假名时额外的换行间距
     val rubyLineSpacing: Float = 0f,
     val lineSpacing: Float = 8.5f,
@@ -133,9 +133,9 @@ object LyricStyleHolder {
             highlightSize = p.getFloat("highlight", 24f),
             normalSize = p.getFloat("normal", 22f),
             translationSize = p.getFloat("translation", 17f),
-            rubySize = p.getFloat("ruby_size", 13f),
-            rubyGap = p.getFloat("ruby_gap", 0f),
-            rubyGapWrap = p.getFloat("ruby_gap_wrap", 0f),
+            rubySize = p.getFloat("ruby_size", 11.5f),
+            rubyGap = p.getFloat("ruby_gap", -5f),
+            rubyGapWrap = p.getFloat("ruby_gap_wrap", -4f),
             rubyLineSpacing = p.getFloat("ruby_line_spacing", 0f),
             lineSpacing = p.getFloat("line_spacing", 8.5f),
             translationGap = p.getFloat("translation_gap", 6.5f),

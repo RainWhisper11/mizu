@@ -38,6 +38,9 @@ object LyricsParser {
 
     private val timeTag = Regex("""\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?]""")
 
+    /** 坏格式里用来分隔原文与译文的窄空格（U+2009 THIN SPACE） */
+    private const val INLINE_SEPARATOR = '\u2009'
+
     fun parse(raw: String?, credit: String = "EMBEDDED"): Lyrics? {
         if (raw.isNullOrBlank()) return null
         val text = raw
@@ -45,7 +48,7 @@ object LyricsParser {
             .replace('\r', '\n')
             .replace("\uFEFF", "")
 
-        data class Raw(val time: Long, val text: String)
+        data class Raw(val time: Long, val text: String, val inlineTranslation: String? = null)
 
         val rawLines = ArrayList<Raw>()
         var timed = false
@@ -60,9 +63,18 @@ object LyricsParser {
             }
             val content = line.substring(matches.last().range.last + 1).trim()
             if (content.isEmpty()) continue
+            // 有的源把译文用窄空格塞进同一时间轴，先拆成原文 + 译文
+            val at = content.indexOf(INLINE_SEPARATOR)
+            val original = if (at >= 0) content.substring(0, at).trim() else content
+            val translation = if (at >= 0) {
+                content.substring(at + 1).trim().takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            if (original.isEmpty()) continue
             timed = true
             for (match in matches) {
-                rawLines += Raw(timeOf(match), content)
+                rawLines += Raw(timeOf(match), original, translation)
             }
         }
         if (rawLines.isEmpty()) return null
@@ -75,13 +87,15 @@ object LyricsParser {
             )
         }
 
-        val grouped = LinkedHashMap<Long, MutableList<String>>()
+        val grouped = LinkedHashMap<Long, MutableList<Raw>>()
         for (raw2 in rawLines.filter { it.time >= 0 }.sortedBy { it.time }) {
-            grouped.getOrPut(raw2.time) { ArrayList() } += raw2.text
+            grouped.getOrPut(raw2.time) { ArrayList() } += raw2
         }
-        val lines = grouped.map { (time, texts) ->
-            // 有的源把译文排在原文前面，同一时间点会出现「中文在前、日文/英文在后」，这里纠正回原文在前
-            val ordered = if (texts.size > 1 && translationFirst(texts)) {
+        val lines = grouped.map { (time, items) ->
+            val texts = items.map { it.text }
+            // 行内窄空格已经明确给出译文时，不再用语言启发式判断先后顺序
+            val inline = items.firstNotNullOfOrNull { it.inlineTranslation }
+            val ordered = if (inline == null && texts.size > 1 && translationFirst(texts)) {
                 texts.drop(1) + texts.first()
             } else {
                 texts
@@ -89,7 +103,8 @@ object LyricsParser {
             LyricLine(
                 timeMs = time,
                 text = ordered.first(),
-                translation = ordered.drop(1).takeIf { it.isNotEmpty() }?.joinToString(" ")
+                translation = inline
+                    ?: ordered.drop(1).takeIf { it.isNotEmpty() }?.joinToString(" ")
             )
         }
         if (lines.isEmpty()) return null

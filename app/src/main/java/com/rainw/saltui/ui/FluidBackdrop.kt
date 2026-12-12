@@ -126,7 +126,7 @@ fun FluidBackdrop(
     }
 }
 
-private fun fallbackPalette(): List<Color> = listOf(
+internal fun fallbackPalette(): List<Color> = listOf(
     Color(0xFF3A1D2B),
     Color(0xFF1A2340),
     Color(0xFF2A1B14)
@@ -144,7 +144,7 @@ private data class HueCandidate(
  * 3. 数量不够时按色相旋转派生补位（36° 邻近色 / 210° 对比色）
  * 4. 最后统一到固定的饱和度与明度区间，并让三色明度错开，形成层次
  */
-private fun extractPalette(image: ImageBitmap): List<Color> {
+internal fun extractPalette(image: ImageBitmap): List<Color> {
     val size = 32
     val scaled = runCatching {
         Bitmap.createScaledBitmap(image.asAndroidBitmap(), size, size, true)
