@@ -210,6 +210,22 @@ object OnlineMusic {
         )
     }
 
+    /** 逐页取完整个歌单（导入 / 同步网络歌曲用），返回歌单名与全部歌曲 */
+    fun entireSheet(sheetId: String, maxPages: Int = 20): Pair<String?, List<OnlineSong>> {
+        val all = ArrayList<OnlineSong>()
+        var title: String? = null
+        var page = 1
+        while (page <= maxPages) {
+            val res = sheetSongs(sheetId, page)
+            if (title == null) title = res.title
+            if (res.songs.isEmpty()) break
+            all += res.songs
+            if (res.isEnd) break
+            page++
+        }
+        return title to all
+    }
+
     private fun call(name: String, argsJson: String): JSONObject {
         val raw = runOnJsThread {
             val function = callFunction ?: throw IllegalStateException("音源插件未初始化")

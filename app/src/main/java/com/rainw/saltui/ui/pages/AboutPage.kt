@@ -1,0 +1,91 @@
+package com.rainw.saltui.ui.pages
+
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import com.moriafly.salt.ui.Item
+import com.moriafly.salt.ui.ItemArrowType
+import com.moriafly.salt.ui.ItemSpacer
+import com.rainw.saltui.ui.PressRippleArea
+
+/** 关于页：常规设置项样式，右侧灰字是附注，点击打开对应链接 */
+@OptIn(com.moriafly.salt.ui.UnstableSaltUiApi::class)
+@Composable
+fun AboutPage() {
+    val context = LocalContext.current
+    // 用浏览器打开链接
+    val open: (String) -> Unit = { url ->
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 24.dp)
+    ) {
+        item { ItemSpacer() }
+        item {
+            PressRippleArea {
+                Item(
+                    onClick = { open("https://github.com/Moriafly/SaltPlayerSource") },
+                    text = "抄袭目标",
+                    sub = "Salt Player",
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
+        }
+        item { ItemSpacer() }
+        item {
+            PressRippleArea {
+                Item(
+                    onClick = { open("https://github.com/Moriafly/SaltUI") },
+                    text = "组件库",
+                    sub = "SaltUI",
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
+        }
+        item { ItemSpacer() }
+        item {
+            PressRippleArea {
+                Item(
+                    onClick = { open("https://pd.qq.com/hs/dif60lzrti?b=29&b=29") },
+                    text = "音源",
+                    sub = "glory",
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
+        }
+        item { ItemSpacer() }
+        item {
+            PressRippleArea {
+                Item(
+                    onClick = { open("https://gitee.com/rainwhisper11/wyplayer") },
+                    text = "Gitee",
+                    sub = "方便国内更新就不用 Github 了",
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
+        }
+        item { ItemSpacer() }
+        item {
+            PressRippleArea {
+                Item(
+                    onClick = {},
+                    text = "原画",
+                    sub = "WY & lcl",
+                    arrowType = ItemArrowType.None
+                )
+            }
+        }
+        item { ItemSpacer() }
+    }
+}

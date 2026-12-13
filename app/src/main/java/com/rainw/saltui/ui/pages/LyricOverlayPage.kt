@@ -11,9 +11,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -37,9 +39,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -58,6 +62,7 @@ import com.rainw.saltui.data.LyricOverlaySettings
 import com.rainw.saltui.data.LyricOverlayStyle
 import com.rainw.saltui.ui.Glyph
 import com.rainw.saltui.ui.GlyphButton
+import com.rainw.saltui.ui.PressRippleArea
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -92,21 +97,57 @@ fun LyricOverlayPage(
             contentPadding = PaddingValues(bottom = 24.dp)
         ) {
             item {
-                ItemSwitcher(
-                    state = style.enabled && permitted,
-                    onChange = { on ->
-                        when {
-                            !on -> settings.update { it.copy(enabled = false) }
-                            permitted -> settings.update { it.copy(enabled = true) }
-                            else -> launcher.launch(
-                                Intent(
-                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                    Uri.parse("package:${context.packageName}")
+                PressRippleArea {
+                    ItemSwitcher(
+                        state = style.enabled && permitted,
+                        onChange = { on ->
+                            when {
+                                !on -> settings.update { it.copy(enabled = false) }
+                                permitted -> settings.update { it.copy(enabled = true) }
+                                else -> launcher.launch(
+                                    Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:${context.packageName}")
+                                    )
                                 )
-                            )
-                        }
-                    },
-                    text = "显示悬浮窗歌词"
+                            }
+                        },
+                        text = "显示悬浮窗歌词"
+                    )
+                }
+            }
+            item { SectionTitle("对齐与位置") }
+            item {
+                PressRippleArea {
+                    ItemSwitcher(
+                        state = style.alignLeft,
+                        onChange = { settings.update { s -> s.copy(alignLeft = it) } },
+                        text = "靠左对齐"
+                    )
+                }
+            }
+            item {
+                OverlaySlider(
+                    label = "横向偏移",
+                    value = style.xOffset,
+                    min = -2f,
+                    max = 2f,
+                    step = 0.01f,
+                    unit = "",
+                    signed = true,
+                    onChange = { settings.update { s -> s.copy(xOffset = it) } }
+                )
+            }
+            item {
+                OverlaySlider(
+                    label = "纵向位置",
+                    value = style.yFraction,
+                    min = -0.5f,
+                    max = 1.5f,
+                    step = 0.001f,
+                    unit = "",
+                    signed = true,
+                    onChange = { settings.update { s -> s.copy(yFraction = it) } }
                 )
             }
             item { SectionTitle("文字") }
@@ -157,60 +198,28 @@ fun LyricOverlayPage(
                 )
             }
             item {
-                OverlaySlider(
-                    label = "淡出距离偏移",
-                    value = style.fadeOffsetDp,
-                    min = -60f,
-                    max = 120f,
-                    step = 1f,
-                    unit = "dp",
-                    signed = true,
-                    onChange = { settings.update { s -> s.copy(fadeOffsetDp = it) } }
-                )
+                PressRippleArea {
+                    ItemSwitcher(
+                        state = style.hardCut,
+                        onChange = { settings.update { s -> s.copy(hardCut = it) } },
+                        text = "关闭动画",
+                        sub = "切行时直接硬切，并忽略提前过渡"
+                    )
+                }
             }
             item {
-                Item(
-                    onClick = { showColorDialog = true },
-                    text = "颜色",
-                    sub = String.format(
-                        "#%06X · 透明度 %d%%",
-                        0xFFFFFF and effectiveColor.toArgb(),
-                        (style.alpha * 100).roundToInt()
-                    ),
-                    arrowType = ItemArrowType.Arrow
-                )
-            }
-            item { SectionTitle("对齐与位置") }
-            item {
-                ItemSwitcher(
-                    state = style.alignLeft,
-                    onChange = { settings.update { s -> s.copy(alignLeft = it) } },
-                    text = "靠左对齐"
-                )
-            }
-            item {
-                OverlaySlider(
-                    label = "横向偏移",
-                    value = style.xOffset,
-                    min = -2f,
-                    max = 2f,
-                    step = 0.01f,
-                    unit = "",
-                    signed = true,
-                    onChange = { settings.update { s -> s.copy(xOffset = it) } }
-                )
-            }
-            item {
-                OverlaySlider(
-                    label = "纵向位置",
-                    value = style.yFraction,
-                    min = -0.5f,
-                    max = 1.5f,
-                    step = 0.001f,
-                    unit = "",
-                    signed = true,
-                    onChange = { settings.update { s -> s.copy(yFraction = it) } }
-                )
+                PressRippleArea {
+                    Item(
+                        onClick = { showColorDialog = true },
+                        text = "颜色",
+                        sub = String.format(
+                            "#%06X · 不透明度 %d%%",
+                            0xFFFFFF and effectiveColor.toArgb(),
+                            (style.alpha * 100).roundToInt()
+                        ),
+                        arrowType = ItemArrowType.Arrow
+                    )
+                }
             }
             item { ItemSpacer() }
             item { ResetDefaultsButton(onClick = { confirmReset = true }) }
@@ -273,7 +282,7 @@ internal fun OverlaySlider(
         onChange(quantized.coerceIn(min, max))
     }
 
-    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+    Column(modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(text = label, color = SaltTheme.colors.text, fontSize = 14.sp)
             Spacer(modifier = Modifier.weight(1f))
@@ -288,6 +297,7 @@ internal fun OverlaySlider(
                 fontSize = 13.sp
             )
         }
+        Spacer(modifier = Modifier.height(6.dp))
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -304,7 +314,7 @@ internal fun OverlaySlider(
                         }
                     }
                     .pointerInput(min, max, step) {
-                        detectDragGestures { change, _ ->
+                        detectHorizontalDragGestures { change, _ ->
                             if (size.width > 0) {
                                 emit(
                                     min + (max - min) *
@@ -340,17 +350,48 @@ internal fun OverlaySlider(
     }
 }
 
-/** 颜色选择：输入十六进制色号 + 透明度滑块 */
+/** 颜色选择：方形调色盘 + 色相条 + 十六进制输入 + 不透明度滑块 */
 @Composable
 internal fun OverlayColorDialog(
     initial: Color,
     onDismiss: () -> Unit,
-    onConfirm: (Color) -> Unit
+    onConfirm: (Color) -> Unit,
+    showAlpha: Boolean = true,
+    onResetDefault: (() -> Unit)? = null
 ) {
+    val initialHsv = remember {
+        val argb = initial.toArgb()
+        FloatArray(3).also { hsv ->
+            android.graphics.Color.RGBToHSV(
+                (argb shr 16) and 0xFF,
+                (argb shr 8) and 0xFF,
+                argb and 0xFF,
+                hsv
+            )
+        }
+    }
+    var hue by remember { mutableFloatStateOf(initialHsv[0]) }
+    var saturation by remember { mutableFloatStateOf(initialHsv[1]) }
+    var value by remember { mutableFloatStateOf(initialHsv[2]) }
     var hex by remember { mutableStateOf(String.format("#%06X", 0xFFFFFF and initial.toArgb())) }
+    // 手动改过十六进制后以输入值为准，避免 HSV 往返换算把颜色改掉
+    var hexEdited by remember { mutableStateOf(false) }
     var alpha by remember { mutableFloatStateOf(initial.alpha) }
+
+    val paletteColor = Color.hsv(hue, saturation, value)
     val parsed = remember(hex) { parseHexColor(hex) }
-    val preview = (parsed ?: Color.White).copy(alpha = alpha)
+    val previewAlpha = if (showAlpha) alpha else 1f
+    val preview = (if (hexEdited) parsed else paletteColor)
+        ?.copy(alpha = previewAlpha) ?: Color.White.copy(alpha = previewAlpha)
+    val canConfirm = !hexEdited || parsed != null
+
+    fun pickColor(h: Float, s: Float, v: Float) {
+        hue = h
+        saturation = s
+        value = v
+        hexEdited = false
+        hex = String.format("#%06X", 0xFFFFFF and Color.hsv(h, s, v).toArgb())
+    }
 
     Dialog(onDismissRequest = onDismiss) {
         Column(
@@ -361,7 +402,16 @@ internal fun OverlayColorDialog(
                 .padding(18.dp)
         ) {
             Text(text = "颜色", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(12.dp))
+            ColorPad(
+                hue = hue,
+                saturation = saturation,
+                value = value,
+                onChange = { s, v -> pickColor(hue, s, v) }
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            HueBar(hue = hue, onChange = { pickColor(it, saturation, value) })
+            Spacer(modifier = Modifier.height(12.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
@@ -380,7 +430,23 @@ internal fun OverlayColorDialog(
                 ) {
                     BasicTextField(
                         value = hex,
-                        onValueChange = { hex = it.trim() },
+                        onValueChange = { raw ->
+                            hex = raw.trim()
+                            parseHexColor(hex)?.let { picked ->
+                                val argb = picked.toArgb()
+                                val hsv = FloatArray(3)
+                                android.graphics.Color.RGBToHSV(
+                                    (argb shr 16) and 0xFF,
+                                    (argb shr 8) and 0xFF,
+                                    argb and 0xFF,
+                                    hsv
+                                )
+                                hue = hsv[0]
+                                saturation = hsv[1]
+                                value = hsv[2]
+                                hexEdited = true
+                            }
+                        },
                         singleLine = true,
                         textStyle = TextStyle(
                             color = if (parsed != null) {
@@ -396,14 +462,35 @@ internal fun OverlayColorDialog(
                 }
             }
             Spacer(modifier = Modifier.height(10.dp))
-            Text(
-                text = if (parsed == null) "请输入 #RRGGBB 或 #RGB" else "透明度 ${(alpha * 100).roundToInt()}%",
-                color = SaltTheme.colors.subText,
-                fontSize = 12.sp
-            )
-            AlphaSlider(alpha = alpha, onChange = { alpha = it })
+            if (parsed == null) {
+                Text(
+                    text = "请输入 #RRGGBB 或 #RGB",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 12.sp
+                )
+            } else if (showAlpha) {
+                Text(
+                    text = "不透明度 ${(alpha * 100).roundToInt()}%",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 12.sp
+                )
+            }
+            if (showAlpha) {
+                AlphaSlider(alpha = alpha, onChange = { alpha = it })
+            }
             Spacer(modifier = Modifier.height(8.dp))
             Row(modifier = Modifier.fillMaxWidth()) {
+                if (onResetDefault != null) {
+                    Text(
+                        text = "恢复默认",
+                        color = SaltTheme.colors.subText,
+                        fontSize = 15.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onResetDefault() }
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    )
+                }
                 Spacer(modifier = Modifier.weight(1f))
                 Text(
                     text = "取消",
@@ -417,18 +504,115 @@ internal fun OverlayColorDialog(
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = "确定",
-                    color = if (parsed != null) SaltTheme.colors.highlight else SaltTheme.colors.subText,
+                    color = if (canConfirm) SaltTheme.colors.highlight else SaltTheme.colors.subText,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable(enabled = parsed != null) {
-                            parsed?.let { onConfirm(it) }
-                        }
+                        .clickable(enabled = canConfirm) { onConfirm(preview) }
                         .padding(horizontal = 14.dp, vertical = 8.dp)
                 )
             }
         }
+    }
+}
+
+/** 方形调色盘：横轴饱和度、纵轴明度，色相由外部传入 */
+@Composable
+private fun ColorPad(
+    hue: Float,
+    saturation: Float,
+    value: Float,
+    onChange: (Float, Float) -> Unit
+) {
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(1f)
+            .clip(RoundedCornerShape(12.dp))
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    if (size.width > 0 && size.height > 0) {
+                        onChange(
+                            (offset.x / size.width).coerceIn(0f, 1f),
+                            (1f - offset.y / size.height).coerceIn(0f, 1f)
+                        )
+                    }
+                }
+            }
+            .pointerInput(Unit) {
+                detectDragGestures { change, _ ->
+                    if (size.width > 0 && size.height > 0) {
+                        onChange(
+                            (change.position.x / size.width).coerceIn(0f, 1f),
+                            (1f - change.position.y / size.height).coerceIn(0f, 1f)
+                        )
+                    }
+                }
+            }
+    ) {
+        drawRect(Brush.horizontalGradient(listOf(Color.White, Color.hsv(hue, 1f, 1f))))
+        drawRect(Brush.verticalGradient(listOf(Color.Transparent, Color.Black)))
+        val marker = Offset(saturation * size.width, (1f - value) * size.height)
+        drawCircle(
+            color = Color.White,
+            radius = 8.dp.toPx(),
+            center = marker,
+            style = Stroke(2.dp.toPx())
+        )
+        drawCircle(
+            color = Color.Black.copy(alpha = 0.35f),
+            radius = 10.dp.toPx(),
+            center = marker,
+            style = Stroke(1.dp.toPx())
+        )
+    }
+}
+
+/** 色相条：横向 0..360° */
+@Composable
+private fun HueBar(hue: Float, onChange: (Float) -> Unit) {
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(18.dp)
+            .clip(RoundedCornerShape(9.dp))
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    if (size.width > 0) onChange((offset.x / size.width).coerceIn(0f, 1f) * 360f)
+                }
+            }
+            .pointerInput(Unit) {
+                detectDragGestures { change, _ ->
+                    if (size.width > 0) {
+                        onChange((change.position.x / size.width).coerceIn(0f, 1f) * 360f)
+                    }
+                }
+            }
+    ) {
+        drawRect(
+            Brush.horizontalGradient(
+                listOf(
+                    Color(0xFFFF0000), Color(0xFFFFFF00), Color(0xFF00FF00),
+                    Color(0xFF00FFFF), Color(0xFF0000FF), Color(0xFFFF00FF),
+                    Color(0xFFFF0000)
+                )
+            )
+        )
+        val centerY = size.height / 2f
+        val x = (hue / 360f).coerceIn(0f, 1f) * size.width
+        drawCircle(
+            color = Color.White,
+            radius = 6.dp.toPx(),
+            center = Offset(x, centerY),
+            style = Stroke(2.dp.toPx())
+        )
+        drawCircle(
+            color = Color.Black.copy(alpha = 0.3f),
+            radius = 7.5.dp.toPx(),
+            center = Offset(x, centerY),
+            style = Stroke(1.dp.toPx())
+        )
     }
 }
 

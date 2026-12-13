@@ -31,6 +31,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -45,6 +47,7 @@ import com.moriafly.salt.ui.ItemTip
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.moriafly.salt.ui.UnstableSaltUiApi
+import com.rainw.saltui.data.AccentColor
 import com.rainw.saltui.data.AppIconStyle
 import com.rainw.saltui.data.LibraryState
 import com.rainw.saltui.data.LyricOverlaySettings
@@ -53,7 +56,7 @@ import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.data.ProgressBarSettings
 import com.rainw.saltui.data.UpdateManager
 import com.rainw.saltui.ui.AppOptionDialog
-import com.rainw.saltui.ui.BackdropStyle
+import com.rainw.saltui.ui.PressRippleArea
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -78,6 +81,9 @@ fun SettingsPage(
     update: UpdateManager,
     subPage: SettingsSub?,
     onOpenSubPage: (SettingsSub) -> Unit,
+    // 侧栏签名：显示在构建号上方的一行自定义文字
+    signature: String,
+    onSignatureChange: (String) -> Unit,
     // 调试页：清空当前播放状态
     onClearPlayback: () -> Unit
 ) {
@@ -133,9 +139,22 @@ fun SettingsPage(
     var lyricSource by remember { mutableStateOf(OnlinePrefs.lyricSource(context)) }
     var lyricSourceOpen by remember { mutableStateOf(false) }
     var defaultOnlineSearch by remember { mutableStateOf(OnlinePrefs.defaultOnlineSearch(context)) }
-    var meshBackdrop by remember { mutableStateOf(BackdropStyle.meshEnabled) }
     var iconStyle by remember { mutableStateOf(AppIconStyle.current(context)) }
     var iconDialogOpen by remember { mutableStateOf(false) }
+    var accentDialogOpen by remember { mutableStateOf(false) }
+    var signatureDialogOpen by remember { mutableStateOf(false) }
+    if (signatureDialogOpen) {
+        TextInputDialog(
+            title = "签名",
+            hint = "显示在侧栏构建号上方的一行文字",
+            initial = signature,
+            onDismiss = { signatureDialogOpen = false },
+            onConfirm = {
+                onSignatureChange(it)
+                signatureDialogOpen = false
+            }
+        )
+    }
     if (iconDialogOpen) {
         AppOptionDialog(
             title = "应用图标",
@@ -155,13 +174,32 @@ fun SettingsPage(
             onDismissRequest = { iconDialogOpen = false }
         )
     }
+    if (accentDialogOpen) {
+        OverlayColorDialog(
+            initial = if (AccentColor.customized) {
+                Color(AccentColor.argb)
+            } else {
+                SaltTheme.colors.highlight
+            },
+            onDismiss = { accentDialogOpen = false },
+            onConfirm = { picked ->
+                AccentColor.set(context, picked.toArgb() or (0xFF shl 24))
+                accentDialogOpen = false
+            },
+            showAlpha = false,
+            onResetDefault = {
+                AccentColor.set(context, null)
+                accentDialogOpen = false
+            }
+        )
+    }
     if (lyricSourceOpen) {
         AppOptionDialog(
             title = "联网歌词优先源",
             message = "联网歌词时的歌词源。\n「自动」为跟随原平台。",
             options = listOf(
                 "auto" to "自动",
-                "wy" to "网易云",
+                "wy" to "网易云（推荐）",
                 "kw" to "酷我",
                 "tx" to "QQ音乐",
                 "kg" to "酷狗"
@@ -186,21 +224,25 @@ fun SettingsPage(
             key = { index -> library.folders[index] }
         ) { index ->
             val folder = library.folders[index]
-            Item(
-                onClick = {
-                    MediaFolderStore.remove(context, folder)
-                    scope.launch { library.reload() }
-                },
-                text = MediaFolderStore.displayName(folder),
-                sub = "点击移除此文件夹",
-                arrowType = ItemArrowType.None
-            )
+            RippleItem {
+                Item(
+                    onClick = {
+                        MediaFolderStore.remove(context, folder)
+                        scope.launch { library.reload() }
+                    },
+                    text = MediaFolderStore.displayName(folder),
+                    sub = "点击移除此文件夹",
+                    arrowType = ItemArrowType.None
+                )
+            }
         }
         item {
-            ItemButton(
-                onClick = { picker.launch(null) },
-                text = "添加文件夹"
-            )
+            RippleItem {
+                ItemButton(
+                    onClick = { picker.launch(null) },
+                    text = "添加文件夹"
+                )
+            }
         }
         // 只在读取中或出错时显示提示，不显示使用说明
         if (library.message.isNotEmpty()) {
@@ -209,122 +251,155 @@ fun SettingsPage(
         item { ItemSpacer() }
         item { SectionTitle(text = "悬浮窗") }
         item {
-            Item(
-                onClick = { onOpenSubPage(SettingsSub.Overlay) },
-                text = "悬浮窗歌词",
-                sub = if (overlaySettings.style.enabled) "已开启" else "未开启",
-                arrowType = ItemArrowType.Arrow
-            )
+            RippleItem {
+                Item(
+                    onClick = { onOpenSubPage(SettingsSub.Overlay) },
+                    text = "悬浮窗歌词",
+                    sub = if (overlaySettings.style.enabled) "已开启" else "未开启",
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
         }
         item {
-            Item(
-                onClick = { onOpenSubPage(SettingsSub.ProgressBar) },
-                text = "顶部进度条",
-                sub = if (progressSettings.style.enabled) "已开启" else "未开启",
-                arrowType = ItemArrowType.Arrow
-            )
+            RippleItem {
+                Item(
+                    onClick = { onOpenSubPage(SettingsSub.ProgressBar) },
+                    text = "顶部进度条",
+                    sub = if (progressSettings.style.enabled) "已开启" else "未开启",
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
         }
         item { ItemSpacer() }
         item { SectionTitle(text = "歌词") }
         item {
-            Item(
-                onClick = { onOpenSubPage(SettingsSub.LyricStyle) },
-                text = "歌词样式",
-                sub = "字号、行距、按压动画",
-                arrowType = ItemArrowType.Arrow
-            )
+            RippleItem {
+                Item(
+                    onClick = { onOpenSubPage(SettingsSub.LyricStyle) },
+                    text = "歌词样式",
+                    sub = "字号、行距、按压动画",
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
         }
         item {
-            Item(
-                onClick = { lyricSourceOpen = true },
-                text = "联网歌词优先源",
-                sub = lyricSourceLabel(lyricSource),
-                arrowType = ItemArrowType.Arrow
-            )
+            RippleItem {
+                Item(
+                    onClick = { lyricSourceOpen = true },
+                    text = "联网歌词优先源",
+                    sub = lyricSourceLabel(lyricSource),
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
         }
         item { ItemSpacer() }
         item { SectionTitle(text = "搜索") }
         item {
-            ItemSwitcher(
-                state = defaultOnlineSearch,
-                onChange = {
-                    defaultOnlineSearch = it
-                    OnlinePrefs.setDefaultOnlineSearch(context, it)
-                },
-                text = "默认使用联网搜索"
-            )
+            RippleItem {
+                ItemSwitcher(
+                    state = defaultOnlineSearch,
+                    onChange = {
+                        defaultOnlineSearch = it
+                        OnlinePrefs.setDefaultOnlineSearch(context, it)
+                    },
+                    text = "默认使用联网搜索"
+                )
+            }
         }
         item { ItemSpacer() }
         item { SectionTitle(text = "外观") }
         item {
-            ItemSwitcher(
-                state = followSystem,
-                onChange = onFollowSystemChange,
-                text = "跟随系统深色模式"
-            )
+            RippleItem {
+                ItemSwitcher(
+                    state = followSystem,
+                    onChange = onFollowSystemChange,
+                    text = "跟随系统深色模式"
+                )
+            }
         }
         item {
-            ItemSwitcher(
-                state = isDark,
-                onChange = onDarkChange,
-                text = "深色主题"
-            )
+            RippleItem {
+                ItemSwitcher(
+                    state = isDark,
+                    onChange = onDarkChange,
+                    text = "深色主题"
+                )
+            }
         }
         item {
-            Item(
-                onClick = {},
-                text = "强调色",
-                sub = "SaltUI 默认",
-                arrowType = ItemArrowType.None
-            )
+            RippleItem {
+                Item(
+                    onClick = { accentDialogOpen = true },
+                    text = "强调色",
+                    sub = if (AccentColor.customized) {
+                        String.format("#%06X", 0xFFFFFF and AccentColor.argb)
+                    } else {
+                        "SaltUI 默认"
+                    },
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
         }
         item {
-            ItemSwitcher(
-                state = meshBackdrop,
-                onChange = {
-                    meshBackdrop = it
-                    BackdropStyle.setMeshEnabled(context, it)
-                },
-                text = "播放页网格流光背景",
-                sub = "封面色驱动的流动渐变，关闭则用原来的流光背景"
-            )
-        }
-        item {
-            Item(
-                onClick = { iconDialogOpen = true },
-                text = "应用图标",
-                sub = "更改后可能会重启",
-                arrowType = ItemArrowType.Arrow
-            )
+            RippleItem {
+                Item(
+                    onClick = { iconDialogOpen = true },
+                    text = "应用图标",
+                    sub = "更改后可能会重启",
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
         }
         item { ItemSpacer() }
         item { SectionTitle(text = "更新") }
         item {
-            ItemSwitcher(
-                state = update.autoCheck,
-                onChange = { update.updateAutoCheck(it) },
-                text = "自动检查更新"
-            )
+            RippleItem {
+                ItemSwitcher(
+                    state = update.autoCheck,
+                    onChange = { update.updateAutoCheck(it) },
+                    text = "自动检查更新"
+                )
+            }
         }
         item {
-            Item(
-                onClick = { update.check(manual = true) },
-                text = "立即检查更新",
-                sub = if (update.checking) "正在检查…" else "当前版本 ${update.currentVersion}",
-                arrowType = ItemArrowType.None
-            )
+            RippleItem {
+                Item(
+                    onClick = { update.check(manual = true) },
+                    text = "立即检查更新",
+                    sub = if (update.checking) "正在检查…" else "当前版本 ${update.currentVersion}",
+                    arrowType = ItemArrowType.None
+                )
+            }
+        }
+        item {
+            RippleItem {
+                Item(
+                    onClick = { signatureDialogOpen = true },
+                    text = "签名",
+                    sub = signature.ifBlank { "在侧栏构建号上方显示一行自定义文字" },
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
         }
         item { ItemSpacer() }
         item { SectionTitle(text = "调试") }
         item {
-            Item(
-                onClick = { onOpenSubPage(SettingsSub.Debug) },
-                text = "功能调试",
-                sub = "调试用功能",
-                arrowType = ItemArrowType.Arrow
-            )
+            RippleItem {
+                Item(
+                    onClick = { onOpenSubPage(SettingsSub.Debug) },
+                    text = "功能调试",
+                    sub = "调试用功能",
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
         }
     }
+}
+
+/** 设置项统一叠一层和媒体列表一致的按压波浪 */
+@Composable
+private fun RippleItem(content: @Composable () -> Unit) {
+    PressRippleArea { content() }
 }
 
 /** 分类标题：左侧内边距与 SaltUI 条目的内边距（16dp）对齐，不再额外缩进 */

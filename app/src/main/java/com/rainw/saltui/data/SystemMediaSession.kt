@@ -238,7 +238,7 @@ class SystemMediaSession(
     private fun postNotification(song: Song, isPlaying: Boolean) {
         if (!canNotify()) return
         val builder = Notification.Builder(appContext, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_music)
+            .setSmallIcon(AppIconStyle.notificationIcon(appContext))
             .setContentTitle(song.title)
             .setContentText(song.artist.ifBlank { song.album })
             .setContentIntent(sessionActivity)

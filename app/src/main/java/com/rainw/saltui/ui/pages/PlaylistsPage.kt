@@ -46,7 +46,6 @@ import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.OnlineMusic
 import com.rainw.saltui.data.OnlineSheet
-import com.rainw.saltui.data.OnlineSong
 import com.rainw.saltui.data.Playlist
 import com.rainw.saltui.data.PlaylistStore
 import com.rainw.saltui.data.Song
@@ -403,6 +402,7 @@ private const val MAX_IMPORT_PAGES = 20
  * 从网易云导入歌单：
  * 填用户 ID（个人主页链接里的数字）→ 列出该账号的公开歌单；
  * 粘歌单链接 → 直接导入那个歌单。
+ * bindMode 为 true 时不新建歌单，只把选中的网络歌单回调给外层（用于绑定）。
  */
 @Composable
 internal fun NeteaseImportDialog(
@@ -410,7 +410,9 @@ internal fun NeteaseImportDialog(
     onDismiss: () -> Unit,
     onImported: (Playlist) -> Unit,
     // 导入成功时把歌单里的歌曲交给外层（用于自动加入媒体库）
-    onSongsImported: (List<Song>) -> Unit = {}
+    onSongsImported: (List<Song>) -> Unit = {},
+    bindMode: Boolean = false,
+    onBindSheet: (sheetId: String, title: String?) -> Unit = { _, _ -> }
 ) {
     val scope = rememberCoroutineScope()
     var input by remember { mutableStateOf("") }
@@ -424,18 +426,24 @@ internal fun NeteaseImportDialog(
         tip = if (name.isNullOrBlank()) "正在导入…" else "正在导入《$name》…"
         scope.launch {
             val result = runCatching {
-                withContext(Dispatchers.IO) { fetchSheetSongs("wy|$id") }
+                withContext(Dispatchers.IO) { OnlineMusic.entireSheet("wy|$id", MAX_IMPORT_PAGES) }
             }
             busy = false
             result.onSuccess { (title, songs) ->
-                if (songs.isEmpty()) {
+                if (bindMode) {
+                    onBindSheet("wy|$id", name ?: title)
+                } else if (songs.isEmpty()) {
                     tip = "这个歌单没有可导入的歌曲（私密歌单无法导入）"
                 } else {
                     val converted = songs.map { it.toSong() }
                     // 导入的歌单歌曲同时加入媒体库
                     onSongsImported(converted)
                     onImported(
-                        store.createWithSongs(name ?: title ?: "网易云歌单", converted)
+                        store.createWithSongs(
+                            name ?: title ?: "网易云歌单",
+                            converted,
+                            "wy|$id"
+                        )
                     )
                 }
             }.onFailure { tip = it.message ?: "导入失败" }
@@ -481,7 +489,11 @@ internal fun NeteaseImportDialog(
                 .background(SaltTheme.colors.popup)
                 .padding(20.dp)
         ) {
-            Text(text = "从网易云导入", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = if (bindMode) "绑定网络歌单" else "从网易云导入",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold
+            )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = "使用网易云用户 ID：「我的」→ 右上角「···」→「编辑资料」→「用户 ID」→ 点击复制\n" +
@@ -615,20 +627,4 @@ private fun parseNeteasePlaylistId(text: String): String? {
     Regex("[?&#]id=(\\d+)").find(source)?.let { return it.groupValues[1] }
     Regex("/playlist/(\\d+)").find(source)?.let { return it.groupValues[1] }
     return null
-}
-
-/** 逐页取完整个歌单，返回歌单名与全部歌曲 */
-private suspend fun fetchSheetSongs(sheetId: String): Pair<String?, List<OnlineSong>> {
-    val all = ArrayList<OnlineSong>()
-    var title: String? = null
-    var page = 1
-    while (page <= MAX_IMPORT_PAGES) {
-        val res = OnlineMusic.sheetSongs(sheetId, page)
-        if (title == null) title = res.title
-        if (res.songs.isEmpty()) break
-        all += res.songs
-        if (res.isEnd) break
-        page++
-    }
-    return title to all
 }

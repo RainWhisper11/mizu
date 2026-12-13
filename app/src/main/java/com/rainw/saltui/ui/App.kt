@@ -75,6 +75,7 @@ import com.moriafly.salt.ui.Text
 import com.moriafly.salt.ui.darkSaltColors
 import com.moriafly.salt.ui.dialog.BottomSheetDialog
 import com.moriafly.salt.ui.lightSaltColors
+import com.rainw.saltui.data.AccentColor
 import com.rainw.saltui.data.FuriganaEngine
 import com.rainw.saltui.data.FuriganaOverrides
 import com.rainw.saltui.data.Lyrics
@@ -83,17 +84,21 @@ import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.data.MediaFolderStore
 import com.rainw.saltui.data.OnlineDownloader
 import com.rainw.saltui.data.PlayerController
+import com.rainw.saltui.data.SignatureStore
 import com.rainw.saltui.data.Song
+import com.rainw.saltui.data.SongShare
 import com.rainw.saltui.data.rememberLibraryState
 import com.rainw.saltui.data.rememberLyricOverlaySettings
 import com.rainw.saltui.data.rememberProgressBarSettings
 import com.rainw.saltui.data.rememberPlaylistStore
 import com.rainw.saltui.data.rememberSortSettings
 import com.rainw.saltui.data.rememberUpdateManager
+import com.rainw.saltui.ui.pages.AboutPage
 import com.rainw.saltui.ui.pages.CreatePlaylistDialog
 import com.rainw.saltui.ui.pages.ConfirmDialog
 import com.rainw.saltui.ui.pages.FuriganaEditorDialog
 import com.rainw.saltui.ui.pages.LibraryPage
+import com.rainw.saltui.ui.pages.NeteaseImportDialog
 import com.rainw.saltui.ui.pages.PlaylistDetailPage
 import com.rainw.saltui.ui.pages.PlaylistRow
 import com.rainw.saltui.ui.pages.PlaylistsPage
@@ -108,7 +113,8 @@ import kotlinx.coroutines.withContext
 enum class SaltPage(val label: String, val glyph: Glyph) {
     Library("媒体库", Glyph.Note),
     Playlists("歌单", Glyph.More),
-    Settings("设置", Glyph.Chevron)
+    Settings("设置", Glyph.Chevron),
+    About("关于", Glyph.Info)
 }
 
 /** 整页切换用的状态：页面 + 当前打开的歌单 / 设置子页 + 是否为返回操作 */
@@ -119,12 +125,16 @@ private data class PageState(
     val backward: Boolean
 )
 
-/** 歌曲操作菜单的来源：playlistId 不为空表示从歌单里打开；searchResult 表示联网搜索结果 */
+/** 歌曲操作菜单的来源：列表 / 底栏横三点 / 播放页横三点 */
+private enum class ActionSource { List, BottomBar, Player }
+
+/** 歌曲操作菜单：playlistId 不为空表示从歌单里打开；searchResult 表示联网搜索结果 */
 private data class SongActionTarget(
     val song: Song,
     val queue: List<Song>,
     val playlistId: String?,
-    val searchResult: Boolean = false
+    val searchResult: Boolean = false,
+    val source: ActionSource = ActionSource.List
 )
 
 /** 这首歌有没有会被自动标注假名的歌词行：有译文且原文含汉字 */
@@ -142,30 +152,38 @@ fun App() {
     var darkPref by rememberSaveable { mutableStateOf(systemDark) }
     val isDark = if (followSystem) systemDark else darkPref
 
+    val context = LocalContext.current
+    remember(context) { AccentColor.init(context) }
+    val accentArgb = AccentColor.argb
+    val lightColors = lightSaltColors()
+        .copy(background = Color(0xFFF3F3F3))
+        .let { if (accentArgb != 0) it.copy(highlight = Color(accentArgb)) else it }
+    val darkColors = darkSaltColors()
+        .copy(
+            background = Color.Black,
+            subBackground = Color(0xFF151515),
+            popup = Color(0xFF1E1E1E)
+        )
+        .let { if (accentArgb != 0) it.copy(highlight = Color(accentArgb)) else it }
+
     SaltTheme(
         configs = SaltConfigs.default(isDarkTheme = isDark),
         dynamicColors = SaltDynamicColors(
-            light = lightSaltColors().copy(
-                background = Color(0xFFF3F3F3)
-            ),
-            dark = darkSaltColors().copy(
-                background = Color.Black,
-                subBackground = Color(0xFF151515),
-                popup = Color(0xFF1E1E1E)
-            )
+            light = lightColors,
+            dark = darkColors
         )
     ) {
-        val context = LocalContext.current
         // 联网音源插件只需要一次应用级 Context（assets 里的 JS 在后台线程懒加载）
         remember(context) { OnlineMusic.init(context) }
         // 调试浮窗开关：从本地配置读回一次
         remember(context) { DebugFlags.init(context) }
-        remember(context) { BackdropStyle.init(context) }
         val library = rememberLibraryState()
         val player = remember(context) { PlayerController(context) }
         val overlaySettings = rememberLyricOverlaySettings()
         val progressSettings = rememberProgressBarSettings()
         val update = rememberUpdateManager()
+        // 侧栏签名：构建号上方的一行自定义文字
+        var signature by rememberSaveable { mutableStateOf(SignatureStore.get(context)) }
 
         // 列表项「+」：把歌曲设为下一首播放并给出提示
         val playNextWithToast: (Song) -> Unit = { song ->
@@ -240,6 +258,8 @@ fun App() {
         var searchOpen by rememberSaveable { mutableStateOf(false) }
         // 联网搜索页：从搜索页里的「前往联网搜索」进入
         var onlineSearchOpen by rememberSaveable { mutableStateOf(false) }
+        // 跳到联网搜索时带过去的关键词：空表示只打开页面
+        var onlineSearchQuery by rememberSaveable { mutableStateOf("") }
         // 是否由「默认使用联网搜索」直接进入：此时返回应退回原页面，而不是残留一个空的本地搜索页
         var searchOpenedDirectly by remember { mutableStateOf(false) }
         var playerPage by rememberSaveable { mutableStateOf(0) }
@@ -275,6 +295,8 @@ fun App() {
         var actionTarget by remember { mutableStateOf<SongActionTarget?>(null) }
         // 单曲删除的二次确认
         var pendingDeleteSong by remember { mutableStateOf<Song?>(null) }
+        // 联网歌曲的分享弹窗：分享媒体文件 / 复制分享链接
+        var shareDialogSong by remember { mutableStateOf<Song?>(null) }
         // 假名编辑：当前正在编辑标注的那首歌
         var furiganaSong by remember { mutableStateOf<Song?>(null) }
         // 联网歌曲下载：多个目录时先选目录
@@ -284,11 +306,43 @@ fun App() {
         }
         // 空媒体库里的「从网易云导入歌单」入口：跳转歌单页并直接打开导入弹窗
         var playlistImportRequest by remember { mutableStateOf(false) }
+        // 绑定网络歌单：正在绑定哪个歌单（不为空时显示选择弹窗）
+        var bindSheetPlaylistId by remember { mutableStateOf<String?>(null) }
         val exitSelection: () -> Unit = {
             selectionMode = false
             selectedKeys = emptySet()
         }
-        val selectedSongs = library.songs.filter { it.key in selectedKeys }
+        // 多选的对象跟随页面：媒体库取媒体库歌曲，歌单详情取该歌单里的歌
+        val selectedSongs = if (current == SaltPage.Playlists && openedPlaylist != null) {
+            openedPlaylistSongs.filter { it.key in selectedKeys }
+        } else {
+            library.songs.filter { it.key in selectedKeys }
+        }
+        // 同步网络歌单：用最新的网络内容整体替换歌单里的联网歌曲，本地歌曲不动
+        val syncOnlineSheet: (String, String) -> Unit = { playlistId, sheetId ->
+            Toast.makeText(context, "正在同步网络歌曲…", Toast.LENGTH_SHORT).show()
+            scope.launch {
+                val result = runCatching {
+                    withContext(Dispatchers.IO) { OnlineMusic.entireSheet(sheetId) }
+                }
+                result
+                    .onSuccess { (_, songs) ->
+                        playlists.replaceOnlineSongs(playlistId, songs.map { it.toSong() })
+                        Toast.makeText(
+                            context,
+                            "已同步网络歌曲，共 ${songs.size} 首",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    .onFailure {
+                        Toast.makeText(
+                            context,
+                            "同步失败：${it.message ?: "未知错误"}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+            }
+        }
         val downloadTo: (Song, MediaFolderStore.DownloadTarget) -> Unit = { song, target ->
             scope.launch {
                 val outcome = runCatching { OnlineDownloader.download(context, song, target) }
@@ -483,14 +537,33 @@ fun App() {
                 val direct = OnlinePrefs.defaultOnlineSearch(context)
                 searchOpenedDirectly = direct
                 searchOpen = true
+                // 从入口直接进来时没有关键词，避免沿用上一次的记忆
+                onlineSearchQuery = ""
                 onlineSearchOpen = direct
             }
 
-            // 底栏右侧横三点：打开当前播放歌曲的操作菜单
-            val openCurrentActions: () -> Unit = {
+            // 底栏右侧横三点：打开当前播放歌曲的操作菜单（底栏来源不带「立即播放」，换成「下一曲」）
+            val openBarActions: () -> Unit = {
                 val song = player.current
                 if (song != null) {
-                    actionTarget = SongActionTarget(song, player.queue, null)
+                    actionTarget = SongActionTarget(
+                        song = song,
+                        queue = player.queue,
+                        playlistId = null,
+                        source = ActionSource.BottomBar
+                    )
+                }
+            }
+            // 播放页右下角横三点：同样不显示「立即播放」
+            val openPlayerActions: () -> Unit = {
+                val song = player.current
+                if (song != null) {
+                    actionTarget = SongActionTarget(
+                        song = song,
+                        queue = player.queue,
+                        playlistId = null,
+                        source = ActionSource.Player
+                    )
                 }
             }
 
@@ -527,18 +600,41 @@ fun App() {
                     ImeAwareBottomBar {
                         Column {
                             if (selectionMode) {
-                                SelectionBar(
-                                    count = selectedKeys.size,
-                                    onDelete = { deleteConfirmOpen = true },
-                                    onAddToPlaylist = { pickerSongs = selectedSongs },
-                                    onPlaySelected = {
-                                        val queued = selectedSongs
-                                        if (queued.isNotEmpty()) {
-                                            player.play(queued.first(), queued)
-                                            exitSelection()
-                                        }
+                                val playSelected: () -> Unit = {
+                                    val queued = selectedSongs
+                                    if (queued.isNotEmpty()) {
+                                        player.play(queued.first(), queued)
+                                        exitSelection()
                                     }
-                                )
+                                }
+                                if (current == SaltPage.Playlists && openedPlaylist != null) {
+                                    // 歌单多选：多一个同步 / 绑定网络歌单的入口
+                                    val sheetId = openedPlaylist.onlineSheetId
+                                    SelectionBar(
+                                        count = selectedKeys.size,
+                                        onDelete = null,
+                                        onAddToPlaylist = { pickerSongs = selectedSongs },
+                                        onPlaySelected = playSelected,
+                                        extras = listOf(
+                                            if (sheetId != null) {
+                                                SelectionExtra(Glyph.Refresh, "同步网络歌曲") {
+                                                    syncOnlineSheet(openedPlaylist.id, sheetId)
+                                                }
+                                            } else {
+                                                SelectionExtra(Glyph.Link, "绑定网络歌单") {
+                                                    bindSheetPlaylistId = openedPlaylist.id
+                                                }
+                                            }
+                                        )
+                                    )
+                                } else {
+                                    SelectionBar(
+                                        count = selectedKeys.size,
+                                        onDelete = { deleteConfirmOpen = true },
+                                        onAddToPlaylist = { pickerSongs = selectedSongs },
+                                        onPlaySelected = playSelected
+                                    )
+                                }
                             }
                             MiniPlayerBar(
                                 controller = player,
@@ -548,7 +644,7 @@ fun App() {
                                 onMetrics = { metrics = it },
                                 // 转场期间由播放页内的底栏副本接管（它从面板顶边随面板落回原位）
                                 alpha = if (overlayMounted) 0f else 1f,
-                                onMore = openCurrentActions
+                                onMore = openBarActions
                             )
                         }
                     }
@@ -556,7 +652,8 @@ fun App() {
                 onDrawerProgress = { drawerProgress = it },
                 drawerController = drawer,
                 // 浮层在上面压了同款遮罩，这里把自带的关掉，避免叠成双倍
-                scrimScale = if (overlayMounted) 0f else 1f
+                scrimScale = if (overlayMounted) 0f else 1f,
+                signature = signature
             ) {
                 // 整页切换：前进时新页面从右往左滑入，返回时从左往右
                 AnimatedContent(
@@ -637,6 +734,20 @@ fun App() {
                                     songs = songs,
                                     sortSettings = sortSettings,
                                     currentKey = player.current?.key,
+                                    selectionMode = selectionMode,
+                                    selectedKeys = selectedKeys,
+                                    onToggleSelection = { song ->
+                                        selectedKeys = if (song.key in selectedKeys) {
+                                            selectedKeys - song.key
+                                        } else {
+                                            selectedKeys + song.key
+                                        }
+                                    },
+                                    onEnterSelection = {
+                                        selectionMode = true
+                                        selectedKeys = emptySet()
+                                    },
+                                    onExitSelection = exitSelection,
                                     onPlay = { song -> player.play(song, songs) },
                                     onPlayNext = playNextWithToast,
                                     onShufflePlay = {
@@ -655,6 +766,7 @@ fun App() {
                                     store = playlists,
                                     library = library.songs,
                                     onOpenPlaylist = { target ->
+                                        exitSelection()
                                         navBackward = false
                                         openedPlaylistId = target.id
                                     },
@@ -699,8 +811,15 @@ fun App() {
                                 navBackward = false
                                 settingsSubName = sub.name
                             },
-                            onClearPlayback = { player.clearPlayback() }
+                            onClearPlayback = { player.clearPlayback() },
+                            signature = signature,
+                            onSignatureChange = {
+                                signature = it
+                                SignatureStore.set(context, it)
+                            }
                         )
+
+                        SaltPage.About -> AboutPage()
                     }
                 }
             }
@@ -753,8 +872,11 @@ fun App() {
                     onDragUp = dragProgress,
                     onDragEnd = settleOpen,
                     onMetrics = { metrics = it },
-                    onShowCurrentActions = openCurrentActions,
-                    onOpenOnlineSearch = { onlineSearchOpen = true },
+                    onShowCurrentActions = openBarActions,
+                    onOpenOnlineSearch = { keyword ->
+                        onlineSearchQuery = keyword
+                        onlineSearchOpen = true
+                    },
                     onOpenPlayer = { openPlayer(playerPage) },
                     backEnabled = !onlineSearchOpen,
                     // 直接进联网搜索时，底下的本地搜索页不抢焦点、不弹输入法
@@ -798,7 +920,8 @@ fun App() {
                     onShowActions = { song, list ->
                         actionTarget = SongActionTarget(song, list, null, searchResult = true)
                     },
-                    onShowCurrentActions = openCurrentActions
+                    onShowCurrentActions = openBarActions,
+                    initialQuery = onlineSearchQuery
                 )
             }
 
@@ -825,10 +948,13 @@ fun App() {
                         onDragEnd = settleClose,
                         onBarDragEnd = settleOpen,
                         onReopen = { openPlayer(playerPage) },
-                        onMore = openCurrentActions,
+                        onMore = openPlayerActions,
                         // Aa：收起播放页并跳到设置的歌词样式页
                         onOpenLyricStyle = {
                             settleClose(900f)
+                            // 搜索结果页 / 联网搜索页压在上面时先关掉，否则停在搜索页看不到设置
+                            searchOpen = false
+                            onlineSearchOpen = false
                             navBackward = false
                             openedPlaylistId = null
                             settingsSubName = SettingsSub.LyricStyle.name
@@ -946,6 +1072,22 @@ fun App() {
                 }
             }
 
+            // 绑定网络歌单：选好网络歌单后绑定并立即同步一次（本地歌曲不受影响）
+            val bindingId = bindSheetPlaylistId
+            if (bindingId != null) {
+                NeteaseImportDialog(
+                    store = playlists,
+                    onDismiss = { bindSheetPlaylistId = null },
+                    onImported = {},
+                    bindMode = true,
+                    onBindSheet = { sheetId, _ ->
+                        playlists.bindSheet(bindingId, sheetId)
+                        bindSheetPlaylistId = null
+                        syncOnlineSheet(bindingId, sheetId)
+                    }
+                )
+            }
+
             // 永久删除确认
             if (deleteConfirmOpen) {
                 Dialog(onDismissRequest = { deleteConfirmOpen = false }) {
@@ -1023,6 +1165,38 @@ fun App() {
                 )
             }
 
+            // 联网歌曲的分享弹窗
+            val sharingSong = shareDialogSong
+            if (sharingSong != null) {
+                ShareSongDialog(
+                    song = sharingSong,
+                    onDismiss = { shareDialogSong = null },
+                    onShareFile = {
+                        shareDialogSong = null
+                        Toast.makeText(context, "正在准备文件…", Toast.LENGTH_SHORT).show()
+                        scope.launch {
+                            runCatching { SongShare.shareOnlineFile(context, sharingSong) }
+                                .onFailure {
+                                    Toast.makeText(
+                                        context,
+                                        "分享失败：${it.message.orEmpty()}",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                        }
+                    },
+                    onCopyLink = {
+                        shareDialogSong = null
+                        val copied = SongShare.copyLink(context, sharingSong)
+                        Toast.makeText(
+                            context,
+                            if (copied) "分享链接已复制" else "这首歌暂时没有可分享的链接",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                )
+            }
+
             // 歌曲操作菜单：列表右侧竖三点打开
             val target = actionTarget
             if (target != null) {
@@ -1032,12 +1206,24 @@ fun App() {
                 val inLibrary = online && library.onlineSongs.any { it.key == song.key }
                 val removable = online && (inPlaylist || inLibrary)
                 val actions = buildList {
-                    add(
-                        SongAction(Glyph.Play, "立即播放") {
-                            player.play(song, target.queue.ifEmpty { listOf(song) })
-                            actionTarget = null
-                        }
-                    )
+                    // 底栏 / 播放页横三点打开时不显示「立即播放」；底栏那份换成「下一曲」
+                    when (target.source) {
+                        ActionSource.List -> add(
+                            SongAction(Glyph.Play, "立即播放") {
+                                player.play(song, target.queue.ifEmpty { listOf(song) })
+                                actionTarget = null
+                            }
+                        )
+
+                        ActionSource.BottomBar -> add(
+                            SongAction(Glyph.SkipNext, "下一曲") {
+                                player.next()
+                                actionTarget = null
+                            }
+                        )
+
+                        ActionSource.Player -> Unit
+                    }
                     add(
                         SongAction(Glyph.SkipNext, "设为下一首播放") {
                             player.playNext(song)
@@ -1056,6 +1242,24 @@ fun App() {
                         SongAction(Glyph.PlaylistAdd, "添加到歌单") {
                             pickerSongs = listOf(song)
                             actionTarget = null
+                        }
+                    )
+                    // 分享：本地歌曲直接弹系统分享，联网歌曲弹中央弹窗
+                    add(
+                        SongAction(Glyph.Share, "分享") {
+                            actionTarget = null
+                            if (online) {
+                                shareDialogSong = song
+                            } else {
+                                runCatching { SongShare.shareLocal(context, song) }
+                                    .onFailure {
+                                        Toast.makeText(
+                                            context,
+                                            "分享失败：${it.message.orEmpty()}",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                            }
                         }
                     )
                     // 正在播放的这首歌有假名标注时，允许手改读音

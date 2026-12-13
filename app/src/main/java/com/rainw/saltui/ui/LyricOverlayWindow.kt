@@ -212,7 +212,9 @@ private fun OverlayLyricContent(
     // 用 derivedStateOf 收敛重组：只有行号变化时才重组，位置高频刷新不会带来多余绘制
     val index by remember(lyrics) {
         derivedStateOf {
-            lyrics?.indexAt(controller.lyricPositionMs + LyricStyleHolder.style.leadMs) ?: -1
+            // 关闭动画时忽略提前过渡，直接按当前播放位置取行
+            val lead = if (settings.style.hardCut) 0L else LyricStyleHolder.style.leadMs
+            lyrics?.indexAt(controller.lyricPositionMs + lead) ?: -1
         }
     }
     val line = if (index >= 0) lyrics?.lines?.getOrNull(index) else null
@@ -240,9 +242,13 @@ private fun OverlayLyricContent(
     val originalHpx = with(density) { originalLineHeight.toPx() }
     val translationHpx = with(density) { translationLineHeight.toPx() }
     val gapPx = with(density) { gapHeight.toPx() }
-    // 淡出带取半个原文行高，随字号自动缩放，再叠加用户设定的偏移
-    val fadePx = (originalHpx * 0.5f + with(density) { style.fadeOffsetDp.dp.toPx() })
-        .coerceAtLeast(0f)
+    // 淡出带取半个原文行高，随字号自动缩放；关闭动画时不留淡出带，改为硬切
+    val fadePx = if (style.hardCut) {
+        0f
+    } else {
+        (originalHpx * 0.5f + with(density) { style.fadeOffsetDp.dp.toPx() })
+            .coerceAtLeast(0f)
+    }
     val lines = lyrics?.lines.orEmpty()
 
     // 原文是英文的行用单独的译文间距（英文行更矮，需要收得更紧）
@@ -274,14 +280,15 @@ private fun OverlayLyricContent(
     // 旧行与新行同速滚动：整体向上平移一行，边界处靠遮罩淡出
     val scroll = remember { Animatable(0f) }
     var lastIndex by remember { mutableStateOf(-1) }
-    // 行号变化时滚动；仅字号/间距变化时直接对齐，避免内容错位露出其他行
-    LaunchedEffect(index, originalHpx, translationHpx, gapPx, gapEnPx) {
+    // 行号变化时滚动；关闭动画时直接定位，仅字号/间距变化时直接对齐
+    LaunchedEffect(index, originalHpx, translationHpx, gapPx, gapEnPx, style.hardCut) {
         if (index < 0) return@LaunchedEffect
         val target = -lineTopPx(index)
-        if (index != lastIndex) {
+        if (!style.hardCut && index != lastIndex) {
             lastIndex = index
             scroll.animateTo(target, tween(450, easing = OverlayLyricEasing))
         } else {
+            lastIndex = index
             scroll.snapTo(target)
         }
     }
@@ -299,26 +306,28 @@ private fun OverlayLyricContent(
             .clipToBounds()
             .drawWithContent {
                 drawContent()
-                // 渐变带至少留 1px，避免偏移把淡出距离压成 0 时出现硬边
-                val fade = fadePx.coerceAtLeast(1f)
-                drawRect(
-                    brush = Brush.verticalGradient(
-                        0f to Color.Transparent,
-                        1f to Color.Black,
-                        startY = 0f,
-                        endY = fade
-                    ),
-                    blendMode = BlendMode.DstIn
-                )
-                drawRect(
-                    brush = Brush.verticalGradient(
-                        0f to Color.Black,
-                        1f to Color.Transparent,
-                        startY = size.height - fade,
-                        endY = size.height
-                    ),
-                    blendMode = BlendMode.DstIn
-                )
+                if (!style.hardCut) {
+                    // 渐变带至少留 1px，避免偏移把淡出距离压成 0 时出现硬边
+                    val fade = fadePx.coerceAtLeast(1f)
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0f to Color.Transparent,
+                            1f to Color.Black,
+                            startY = 0f,
+                            endY = fade
+                        ),
+                        blendMode = BlendMode.DstIn
+                    )
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0f to Color.Black,
+                            1f to Color.Transparent,
+                            startY = size.height - fade,
+                            endY = size.height
+                        ),
+                        blendMode = BlendMode.DstIn
+                    )
+                }
             }
     ) {
         // 只绘制当前行附近的几行，滚动过程里上下各留一行做淡入淡出
@@ -336,11 +345,16 @@ private fun OverlayLyricContent(
                     .fillMaxWidth()
                     .height(with(density) { lineHeight.toDp() })
                     .graphicsLayer {
-                        // 滚动过程中按偏移量做透明度淡入淡出，消除滑动到边界时的硬切割线
-                        val centerY = fadePx + top + scroll.value + lineHeight * 0.5f
-                        val viewportCenterY = fadePx + currentLineHeightPx * 0.5f
-                        alpha = (1f - abs(centerY - viewportCenterY) / fadeRampPx)
-                            .coerceIn(0f, 1f)
+                        if (style.hardCut) {
+                            // 硬切：只显示当前行，其他行完全透明
+                            alpha = if (i == index) 1f else 0f
+                        } else {
+                            // 滚动过程中按偏移量做透明度淡入淡出，消除滑动到边界时的硬切割线
+                            val centerY = fadePx + top + scroll.value + lineHeight * 0.5f
+                            val viewportCenterY = fadePx + currentLineHeightPx * 0.5f
+                            alpha = (1f - abs(centerY - viewportCenterY) / fadeRampPx)
+                                .coerceIn(0f, 1f)
+                        }
                     }
                     .offset {
                         // 内容整体下移一个淡出带，静止时歌词落在中间的完整显示区

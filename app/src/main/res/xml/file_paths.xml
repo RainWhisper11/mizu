@@ -4,4 +4,15 @@
     <external-files-path
         name="update"
         path="update/" />
+    <!-- 分享本地歌曲：共享存储里的音乐文件（含 SD 卡） -->
+    <external-path
+        name="share_music"
+        path="." />
+    <root-path
+        name="share_storage"
+        path="storage/" />
+    <!-- 分享联网歌曲：先下载到 cache/share 再交给系统分享 -->
+    <cache-path
+        name="share_cache"
+        path="share/" />
 </paths>

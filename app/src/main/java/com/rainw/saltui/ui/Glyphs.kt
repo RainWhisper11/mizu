@@ -15,6 +15,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.LibraryAdd
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MoreVert
@@ -24,9 +25,11 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
@@ -37,7 +40,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.unit.dp
 
@@ -45,7 +50,7 @@ enum class Glyph {
     Menu, Search, Play, Pause, More, Note, Chevron,
     SkipPrev, SkipNext, Repeat, Timer, Wave, ListBullet, Broadcast, Down, Translate,
     Back, Close, MoreVert, Plus, Shuffle, Sort, Checklist, Delete, PlaylistAdd, Remove, Check,
-    RepeatOne, Download, LibraryAdd
+    RepeatOne, Download, LibraryAdd, Share, Refresh, Link, Info
 }
 
 private fun Glyph.vector(): ImageVector = when (this) {
@@ -79,6 +84,28 @@ private fun Glyph.vector(): ImageVector = when (this) {
     Glyph.RepeatOne -> Icons.Rounded.RepeatOne
     Glyph.Download -> Icons.Rounded.FileDownload
     Glyph.LibraryAdd -> Icons.Rounded.LibraryAdd
+    Glyph.Share -> Icons.Rounded.Share
+    Glyph.Refresh -> Icons.Rounded.Refresh
+    Glyph.Link -> Icons.Rounded.Link
+    Glyph.Info -> BareInfo
+}
+
+/** 不带圆圈的 i：一个点加一根竖线，和侧栏其它线条图标更统一 */
+private val BareInfo: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "BareInfo",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f
+    ).apply {
+        addPath(
+            pathData = PathParser()
+                .parsePathString("M11 10.2h2v7.2h-2z M11 6.6h2v2.3h-2z")
+                .toNodes(),
+            fill = SolidColor(Color.Black)
+        )
+    }.build()
 }
 
 @Composable

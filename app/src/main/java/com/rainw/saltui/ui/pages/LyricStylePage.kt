@@ -2,7 +2,7 @@ package com.rainw.saltui.ui.pages
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -51,6 +51,7 @@ fun LyricStylePage() {
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
     ) {
+        StyleSectionTitle("歌词")
         StyleSlider("高亮字号", style.highlightSize, 12f, 40f, 0.5f, "sp") {
             LyricStyleHolder.update(style.copy(highlightSize = it))
         }
@@ -60,6 +61,19 @@ fun LyricStylePage() {
         StyleSlider("译文字号", style.translationSize, 8f, 24f, 0.5f, "sp") {
             LyricStyleHolder.update(style.copy(translationSize = it))
         }
+
+        StyleSectionTitle("间距")
+        StyleSlider("左右边距", style.sidePadding, 0f, 64f, 1f, "dp") {
+            LyricStyleHolder.update(style.copy(sidePadding = it))
+        }
+        StyleSlider("行间距", style.lineSpacing, 0f, 30f, 0.5f, "dp") {
+            LyricStyleHolder.update(style.copy(lineSpacing = it))
+        }
+        StyleSlider("译文间距", style.translationGap, 0f, 24f, 0.5f, "dp") {
+            LyricStyleHolder.update(style.copy(translationGap = it))
+        }
+
+        StyleSectionTitle("振假名")
         // 日文汉字的假名标注字号，0 表示不显示
         StyleSlider("假名大小", style.rubySize, 0f, 26f, 0.5f, "sp") {
             LyricStyleHolder.update(LyricStyleHolder.style.copy(rubySize = it))
@@ -74,24 +88,10 @@ fun LyricStylePage() {
         StyleSlider("假名换行间距", style.rubyLineSpacing, 0f, 30f, 0.5f, "dp") {
             LyricStyleHolder.update(LyricStyleHolder.style.copy(rubyLineSpacing = it))
         }
-        StyleSlider("左右边距", style.sidePadding, 0f, 64f, 1f, "dp") {
-            LyricStyleHolder.update(style.copy(sidePadding = it))
-        }
-        StyleSlider("行间距", style.lineSpacing, 0f, 30f, 0.5f, "dp") {
-            LyricStyleHolder.update(style.copy(lineSpacing = it))
-        }
-        StyleSlider("译文间距", style.translationGap, 0f, 24f, 0.5f, "dp") {
-            LyricStyleHolder.update(style.copy(translationGap = it))
-        }
+
+        StyleSectionTitle("动画")
         StyleSlider("提前过渡", style.leadMs.toFloat(), 0f, 800f, 10f, "ms", decimals = 0) {
             LyricStyleHolder.update(style.copy(leadMs = it.roundToLong()))
-        }
-        // 播放页底部控件间距（原播放页 Aa 面板里的两个滑块）
-        StyleSlider("三大键与功能栏", PlayerLayoutHolder.controlGapDp, -40f, 40f, 0.5f, "dp") {
-            PlayerLayoutHolder.controlGapDp = it
-        }
-        StyleSlider("三大键与进度条", PlayerLayoutHolder.progressGapDp, -40f, 40f, 0.5f, "dp") {
-            PlayerLayoutHolder.progressGapDp = it
         }
         Row(
             modifier = Modifier
@@ -117,6 +117,15 @@ fun LyricStylePage() {
                     .padding(horizontal = 12.dp, vertical = 4.dp)
             )
         }
+
+        StyleSectionTitle("控件")
+        // 播放页底部控件间距（原播放页 Aa 面板里的两个滑块）
+        StyleSlider("播放控制键与功能栏", PlayerLayoutHolder.controlGapDp, -40f, 40f, 0.5f, "dp") {
+            PlayerLayoutHolder.controlGapDp = it
+        }
+        StyleSlider("播放控制键与进度条", PlayerLayoutHolder.progressGapDp, -40f, 40f, 0.5f, "dp") {
+            PlayerLayoutHolder.progressGapDp = it
+        }
         Spacer(modifier = Modifier.height(24.dp))
         // 恢复默认（与悬浮窗歌词设置页共用同一个按钮样式）
         ResetDefaultsButton(onClick = { confirmReset = true })
@@ -136,6 +145,19 @@ fun LyricStylePage() {
             onDismiss = { confirmReset = false }
         )
     }
+}
+
+/** 分类标题：跟随页面常规内边距（16dp） */
+@Composable
+private fun StyleSectionTitle(text: String) {
+    Text(
+        text = text,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 16.dp, bottom = 2.dp),
+        color = SaltTheme.colors.subText,
+        fontSize = 13.sp
+    )
 }
 
 @Composable
@@ -158,7 +180,7 @@ private fun StyleSlider(
     // pointerInput 只创建一次，闭包里必须拿最新回调，否则拖动时会用旧样式把其它项覆盖掉
     val currentOnChange by rememberUpdatedState(onChange)
 
-    Column(modifier = Modifier.padding(vertical = 6.dp)) {
+    Column(modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(text = label, fontSize = 14.sp)
             Spacer(modifier = Modifier.weight(1f))
@@ -185,7 +207,7 @@ private fun StyleSlider(
                     }
                 }
                 .pointerInput(min, max, step) {
-                    detectDragGestures { change, _ ->
+                    detectHorizontalDragGestures { change, _ ->
                         if (size.width > 0) {
                             val fraction = (change.position.x / size.width).coerceIn(0f, 1f)
                             currentOnChange(quantize(min + (max - min) * fraction))

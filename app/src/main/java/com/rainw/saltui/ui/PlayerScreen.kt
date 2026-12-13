@@ -2,7 +2,9 @@ package com.rainw.saltui.ui
 
 import android.content.Context
 import android.content.Intent
+import android.media.MediaRouter2
 import android.media.audiofx.AudioEffect
+import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
@@ -283,6 +285,7 @@ fun PlayerScreen(
 private fun PlayerHeader(
     song: Song
 ) {
+    val context = LocalContext.current
     // SaltPlayer 实测：标题距屏幕顶端约 230px
     val density = LocalDensity.current
     val statusTop = WindowInsets.statusBars.getTop(density)
@@ -294,7 +297,7 @@ private fun PlayerHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 24.dp, end = 32.dp, top = topPadding),
+            .padding(start = 24.dp, end = 24.dp, top = topPadding),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f).padding(end = 20.dp)) {
@@ -325,12 +328,43 @@ private fun PlayerHeader(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        GlyphIcon(
-            glyph = Glyph.Broadcast,
-            color = Color.White.copy(alpha = 0.85f),
-            modifier = Modifier.size(24.dp)
-        )
+        // 投屏键：打开系统的共享音频 / 媒体输出页面
+        Box(
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) { openSystemAudioShare(context) }
+                .padding(8.dp)
+        ) {
+            GlyphIcon(
+                glyph = Glyph.Broadcast,
+                color = Color.White.copy(alpha = 0.85f),
+                modifier = Modifier.size(24.dp)
+            )
+        }
     }
+}
+
+/** 打开系统的共享音频 / 媒体输出页；不同系统版本可用的入口不一样，按顺序尝试 */
+private fun openSystemAudioShare(context: Context) {
+    // Android 14+ 官方入口：系统媒体输出选择器（Android 15 起里面带「共享音频」入口）
+    if (Build.VERSION.SDK_INT >= 34) {
+        val shown = runCatching {
+            MediaRouter2.getInstance(context).showSystemOutputSwitcher()
+        }.isSuccess
+        if (shown) return
+    }
+    val candidates = listOf(
+        "android.settings.AUDIO_SHARING_SETTINGS",
+        "android.settings.CAST_SETTINGS"
+    )
+    for (action in candidates) {
+        val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { context.startActivity(intent) }.isSuccess) return
+    }
+    Toast.makeText(context, "系统没有可用的共享音频页面", Toast.LENGTH_SHORT).show()
 }
 
 @Composable

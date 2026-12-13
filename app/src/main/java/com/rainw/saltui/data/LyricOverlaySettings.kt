@@ -28,8 +28,10 @@ data class LyricOverlayStyle(
     val yFraction: Float = 0.001f,
     /** 原文与译文共用的色号，0 表示跟随主题高亮色 */
     val colorArgb: Int = 0xFF0088FF.toInt(),
-    /** 原文与译文共用的透明度（0..1） */
-    val alpha: Float = 1f
+    /** 原文 / 译文共用的透明度（0..1） */
+    val alpha: Float = 1f,
+    /** 关闭切行动画：直接硬切，并忽略提前过渡值 */
+    val hardCut: Boolean = false
 )
 
 /** 悬浮窗设置的状态持有者，改动立即落盘 */
@@ -55,6 +57,7 @@ class LyricOverlaySettings(context: Context) {
             .putFloat(KEY_Y, next.yFraction)
             .putInt(KEY_COLOR, next.colorArgb)
             .putFloat(KEY_ALPHA, next.alpha)
+            .putBoolean(KEY_HARD_CUT, next.hardCut)
             .apply()
     }
 
@@ -69,7 +72,8 @@ class LyricOverlaySettings(context: Context) {
         xOffset = prefs.getFloat(KEY_X_OFFSET, 0f),
         yFraction = prefs.getFloat(KEY_Y, 0.001f),
         colorArgb = prefs.getInt(KEY_COLOR, 0xFF0088FF.toInt()),
-        alpha = prefs.getFloat(KEY_ALPHA, 1f)
+        alpha = prefs.getFloat(KEY_ALPHA, 1f),
+        hardCut = prefs.getBoolean(KEY_HARD_CUT, false)
     )
 
     private companion object {
@@ -84,6 +88,7 @@ class LyricOverlaySettings(context: Context) {
         const val KEY_Y = "y_fraction"
         const val KEY_COLOR = "color"
         const val KEY_ALPHA = "alpha"
+        const val KEY_HARD_CUT = "hard_cut"
     }
 }
 

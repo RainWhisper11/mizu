@@ -23,6 +23,7 @@ import com.moriafly.salt.ui.ItemArrowType
 import com.moriafly.salt.ui.ItemSwitcher
 import com.moriafly.salt.ui.UnstableSaltUiApi
 import com.rainw.saltui.data.ProgressBarSettings
+import com.rainw.saltui.ui.PressRippleArea
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -53,28 +54,29 @@ fun ProgressBarPage(
         contentPadding = PaddingValues(bottom = 24.dp)
     ) {
         item {
-            ItemSwitcher(
-                state = style.enabled && permitted,
-                onChange = { on ->
-                    when {
-                        !on -> settings.update { it.copy(enabled = false) }
-                        permitted -> settings.update { it.copy(enabled = true) }
-                        else -> launcher.launch(
-                            Intent(
-                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                Uri.parse("package:${context.packageName}")
+            PressRippleArea {
+                ItemSwitcher(
+                    state = style.enabled && permitted,
+                    onChange = { on ->
+                        when {
+                            !on -> settings.update { it.copy(enabled = false) }
+                            permitted -> settings.update { it.copy(enabled = true) }
+                            else -> launcher.launch(
+                                Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:${context.packageName}")
+                                )
                             )
-                        )
-                    }
-                },
-                text = "显示顶部进度条",
-                sub = "与悬浮窗歌词同时出现，宽度铺满屏幕"
-            )
+                        }
+                    },
+                    text = "显示顶部进度条"
+                )
+            }
         }
         item { SectionTitle("样式") }
         item {
             OverlaySlider(
-                label = "高度（负值向上移）",
+                label = "高度",
                 value = style.barHeightDp,
                 min = -30f,
                 max = 40f,
@@ -86,7 +88,7 @@ fun ProgressBarPage(
         }
         item {
             OverlaySlider(
-                label = "线条高度（粗细）",
+                label = "粗细",
                 value = style.lineHeightDp,
                 min = 1f,
                 max = 30f,
@@ -96,25 +98,28 @@ fun ProgressBarPage(
             )
         }
         item {
-            ItemSwitcher(
-                state = style.roundedEnd,
-                onChange = { settings.update { s -> s.copy(roundedEnd = it) } },
-                text = "末尾圆角",
-                sub = "关闭则线条两端都是直角"
-            )
+            PressRippleArea {
+                ItemSwitcher(
+                    state = style.roundedEnd,
+                    onChange = { settings.update { s -> s.copy(roundedEnd = it) } },
+                    text = "末尾圆角"
+                )
+            }
         }
         item {
-            Item(
-                onClick = { showColorDialog = true },
-                text = "颜色",
-                sub = String.format(
-                    Locale.US,
-                    "#%06X · 透明度 %d%%",
-                    0xFFFFFF and (if (style.colorArgb == 0) themeHighlight else effectiveColor).toArgb(),
-                    (style.alpha * 100).roundToInt()
-                ),
-                arrowType = ItemArrowType.Arrow
-            )
+            PressRippleArea {
+                Item(
+                    onClick = { showColorDialog = true },
+                    text = "颜色",
+                    sub = String.format(
+                        Locale.US,
+                        "#%06X · 不透明度 %d%%",
+                        0xFFFFFF and (if (style.colorArgb == 0) themeHighlight else effectiveColor).toArgb(),
+                        (style.alpha * 100).roundToInt()
+                    ),
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
         }
     }
 

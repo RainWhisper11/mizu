@@ -104,23 +104,30 @@ fun MiniPlayerBar(
         }
     }
 
+    // 没有在播歌曲时底栏只做展示：上滑、展开、按键全部无响应，避免拖一下底栏就消失
+    val hasSong = song != null
+    val baseModifier = Modifier
+        .fillMaxWidth()
+        .graphicsLayer { this.alpha = alpha }
+        .background(barColor)
+        .navigationBarsPadding()
+        .onGloballyPositioned { barTop = it.positionInRoot().y }
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .graphicsLayer { this.alpha = alpha }
-            .background(barColor)
-            .navigationBarsPadding()
-            .onGloballyPositioned { barTop = it.positionInRoot().y }
-            .draggable(
-                state = rememberDraggableState { delta -> onDragUp(delta) },
-                orientation = Orientation.Vertical,
-                onDragStopped = { velocity -> onDragEnd(velocity) }
-            )
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onOpen
-            )
+        modifier = if (hasSong) {
+            baseModifier
+                .draggable(
+                    state = rememberDraggableState { delta -> onDragUp(delta) },
+                    orientation = Orientation.Vertical,
+                    onDragStopped = { velocity -> onDragEnd(velocity) }
+                )
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onOpen
+                )
+        } else {
+            baseModifier
+        }
     ) {
         Box(
             modifier = Modifier
@@ -194,10 +201,14 @@ fun MiniPlayerBar(
             }
             GlyphButton(
                 glyph = if (controller.isPlaying) Glyph.Pause else Glyph.Play,
-                onClick = { controller.toggle() },
+                onClick = { if (hasSong) controller.toggle() },
                 indication = null
             )
-            GlyphButton(glyph = Glyph.More, onClick = onMore, indication = null)
+            GlyphButton(
+                glyph = Glyph.More,
+                onClick = { if (hasSong) onMore() },
+                indication = null
+            )
         }
     }
 }

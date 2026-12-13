@@ -20,16 +20,25 @@ import androidx.compose.ui.unit.sp
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 
+/** 多选操作栏里额外的一项（歌单多选比歌曲列表多一个同步 / 绑定入口） */
+data class SelectionExtra(
+    val glyph: Glyph,
+    val label: String,
+    val onClick: () -> Unit
+)
+
 /**
  * 多选模式的操作栏，固定在底栏上方。
- * 未选中任何歌曲时三个操作均为灰色且不可点。
+ * 未选中任何歌曲时常规三个操作均为灰色且不可点；
+ * 歌单多选传 null 可以隐掉不对应的操作，extras 不受选中数量影响。
  */
 @Composable
 fun SelectionBar(
     count: Int,
-    onDelete: () -> Unit,
-    onAddToPlaylist: () -> Unit,
-    onPlaySelected: () -> Unit
+    onDelete: (() -> Unit)?,
+    onAddToPlaylist: (() -> Unit)?,
+    onPlaySelected: (() -> Unit)?,
+    extras: List<SelectionExtra> = emptyList()
 ) {
     val enabled = count > 0
     val activeColor = SaltTheme.colors.text
@@ -50,27 +59,42 @@ fun SelectionBar(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            SelectionAction(
-                glyph = Glyph.Delete,
-                label = "永久删除",
-                color = if (enabled) activeColor else inactiveColor,
-                enabled = enabled,
-                onClick = onDelete
-            )
-            SelectionAction(
-                glyph = Glyph.PlaylistAdd,
-                label = "添加到歌单",
-                color = if (enabled) activeColor else inactiveColor,
-                enabled = enabled,
-                onClick = onAddToPlaylist
-            )
-            SelectionAction(
-                glyph = Glyph.Play,
-                label = "播放选中",
-                color = if (enabled) activeColor else inactiveColor,
-                enabled = enabled,
-                onClick = onPlaySelected
-            )
+            onDelete?.let { action ->
+                SelectionAction(
+                    glyph = Glyph.Delete,
+                    label = "永久删除",
+                    color = if (enabled) activeColor else inactiveColor,
+                    enabled = enabled,
+                    onClick = action
+                )
+            }
+            onAddToPlaylist?.let { action ->
+                SelectionAction(
+                    glyph = Glyph.PlaylistAdd,
+                    label = "添加到歌单",
+                    color = if (enabled) activeColor else inactiveColor,
+                    enabled = enabled,
+                    onClick = action
+                )
+            }
+            onPlaySelected?.let { action ->
+                SelectionAction(
+                    glyph = Glyph.Play,
+                    label = "播放选中",
+                    color = if (enabled) activeColor else inactiveColor,
+                    enabled = enabled,
+                    onClick = action
+                )
+            }
+            extras.forEach { extra ->
+                SelectionAction(
+                    glyph = extra.glyph,
+                    label = extra.label,
+                    color = activeColor,
+                    enabled = true,
+                    onClick = extra.onClick
+                )
+            }
         }
     }
 }

@@ -4,6 +4,7 @@ package com.rainw.saltui.ui
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Indication
@@ -15,6 +16,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -35,6 +37,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -101,6 +104,8 @@ fun SidebarScaffold(
     drawerController: DrawerController? = null,
     // 遮罩透明度系数：浮层自己压了一层遮罩时传 0，避免两层遮罩叠成双倍暗度
     scrimScale: Float = 1f,
+    // 侧栏构建号上方的一行自定义文字
+    signature: String = "",
     content: @Composable () -> Unit
 ) {
     BoxWithConstraints(
@@ -115,6 +120,7 @@ fun SidebarScaffold(
                         entries = entries,
                         selectedIndex = selectedIndex,
                         onSelect = onSelect,
+                        signature = signature,
                         modifier = Modifier.fillMaxHeight()
                     )
                 }
@@ -190,6 +196,7 @@ fun SidebarScaffold(
                         onSelect(it)
                         close()
                     },
+                    signature = signature,
                     modifier = Modifier.fillMaxHeight()
                 )
             }
@@ -334,6 +341,7 @@ private fun SidebarPanel(
     entries: List<NavEntry>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
+    signature: String,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -370,14 +378,27 @@ private fun SidebarPanel(
             }
         }
         Spacer(modifier = Modifier.weight(1f))
-        Text(
-            text = "phase 2 · build 0.3",
+        Column(
             modifier = Modifier
                 .navigationBarsPadding()
-                .padding(start = 22.dp, end = 22.dp, top = 22.dp, bottom = 18.dp),
-            color = SaltTheme.colors.subText,
-            style = SaltTheme.textStyles.sub
-        )
+                .padding(start = 22.dp, end = 22.dp, top = 22.dp, bottom = 18.dp)
+        ) {
+            if (signature.isNotBlank()) {
+                Text(
+                    text = signature,
+                    color = SaltTheme.colors.subText,
+                    style = SaltTheme.textStyles.sub,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+            Text(
+                text = "phase 2 · build 0.3",
+                color = SaltTheme.colors.subText,
+                style = SaltTheme.textStyles.sub
+            )
+        }
     }
 }
 
@@ -389,12 +410,27 @@ private fun SidebarRow(
 ) {
     val accent = SaltTheme.colors.highlight
     val contentColor = if (selected) accent else SaltTheme.colors.text
+    // 按压动画与居中弹窗选项一致：按下淡入整块底色，松手淡出；点击立即生效，不延迟
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val pressAlpha by animateFloatAsState(
+        targetValue = if (pressed) 1f else 0f,
+        animationSpec = tween(110),
+        label = "sidebarPress"
+    )
+    val light = SaltTheme.colors.background.luminance() > 0.5f
+    val fill = if (light) RippleColorLight else RippleColorDark
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(if (selected) accent.copy(alpha = 0.14f) else Color.Transparent)
-            .clickable(onClick = onClick)
+            .background(fill.copy(alpha = pressAlpha))
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick
+            )
             .padding(horizontal = 12.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

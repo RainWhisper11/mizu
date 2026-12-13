@@ -16,7 +16,9 @@ data class Playlist(
     val name: String,
     val songKeys: List<String>,
     /** 从联网歌单导入的歌曲：本地媒体库里没有，整条记录存在歌单里 */
-    val onlineSongs: List<Song> = emptyList()
+    val onlineSongs: List<Song> = emptyList(),
+    /** 绑定的网络歌单，如 wy|12345；为空表示纯本地歌单 */
+    val onlineSheetId: String? = null
 )
 
 /** 用户歌单，长期保存在 SharedPreferences（JSON） */
@@ -39,16 +41,43 @@ class PlaylistStore(context: Context) {
     }
 
     /** 直接用一批歌曲建歌单（从联网歌单导入） */
-    fun createWithSongs(name: String, songs: List<Song>): Playlist {
+    fun createWithSongs(name: String, songs: List<Song>, onlineSheetId: String? = null): Playlist {
         val playlist = Playlist(
             id = UUID.randomUUID().toString(),
             name = name.trim(),
             songKeys = songs.filter { it.onlineId == null }.map { it.key }.distinct(),
-            onlineSongs = songs.filter { it.onlineId != null && it.remoteJson != null }
+            onlineSongs = songs.filter { it.onlineId != null && it.remoteJson != null },
+            onlineSheetId = onlineSheetId
         )
         playlists = playlists + playlist
         save()
         return playlist
+    }
+
+    /** 绑定网络歌单（本地歌曲不受影响） */
+    fun bindSheet(id: String, sheetId: String) {
+        playlists = playlists.map { playlist ->
+            if (playlist.id == id) {
+                playlist.copy(onlineSheetId = sheetId)
+            } else {
+                playlist
+            }
+        }
+        save()
+    }
+
+    /** 同步网络歌曲：用最新的网络歌单内容替换歌单里的联网歌曲，本地歌曲key不动 */
+    fun replaceOnlineSongs(id: String, songs: List<Song>) {
+        val targets = songs.filter { it.onlineId != null && it.remoteJson != null }
+            .distinctBy { it.key }
+        playlists = playlists.map { playlist ->
+            if (playlist.id == id) {
+                playlist.copy(onlineSongs = targets)
+            } else {
+                playlist
+            }
+        }
+        save()
     }
 
     fun remove(id: String) {
@@ -129,7 +158,8 @@ class PlaylistStore(context: Context) {
                                         if (song != null) add(song)
                                     }
                                 }
-                            }
+                            },
+                            onlineSheetId = item.optString("sheet").takeIf { it.isNotBlank() }
                         )
                     )
                 }
@@ -147,6 +177,7 @@ class PlaylistStore(context: Context) {
             val online = JSONArray()
             playlist.onlineSongs.forEach { online.put(onlineSongToJson(it)) }
             item.put("online", online)
+            playlist.onlineSheetId?.let { item.put("sheet", it) }
             array.put(item)
         }
         prefs.edit().putString(KEY_DATA, array.toString()).apply()

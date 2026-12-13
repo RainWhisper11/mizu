@@ -2,10 +2,13 @@ package com.rainw.saltui.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -111,7 +114,9 @@ fun OnlineSearchScreen(
     // 点右侧竖三点：打开歌曲操作菜单
     onShowActions: (Song, List<Song>) -> Unit,
     // 底栏横三点：打开当前播放歌曲的操作菜单
-    onShowCurrentActions: () -> Unit
+    onShowCurrentActions: () -> Unit,
+    // 从本地搜索「回车联网搜索」带过来的关键词：进入后直接搜这个内容
+    initialQuery: String = ""
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -139,8 +144,20 @@ fun OnlineSearchScreen(
 
     LaunchedEffect(Unit) {
         delay(200)
-        focusRequester.requestFocus()
-        keyboard?.show()
+        // 带着关键词进来时直接停在结果页，不抢焦点、不弹键盘
+        if (initialQuery.isBlank()) {
+            focusRequester.requestFocus()
+            keyboard?.show()
+        }
+    }
+
+    // 从本地搜索跳过来：用带过来的内容直接开始搜索（后续翻页由 keyword 变化自动触发）
+    LaunchedEffect(Unit) {
+        val kw = initialQuery.trim()
+        if (kw.isNotEmpty()) {
+            query = kw
+            keyword = kw
+        }
     }
 
     fun update(source: String, block: (PlatformData) -> PlatformData) {
@@ -263,7 +280,18 @@ fun OnlineSearchScreen(
                     }
                 }
             )
-            if (query.isNotEmpty()) {
+            // 清除键：与本地搜索一致，淡入淡出 + 横向展开/收起，输入框宽度跟着平滑变化
+            AnimatedVisibility(
+                visible = query.isNotEmpty(),
+                enter = fadeIn(tween(160)) + expandHorizontally(
+                    animationSpec = tween(180),
+                    expandFrom = Alignment.End
+                ),
+                exit = fadeOut(tween(120)) + shrinkHorizontally(
+                    animationSpec = tween(180),
+                    shrinkTowards = Alignment.End
+                )
+            ) {
                 GlyphButton(glyph = Glyph.Close, onClick = { query = "" })
             }
         }

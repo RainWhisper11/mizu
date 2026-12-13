@@ -21,6 +21,7 @@ import com.moriafly.salt.ui.UnstableSaltUiApi
 import com.rainw.saltui.ui.AppBottomSheetItem
 import com.rainw.saltui.ui.AppBottomSheetList
 import com.rainw.saltui.ui.DebugFlags
+import com.rainw.saltui.ui.PressRippleArea
 
 /** 功能调试：放一些只在排查问题时才用的入口 */
 @OptIn(UnstableSaltUiApi::class)
@@ -41,44 +42,54 @@ fun DebugPage(
     ) {
         item { SectionTitle(text = "更新") }
         item {
-            ItemButton(
-                onClick = onTriggerUpdate,
-                text = "手动触发更新弹窗"
-            )
+            PressRippleArea {
+                ItemButton(
+                    onClick = onTriggerUpdate,
+                    text = "手动触发更新弹窗"
+                )
+            }
         }
         item { ItemSpacer() }
         item { SectionTitle(text = "播放") }
         item {
-            ItemButton(
-                onClick = onClearPlayback,
-                text = "清除播放状态"
-            )
+            PressRippleArea {
+                ItemButton(
+                    onClick = onClearPlayback,
+                    text = "清除播放状态"
+                )
+            }
         }
         item { ItemSpacer() }
         item { SectionTitle(text = "底部菜单") }
         item {
-            ItemButton(
-                onClick = { sheetOpen = true },
-                text = "底部菜单测试"
-            )
+            PressRippleArea {
+                ItemButton(
+                    onClick = { sheetOpen = true },
+                    text = "底部菜单测试"
+                )
+            }
         }
         item { ItemSpacer() }
         item { SectionTitle(text = "界面拾取") }
         item {
-            ItemSwitcher(
-                state = DebugFlags.showBounds,
-                onChange = { DebugFlags.setShowBounds(context, it) },
-                text = "显示组件边框",
-                sub = "用淡红色细框描出当前所有 Composable 节点"
-            )
+            PressRippleArea {
+                ItemSwitcher(
+                    state = DebugFlags.showBounds,
+                    onChange = { DebugFlags.setShowBounds(context, it) },
+                    text = "显示组件边框",
+                    sub = "用淡红色细框描出当前所有 Composable 节点"
+                )
+            }
         }
         item {
-            ItemSwitcher(
-                state = DebugFlags.bubbleEnabled,
-                onChange = { DebugFlags.setBubbleEnabled(context, it) },
-                text = "显示拾取浮窗",
-                sub = "灰块→点击变蓝进入拾取，之后点任意位置把界面信息复制到剪贴板"
-            )
+            PressRippleArea {
+                ItemSwitcher(
+                    state = DebugFlags.bubbleEnabled,
+                    onChange = { DebugFlags.setBubbleEnabled(context, it) },
+                    text = "显示拾取浮窗",
+                    sub = "灰块→点击变蓝进入拾取，之后点任意位置把界面信息复制到剪贴板"
+                )
+            }
         }
         item { ItemSpacer() }
     }

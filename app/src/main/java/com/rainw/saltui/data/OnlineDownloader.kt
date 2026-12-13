@@ -248,7 +248,7 @@ object OnlineDownloader {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE)
             as NotificationManager
         val notification = Notification.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_music)
+            .setSmallIcon(AppIconStyle.notificationIcon(context))
             .setContentTitle("正在下载")
             .setContentText(title)
             .setProgress(100, percent.coerceIn(0, 100), false)
@@ -263,7 +263,7 @@ object OnlineDownloader {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE)
             as NotificationManager
         val notification = Notification.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_music)
+            .setSmallIcon(AppIconStyle.notificationIcon(context))
             .setContentTitle("下载完成")
             .setContentText(title)
             .setOngoing(false)
@@ -276,7 +276,7 @@ object OnlineDownloader {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE)
             as NotificationManager
         val notification = Notification.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_stat_music)
+            .setSmallIcon(AppIconStyle.notificationIcon(context))
             .setContentTitle("下载失败")
             .setContentText("$title：$message")
             .setOngoing(false)

@@ -29,6 +29,11 @@ fun PlaylistDetailPage(
     songs: List<Song>,
     sortSettings: SortSettings,
     currentKey: String?,
+    selectionMode: Boolean,
+    selectedKeys: Set<String>,
+    onToggleSelection: (Song) -> Unit,
+    onEnterSelection: () -> Unit,
+    onExitSelection: () -> Unit,
     onPlay: (Song) -> Unit,
     onPlayNext: (Song) -> Unit,
     onShufflePlay: () -> Unit,
@@ -42,7 +47,11 @@ fun PlaylistDetailPage(
         SongListToolbar(
             count = sorted.size,
             onShufflePlay = onShufflePlay,
-            onSort = { sortOpen = true }
+            onSort = { sortOpen = true },
+            selectionMode = selectionMode,
+            onToggleSelection = {
+                if (selectionMode) onExitSelection() else onEnterSelection()
+            }
         )
         if (sorted.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -60,8 +69,12 @@ fun PlaylistDetailPage(
                     val song = sorted[index]
                     SongRow(
                         song = song,
-                        selected = song.key == currentKey,
-                        onClick = { onPlay(song) },
+                        selected = !selectionMode && song.key == currentKey,
+                        selectionMode = selectionMode,
+                        checked = song.key in selectedKeys,
+                        onClick = {
+                            if (selectionMode) onToggleSelection(song) else onPlay(song)
+                        },
                         onPlayNext = { onPlayNext(song) },
                         onMore = { onShowActions(song, sorted) }
                     )

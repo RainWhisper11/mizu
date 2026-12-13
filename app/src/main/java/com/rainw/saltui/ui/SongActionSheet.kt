@@ -1,15 +1,32 @@
 package com.rainw.saltui.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
+import com.rainw.saltui.data.Song
+import com.rainw.saltui.data.SongShare
 
 /** 删除 / 移除这类不可逆操作用的红色 */
 internal val DestructiveColor = Color(0xFFE5484D)
@@ -61,4 +78,84 @@ fun SongActionSheet(
             }
         }
     }
+}
+
+/** 联网歌曲的分享弹窗：分享媒体文件（临时下载）或复制所属平台的分享链接 */
+@Composable
+fun ShareSongDialog(
+    song: Song,
+    onDismiss: () -> Unit,
+    onShareFile: () -> Unit,
+    onCopyLink: () -> Unit
+) {
+    val linkAvailable = SongShare.onlineLink(song) != null
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(SaltTheme.colors.popup)
+                .padding(20.dp)
+        ) {
+            Text(text = "分享歌曲", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "${song.title} · ${song.artist}",
+                color = SaltTheme.colors.subText,
+                fontSize = 13.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            ShareOption(text = "分享媒体文件", onClick = onShareFile)
+            ShareOption(text = "分享链接", enabled = linkAvailable, onClick = onCopyLink)
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                Text(
+                    text = "取消",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 14.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onDismiss
+                        )
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+        }
+    }
+}
+
+/** 分享弹窗里的一行选项 */
+@Composable
+private fun ShareOption(
+    text: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    Text(
+        text = text,
+        color = if (enabled) {
+            SaltTheme.colors.text
+        } else {
+            SaltTheme.colors.subText.copy(alpha = 0.5f)
+        },
+        fontSize = 15.sp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                enabled = enabled,
+                onClick = onClick
+            )
+            .padding(horizontal = 4.dp, vertical = 12.dp)
+    )
 }

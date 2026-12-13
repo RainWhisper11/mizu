@@ -34,7 +34,7 @@ internal fun SongListToolbar(
     count: Int,
     onShufflePlay: () -> Unit,
     onSort: () -> Unit,
-    // 传入 null 时不显示多选键（歌单详情页）
+    // 传入 null 时不显示多选键；媒体库与歌单详情都传当前多选状态
     selectionMode: Boolean? = null,
     onToggleSelection: () -> Unit = {}
 ) {

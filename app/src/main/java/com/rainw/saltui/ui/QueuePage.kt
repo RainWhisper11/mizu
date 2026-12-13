@@ -1,5 +1,7 @@
 package com.rainw.saltui.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
@@ -8,6 +10,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -38,11 +42,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -52,6 +58,8 @@ import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.PlayMode
 import com.rainw.saltui.data.PlayerController
 import com.rainw.saltui.data.Song
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlin.math.roundToInt
 
 /** 队列行高，长按拖拽时按它换算目标位置 */
@@ -81,6 +89,37 @@ fun QueuePage(
 
     var dragIndex by remember { mutableIntStateOf(-1) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
+    val haptic = LocalHapticFeedback.current
+
+    // 拖到列表上下边缘时自动滚动；列表滚了多少就补偿拖动位移，让手指下的行保持不动
+    LaunchedEffect(dragIndex) {
+        if (dragIndex < 0) return@LaunchedEffect
+        while (isActive) {
+            val info = listState.layoutInfo
+            val item = info.visibleItemsInfo.firstOrNull { it.index == dragIndex }
+            if (item != null) {
+                val visualTop = item.offset + dragOffset
+                val visualBottom = visualTop + item.size
+                val edge = rowHeightPx * 0.7f
+                val scroll = when {
+                    visualTop < info.viewportStartOffset + edge ->
+                        -((info.viewportStartOffset + edge - visualTop) / 6f)
+                            .coerceIn(-rowHeightPx * 0.5f, 0f)
+
+                    visualBottom > info.viewportEndOffset - edge ->
+                        ((visualBottom - info.viewportEndOffset + edge) / 6f)
+                            .coerceIn(0f, rowHeightPx * 0.5f)
+
+                    else -> 0f
+                }
+                if (scroll != 0f) {
+                    listState.scrollBy(scroll)
+                    dragOffset += scroll
+                }
+            }
+            delay(16)
+        }
+    }
 
     // 列表滚到最顶后继续下滑：把剩余位移交给页面手势，并自行统计速度用于松手判断
     var nestedActive by remember { mutableStateOf(false) }
@@ -240,12 +279,33 @@ fun QueuePage(
                 key = { index -> "${index}_${queue[index].key}" }
             ) { index ->
                 val song = queue[index]
+                // 拖动过程中：经过的其它行实时让位（带过渡动画），像桌面图标排序那样跟手
+                val targetIndex = if (dragIndex >= 0) {
+                    (dragIndex + (dragOffset / rowHeightPx).roundToInt())
+                        .coerceIn(0, queue.lastIndex)
+                } else {
+                    -1
+                }
+                val shiftTarget = when {
+                    dragIndex < 0 || index == dragIndex -> 0f
+                    dragIndex < targetIndex && index in (dragIndex + 1)..targetIndex -> -rowHeightPx
+                    targetIndex < dragIndex && index in targetIndex until dragIndex -> rowHeightPx
+                    else -> 0f
+                }
+                val shift by animateFloatAsState(
+                    targetValue = shiftTarget,
+                    animationSpec = tween(160),
+                    label = "queueShift$index"
+                )
                 QueueRow(
                     song = song,
                     current = song.key == current.key,
                     dragging = dragIndex == index,
-                    dragOffset = if (dragIndex == index) dragOffset else 0f,
-                    onDragStart = { dragIndex = index },
+                    dragOffset = if (dragIndex == index) dragOffset else shift,
+                    onDragStart = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        dragIndex = index
+                    },
                     onDrag = { dragOffset += it },
                     onDragEnd = {
                         if (dragIndex >= 0) {
