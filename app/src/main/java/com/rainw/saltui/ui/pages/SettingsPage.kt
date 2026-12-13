@@ -45,6 +45,7 @@ import com.moriafly.salt.ui.ItemTip
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.moriafly.salt.ui.UnstableSaltUiApi
+import com.rainw.saltui.data.AppIconStyle
 import com.rainw.saltui.data.LibraryState
 import com.rainw.saltui.data.LyricOverlaySettings
 import com.rainw.saltui.data.MediaFolderStore
@@ -53,6 +54,7 @@ import com.rainw.saltui.data.ProgressBarSettings
 import com.rainw.saltui.data.UpdateManager
 import com.rainw.saltui.ui.AppOptionDialog
 import com.rainw.saltui.ui.BackdropStyle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** 设置页的子页面；null 表示停留在设置列表 */
@@ -132,6 +134,27 @@ fun SettingsPage(
     var lyricSourceOpen by remember { mutableStateOf(false) }
     var defaultOnlineSearch by remember { mutableStateOf(OnlinePrefs.defaultOnlineSearch(context)) }
     var meshBackdrop by remember { mutableStateOf(BackdropStyle.meshEnabled) }
+    var iconStyle by remember { mutableStateOf(AppIconStyle.current(context)) }
+    var iconDialogOpen by remember { mutableStateOf(false) }
+    if (iconDialogOpen) {
+        AppOptionDialog(
+            title = "应用图标",
+            options = AppIconStyle.options,
+            selected = iconStyle,
+            onPick = { value ->
+                iconStyle = value
+                val applied = AppIconStyle.apply(context, value)
+                // 桌面图标缓存很深，切完直接重启进程，让桌面重新读取入口
+                if (applied) {
+                    scope.launch {
+                        delay(600)
+                        android.os.Process.killProcess(android.os.Process.myPid())
+                    }
+                }
+            },
+            onDismissRequest = { iconDialogOpen = false }
+        )
+    }
     if (lyricSourceOpen) {
         AppOptionDialog(
             title = "联网歌词优先源",
@@ -264,6 +287,14 @@ fun SettingsPage(
                 },
                 text = "播放页网格流光背景",
                 sub = "封面色驱动的流动渐变，关闭则用原来的流光背景"
+            )
+        }
+        item {
+            Item(
+                onClick = { iconDialogOpen = true },
+                text = "应用图标",
+                sub = "更改后可能会重启",
+                arrowType = ItemArrowType.Arrow
             )
         }
         item { ItemSpacer() }
