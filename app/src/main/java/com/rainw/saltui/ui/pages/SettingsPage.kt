@@ -49,6 +49,7 @@ import com.rainw.saltui.data.LibraryState
 import com.rainw.saltui.data.LyricOverlaySettings
 import com.rainw.saltui.data.MediaFolderStore
 import com.rainw.saltui.data.OnlinePrefs
+import com.rainw.saltui.data.ProgressBarSettings
 import com.rainw.saltui.data.UpdateManager
 import com.rainw.saltui.ui.AppOptionDialog
 import com.rainw.saltui.ui.BackdropStyle
@@ -57,6 +58,7 @@ import kotlinx.coroutines.launch
 /** 设置页的子页面；null 表示停留在设置列表 */
 enum class SettingsSub(val title: String) {
     Overlay("悬浮窗歌词"),
+    ProgressBar("顶部进度条"),
     LyricStyle("歌词样式"),
     Debug("功能调试")
 }
@@ -69,6 +71,7 @@ fun SettingsPage(
     onDarkChange: (Boolean) -> Unit,
     onFollowSystemChange: (Boolean) -> Unit,
     overlaySettings: LyricOverlaySettings,
+    progressSettings: ProgressBarSettings,
     library: LibraryState,
     update: UpdateManager,
     subPage: SettingsSub?,
@@ -88,6 +91,14 @@ fun SettingsPage(
 
         SettingsSub.LyricStyle -> {
             LyricStylePage()
+            return
+        }
+
+        SettingsSub.ProgressBar -> {
+            ProgressBarPage(
+                settings = progressSettings,
+                themeHighlight = SaltTheme.colors.highlight
+            )
             return
         }
 
@@ -179,6 +190,14 @@ fun SettingsPage(
                 onClick = { onOpenSubPage(SettingsSub.Overlay) },
                 text = "悬浮窗歌词",
                 sub = if (overlaySettings.style.enabled) "已开启" else "未开启",
+                arrowType = ItemArrowType.Arrow
+            )
+        }
+        item {
+            Item(
+                onClick = { onOpenSubPage(SettingsSub.ProgressBar) },
+                text = "顶部进度条",
+                sub = if (progressSettings.style.enabled) "已开启" else "未开启",
                 arrowType = ItemArrowType.Arrow
             )
         }

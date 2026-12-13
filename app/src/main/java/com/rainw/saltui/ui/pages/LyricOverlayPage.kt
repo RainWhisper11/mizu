@@ -248,7 +248,7 @@ fun LyricOverlayPage(
 
 /** 简易滑块：点击或拖动轨道改值；色相/位置类数值只有整数或一位小数 */
 @Composable
-private fun OverlaySlider(
+internal fun OverlaySlider(
     label: String,
     value: Float,
     min: Float,
@@ -342,7 +342,7 @@ private fun OverlaySlider(
 
 /** 颜色选择：输入十六进制色号 + 透明度滑块 */
 @Composable
-private fun OverlayColorDialog(
+internal fun OverlayColorDialog(
     initial: Color,
     onDismiss: () -> Unit,
     onConfirm: (Color) -> Unit

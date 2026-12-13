@@ -242,6 +242,8 @@ fun AppBottomSheetList(
 @Composable
 fun AppBottomSheetItem(
     onClick: () -> Unit,
+    // 淡出开始后等多久再执行动作：底部菜单要等面板滑出屏幕，居中弹窗自己还有淡出，给 0
+    actionDelayMs: Long = SHEET_SLIDE_MS.toLong(),
     content: @Composable RowScope.() -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -285,8 +287,8 @@ fun AppBottomSheetItem(
                         delay(RELEASE_FADE_DELAY_MS)
                         fadeStarted = true
                         fadeOutSheet()
-                        // 等整块面板滑出屏幕后再执行动作
-                        delay(SHEET_SLIDE_MS.toLong())
+                        // 等面板滑出屏幕（居中弹窗是等弹窗淡完）后再执行动作
+                        delay(actionDelayMs)
                         onClick()
                     }
                 }
@@ -359,10 +361,24 @@ fun AppOptionDialog(
                 )
             }
             Spacer(modifier = Modifier.height(6.dp))
-            CompositionLocalProvider(LocalSheetFadeOut provides ::startFadeOut) {
+            // 居中弹窗没有滑出动画：选中后自己负责「弹窗淡完 → 执行选择 → 关闭」，
+            // 不能再让浮层的淡出逻辑提前关闭弹窗（会把还没执行的选择一起取消掉）
+            CompositionLocalProvider(LocalSheetFadeOut provides {}) {
                 options.forEach { (value, label) ->
                     val picked = value == selected
-                    AppBottomSheetItem(onClick = { onPick(value) }) {
+                    AppBottomSheetItem(
+                        actionDelayMs = 0L,
+                        onClick = {
+                            if (!closing) {
+                                closing = true
+                                scope.launch {
+                                    delay(SHEET_FADE_MS.toLong())
+                                    onPick(value)
+                                    onDismissRequest()
+                                }
+                            }
+                        }
+                    ) {
                         Text(
                             text = label,
                             color = if (picked) SaltTheme.colors.highlight else SaltTheme.colors.text,

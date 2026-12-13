@@ -86,6 +86,7 @@ import com.rainw.saltui.data.PlayerController
 import com.rainw.saltui.data.Song
 import com.rainw.saltui.data.rememberLibraryState
 import com.rainw.saltui.data.rememberLyricOverlaySettings
+import com.rainw.saltui.data.rememberProgressBarSettings
 import com.rainw.saltui.data.rememberPlaylistStore
 import com.rainw.saltui.data.rememberSortSettings
 import com.rainw.saltui.data.rememberUpdateManager
@@ -163,6 +164,7 @@ fun App() {
         val library = rememberLibraryState()
         val player = remember(context) { PlayerController(context) }
         val overlaySettings = rememberLyricOverlaySettings()
+        val progressSettings = rememberProgressBarSettings()
         val update = rememberUpdateManager()
 
         // 列表项「+」：把歌曲设为下一首播放并给出提示
@@ -687,6 +689,7 @@ fun App() {
                                 darkPref = systemDark
                             },
                             overlaySettings = overlaySettings,
+                            progressSettings = progressSettings,
                             library = library,
                             update = update,
                             subPage = state.settingsSub?.let { name ->
@@ -1181,6 +1184,14 @@ fun App() {
                 hidden = (overlayMounted && inForeground) || !player.isPlaying,
                 highlightColor = SaltTheme.colors.highlight,
                 secondaryColor = SaltTheme.colors.subText
+            )
+
+            // 顶部进度条：与悬浮窗歌词同样的出现条件
+            ProgressBarOverlayWindow(
+                controller = player,
+                settings = progressSettings,
+                hidden = (overlayMounted && inForeground) || !player.isPlaying,
+                highlightColor = SaltTheme.colors.highlight
             )
 
             // 更新提示：下载途中允许关掉，下载与安装由 UpdateManager 自己接着做

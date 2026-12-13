@@ -10,6 +10,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,12 +24,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -55,7 +60,10 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.rainw.saltui.data.LyricOverlaySettings
 import com.rainw.saltui.data.LyricOverlayStyle
 import com.rainw.saltui.data.PlayerController
+import com.rainw.saltui.data.ProgressBarSettings
+import kotlinx.coroutines.delay
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** 供悬浮窗内部组合读取的易变状态 */
@@ -376,6 +384,165 @@ private fun OverlayLyricContent(
 }
 
 private val OverlayLyricEasing = CubicBezierEasing(0.42f, 0f, 0.2f, 1f)
+
+/** 每秒刷新一次的进度条：两次刷新之间用 950ms 的缓动补间，看起来是连续增长 */
+private val ProgressTickEasing = CubicBezierEasing(0.33f, 0f, 0.25f, 1f)
+
+/**
+ * 系统悬浮窗顶部进度条。显示条件与悬浮窗歌词一致：开启开关、有悬浮窗权限、
+ * 正在播放且没有展开播放页。宽度铺满屏幕，消失时整体淡出。
+ */
+@Composable
+fun ProgressBarOverlayWindow(
+    controller: PlayerController,
+    settings: ProgressBarSettings,
+    hidden: Boolean,
+    highlightColor: Color
+) {
+    val context = LocalContext.current
+    val style = settings.style
+    val permitted = remember(style.enabled) { Settings.canDrawOverlays(context) }
+    val host = remember { OverlayHost() }
+    val handle = remember { OverlayHandle() }
+    val density = LocalDensity.current
+
+    SideEffect {
+        host.hidden = hidden
+        host.highlight = highlightColor
+    }
+
+    DisposableEffect(style.enabled, permitted) {
+        val activity = context as? ComponentActivity
+        if (!style.enabled || !permitted || activity == null) {
+            onDispose { }
+        } else {
+            val windowManager =
+                context.applicationContext.getSystemService(WindowManager::class.java)
+            val overlayLifecycle = OverlayLifecycleOwner()
+            val view = ComposeView(context).apply {
+                setViewTreeLifecycleOwner(overlayLifecycle)
+                setViewTreeViewModelStoreOwner(activity)
+                setViewTreeSavedStateRegistryOwner(overlayLifecycle)
+                setContent {
+                    ProgressBarContent(
+                        controller = controller,
+                        settings = settings,
+                        host = host
+                    )
+                }
+            }
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                // 高度取负值时整条向上移动，可压到状态栏区域
+                y = with(density) { style.barHeightDp.dp.roundToPx() }.coerceAtMost(0)
+            }
+            val added = runCatching { windowManager.addView(view, params) }.isSuccess
+            if (added) {
+                handle.windowManager = windowManager
+                handle.view = view
+                handle.params = params
+            }
+            onDispose {
+                handle.windowManager = null
+                handle.view = null
+                handle.params = null
+                if (added) runCatching { windowManager.removeView(view) }
+                overlayLifecycle.destroy()
+            }
+        }
+    }
+
+    // 高度滑块变化时同步窗口的纵向位置（负值向上）
+    LaunchedEffect(style.barHeightDp, density) {
+        val windowManager = handle.windowManager ?: return@LaunchedEffect
+        val view = handle.view ?: return@LaunchedEffect
+        val params = handle.params ?: return@LaunchedEffect
+        params.y = with(density) { style.barHeightDp.dp.roundToPx() }.coerceAtMost(0)
+        runCatching { windowManager.updateViewLayout(view, params) }
+    }
+}
+
+@Composable
+private fun ProgressBarContent(
+    controller: PlayerController,
+    settings: ProgressBarSettings,
+    host: OverlayHost
+) {
+    val style = settings.style
+    val density = LocalDensity.current
+    val color = (if (style.colorArgb == 0) host.highlight else Color(style.colorArgb))
+        .copy(alpha = style.alpha.coerceIn(0f, 1f))
+    val visible = !host.hidden && controller.current != null
+    val songKey = controller.current?.key ?: ""
+
+    // 一秒刷新一次进度；切歌时 LaunchedEffect 重启，立刻拿到新歌的位置
+    var fraction by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(visible, songKey) {
+        while (true) {
+            val duration = controller.durationMs
+            fraction = if (duration > 0L) {
+                (controller.positionMs.toFloat() / duration).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            delay(1000)
+        }
+    }
+
+    // 条带高度：正值就是条带高度；负值表示整条上移，条带只保留线条高度
+    val bandHeight = if (style.barHeightDp > 0f) style.barHeightDp.dp else style.lineHeightDp.dp
+    // 出现 / 消失都用透明度淡入淡出
+    val fade by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(durationMillis = 280),
+        label = "progressBarFade"
+    )
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        // 按歌曲重置动画，避免换歌时进度条从上一首的位置往回收
+        key(songKey) {
+            val shown by animateFloatAsState(
+                targetValue = fraction,
+                animationSpec = tween(durationMillis = 950, easing = ProgressTickEasing),
+                label = "progressBarFraction"
+            )
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(bandHeight)
+                    .clipToBounds()
+                    .graphicsLayer { alpha = fade }
+            ) {
+                val barHeight = size.height
+                if (barHeight <= 0.5f) return@Canvas
+                val thickness = with(density) { style.lineHeightDp.dp.toPx() }
+                    .coerceIn(1f, barHeight)
+                val centerY = barHeight / 2f
+                val width = size.width * shown
+                if (width <= 0f) return@Canvas
+                val top = centerY - thickness / 2f
+                if (style.roundedEnd) {
+                    // 只在生长的一端做圆角：左端贴屏幕边缘保持直角
+                    val radius = min(thickness / 2f, width)
+                    if (width > radius) {
+                        drawRect(color, topLeft = Offset(0f, top), size = Size(width - radius, thickness))
+                    }
+                    drawCircle(color, radius = radius, center = Offset(width - radius, centerY))
+                } else {
+                    drawRect(color, topLeft = Offset(0f, top), size = Size(width, thickness))
+                }
+            }
+        }
+    }
+}
 
 /** 原文是否以拉丁字母为主（英文原文），用来决定用哪一套译文间距 */
 private fun isLatinText(text: String): Boolean {
