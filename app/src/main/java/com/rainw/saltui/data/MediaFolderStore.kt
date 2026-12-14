@@ -103,6 +103,27 @@ object MediaFolderStore {
         }
     }
 
+    /**
+     * 把文件系统路径还原成白名单树下的文档 Uri，供删除文件使用
+     * （共享存储里别的应用创建的文件只能通过 SAF 删）。
+     * 路径不在任何白名单目录下时返回 null。
+     */
+    fun documentUriFor(context: Context, path: String): Uri? {
+        for (folder in folders(context)) {
+            val tree = runCatching { Uri.parse(folder) }.getOrNull() ?: continue
+            val rootId = runCatching { DocumentsContract.getTreeDocumentId(tree) }.getOrNull()
+                ?: continue
+            val rootDir = MediaLibrary.resolveTreeDir(rootId) ?: continue
+            val rootPath = rootDir.absolutePath.trimEnd('/')
+            if (!path.startsWith("$rootPath/")) continue
+            val relative = path.substring(rootPath.length + 1)
+            return runCatching {
+                DocumentsContract.buildDocumentUriUsingTree(tree, "$rootId/$relative")
+            }.getOrNull()
+        }
+        return null
+    }
+
     /** 把刚建好的文档 Uri 还原成文件系统路径，供媒体扫描使用 */
     fun filePathOf(document: Uri): String? {
         val id = runCatching { DocumentsContract.getDocumentId(document) }.getOrNull() ?: return null

@@ -1,8 +1,15 @@
 package com.rainw.saltui.ui
 
+import android.app.Activity
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -76,6 +83,8 @@ import com.moriafly.salt.ui.darkSaltColors
 import com.moriafly.salt.ui.dialog.BottomSheetDialog
 import com.moriafly.salt.ui.lightSaltColors
 import com.rainw.saltui.data.AccentColor
+import com.rainw.saltui.data.DedupeReport
+import com.rainw.saltui.data.DeleteReport
 import com.rainw.saltui.data.FuriganaEngine
 import com.rainw.saltui.data.FuriganaOverrides
 import com.rainw.saltui.data.Lyrics
@@ -280,6 +289,68 @@ fun App() {
         val openedPlaylistSongs = remember(openedPlaylist, library.songs) {
             openedPlaylist?.let { playlists.songsOf(it, library.songs) } ?: emptyList()
         }
+        // 去除重复歌曲：扫描出结果后弹出确认框
+        var dedupeReport by remember { mutableStateOf<DedupeReport?>(null) }
+        // 删除时 MediaStore 里别人的文件必须由系统弹窗确认，删完再刷新一次
+        val mediaDeleteLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.StartIntentSenderForResult()
+        ) { result ->
+            if (result.resultCode == Activity.RESULT_OK) {
+                scope.launch { library.reload() }
+            }
+        }
+        val requestSystemDelete: (List<Uri>) -> Unit = { uris ->
+            if (uris.isNotEmpty()) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    Toast.makeText(context, "系统版本过低，无法批量删除", Toast.LENGTH_SHORT).show()
+                } else {
+                    runCatching {
+                        val pending = MediaStore.createDeleteRequest(context.contentResolver, uris)
+                        mediaDeleteLauncher.launch(
+                            IntentSenderRequest.Builder(pending.intentSender).build()
+                        )
+                    }.onFailure {
+                        Toast.makeText(
+                            context,
+                            "删除失败：${it.message.orEmpty()}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        }
+        // 删除完成后顺手清掉歌单里失效的本地 key，并按结果给提示
+        val afterDelete: (DeleteReport) -> Unit = { report ->
+            playlists.pruneMissing(library.songs.map { it.key }.toSet())
+            requestSystemDelete(report.systemConfirm)
+            if (report.deletedFiles > 0) {
+                Toast.makeText(context, "已删除 ${report.deletedFiles} 首", Toast.LENGTH_SHORT)
+                    .show()
+            }
+            if (report.failedFiles > 0) {
+                Toast.makeText(context, "${report.failedFiles} 首删除失败", Toast.LENGTH_SHORT)
+                    .show()
+            }
+        }
+        // 调试入口：先扫一遍重复，有结果再弹确认
+        val openDedupe: () -> Unit = {
+            scope.launch {
+                val report = withContext(Dispatchers.IO) { library.findDuplicates() }
+                if (report.isEmpty) {
+                    Toast.makeText(context, "没有发现重复歌曲", Toast.LENGTH_SHORT).show()
+                } else {
+                    dedupeReport = report
+                }
+            }
+        }
+        // 媒体库刷新：重扫白名单目录并清掉歌单里失效的本地 key
+        val refreshLibrary: () -> Unit = {
+            scope.launch {
+                library.reload()
+                playlists.pruneMissing(library.songs.map { it.key }.toSet())
+                Toast.makeText(context, "媒体库已刷新", Toast.LENGTH_SHORT).show()
+            }
+        }
         // 设置页子页面（悬浮窗歌词 / 歌词样式）：空表示停留在设置列表
         var settingsSubName by rememberSaveable { mutableStateOf<String?>(null) }
         val settingsSubPage = settingsSubName?.let {
@@ -327,7 +398,10 @@ fun App() {
                 }
                 result
                     .onSuccess { (_, songs) ->
-                        playlists.replaceOnlineSongs(playlistId, songs.map { it.toSong() })
+                        val converted = songs.map { it.toSong() }
+                        // 歌单里的歌一定在媒体库里：同步进来的也补进媒体库
+                        converted.forEach { library.addOnlineSong(it) }
+                        playlists.replaceOnlineSongs(playlistId, converted)
                         Toast.makeText(
                             context,
                             "已同步网络歌曲，共 ${songs.size} 首",
@@ -348,6 +422,8 @@ fun App() {
                 val outcome = runCatching { OnlineDownloader.download(context, song, target) }
                 outcome
                     .onSuccess {
+                        // 已经下载成本地文件：媒体库里同一首的联网条目要移除，避免出现两条
+                        library.removeOnlineSong(song.key)
                         Toast.makeText(context, "已下载到 ${target.label}", Toast.LENGTH_SHORT)
                             .show()
                         library.reload()
@@ -812,6 +888,8 @@ fun App() {
                                 settingsSubName = sub.name
                             },
                             onClearPlayback = { player.clearPlayback() },
+                            onRefreshLibrary = refreshLibrary,
+                            onDedupeSongs = openDedupe,
                             signature = signature,
                             onSignatureChange = {
                                 signature = it
@@ -1047,6 +1125,9 @@ fun App() {
                                                 playlist.id,
                                                 addingSongs.filter { it.onlineId != null }
                                             )
+                                            // 歌单里的歌一定在媒体库里：联网歌曲顺带补进媒体库
+                                            addingSongs.filter { it.onlineId != null }
+                                                .forEach { library.addOnlineSong(it) }
                                             Toast.makeText(
                                                 context,
                                                 "已添加到「${playlist.name}」",
@@ -1142,7 +1223,7 @@ fun App() {
                                         deleteConfirmOpen = false
                                         val targets = selectedSongs
                                         exitSelection()
-                                        scope.launch { library.deleteSongs(targets) }
+                                        scope.launch { afterDelete(library.deleteSongs(targets)) }
                                     }
                                     .padding(horizontal = 12.dp, vertical = 8.dp)
                             )
@@ -1159,9 +1240,29 @@ fun App() {
                     message = "确认删除「${deletingSong.title}」吗？该操作会删除本地音频文件，无法恢复。",
                     onConfirm = {
                         pendingDeleteSong = null
-                        scope.launch { library.deleteSongs(listOf(deletingSong)) }
+                        scope.launch { afterDelete(library.deleteSongs(listOf(deletingSong))) }
                     },
                     onDismiss = { pendingDeleteSong = null }
+                )
+            }
+
+            // 去除重复歌曲的二次确认
+            val dedupe = dedupeReport
+            if (dedupe != null) {
+                ConfirmDialog(
+                    title = "去除重复歌曲",
+                    message = buildString {
+                        append("将删除 ${dedupe.localDuplicates.size} 个重复的本地文件")
+                        if (dedupe.onlineDuplicates.isNotEmpty()) {
+                            append("，并移除 ${dedupe.onlineDuplicates.size} 首与本地重复的联网条目")
+                        }
+                        append("。该操作无法恢复。")
+                    },
+                    onConfirm = {
+                        dedupeReport = null
+                        scope.launch { afterDelete(library.applyDedupe(dedupe)) }
+                    },
+                    onDismiss = { dedupeReport = null }
                 )
             }
 

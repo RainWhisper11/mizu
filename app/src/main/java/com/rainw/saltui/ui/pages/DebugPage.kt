@@ -28,7 +28,8 @@ import com.rainw.saltui.ui.PressRippleArea
 @Composable
 fun DebugPage(
     onTriggerUpdate: () -> Unit,
-    onClearPlayback: () -> Unit
+    onClearPlayback: () -> Unit,
+    onDedupeSongs: () -> Unit
 ) {
     val context = LocalContext.current
     var sheetOpen by remember { mutableStateOf(false) }
@@ -56,6 +57,16 @@ fun DebugPage(
                 ItemButton(
                     onClick = onClearPlayback,
                     text = "清除播放状态"
+                )
+            }
+        }
+        item { ItemSpacer() }
+        item { SectionTitle(text = "媒体库") }
+        item {
+            PressRippleArea {
+                ItemButton(
+                    onClick = onDedupeSongs,
+                    text = "去除重复歌曲"
                 )
             }
         }

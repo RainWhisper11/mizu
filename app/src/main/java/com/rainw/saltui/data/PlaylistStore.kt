@@ -128,6 +128,24 @@ class PlaylistStore(context: Context) {
         save()
     }
 
+    /**
+     * 清理已经不存在的本地歌曲 key（文件被删除或移走后不再占位）。
+     * 联网条目由各自的存储管理，这里不动。
+     */
+    fun pruneMissing(available: Set<String>) {
+        var changed = false
+        playlists = playlists.map { playlist ->
+            val kept = playlist.songKeys.filter { it in available }
+            if (kept.size == playlist.songKeys.size) {
+                playlist
+            } else {
+                changed = true
+                playlist.copy(songKeys = kept)
+            }
+        }
+        if (changed) save()
+    }
+
     fun songsOf(playlist: Playlist, library: List<Song>): List<Song> {
         val map = library.associateBy { it.key }
         return playlist.songKeys.mapNotNull { map[it] } + playlist.onlineSongs

@@ -85,7 +85,11 @@ fun SettingsPage(
     signature: String,
     onSignatureChange: (String) -> Unit,
     // 调试页：清空当前播放状态
-    onClearPlayback: () -> Unit
+    onClearPlayback: () -> Unit,
+    // 重新扫描白名单目录并清理失效条目
+    onRefreshLibrary: () -> Unit,
+    // 调试页：去除重复歌曲（先扫描再确认）
+    onDedupeSongs: () -> Unit
 ) {
     // 子页面的标题与返回键由外层顶栏承担，这里只渲染内容
     when (subPage) {
@@ -113,7 +117,8 @@ fun SettingsPage(
         SettingsSub.Debug -> {
             DebugPage(
                 onTriggerUpdate = { update.showLatestAnyway() },
-                onClearPlayback = onClearPlayback
+                onClearPlayback = onClearPlayback,
+                onDedupeSongs = onDedupeSongs
             )
             return
         }
@@ -242,6 +247,17 @@ fun SettingsPage(
                     onClick = { picker.launch(null) },
                     text = "添加文件夹"
                 )
+            }
+        }
+        // 刷新：只有确实选了白名单目录时才出现（默认目录由 MediaStore 自己维护）
+        if (library.folders.isNotEmpty()) {
+            item {
+                RippleItem {
+                    ItemButton(
+                        onClick = onRefreshLibrary,
+                        text = "刷新"
+                    )
+                }
             }
         }
         // 只在读取中或出错时显示提示，不显示使用说明
