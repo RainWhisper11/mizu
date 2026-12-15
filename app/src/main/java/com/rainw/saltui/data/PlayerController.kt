@@ -26,6 +26,9 @@ enum class PlayMode(val label: String) {
     Shuffle("列表随机")
 }
 
+/** 心动模式：当前歌之后剩余不超过这么多首时续拉 */
+private const val HEARTBEAT_REFILL_THRESHOLD = 3
+
 class PlayerController(private val context: Context) {
     private var player: MediaPlayer? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -53,6 +56,12 @@ class PlayerController(private val context: Context) {
 
     var queue by mutableStateOf<List<Song>>(emptyList())
         private set
+
+    // 心动模式：队列快播完时用这个回调继续拉推荐
+    var heartbeatRefill: (suspend () -> List<Song>)? = null
+    var heartbeatMode by mutableStateOf(false)
+        private set
+    private var refilling = false
 
     var isPlaying by mutableStateOf(false)
         private set
@@ -172,6 +181,8 @@ class PlayerController(private val context: Context) {
     }
 
     fun play(song: Song, list: List<Song>) {
+        // 手动开始播放新的内容：退出心动模式的自动续拉
+        heartbeatMode = false
         val source = if (list.isEmpty()) listOf(song) else list
         // 随机模式下新队列也要立即打乱，并记下原始顺序
         if (playMode == PlayMode.Shuffle) {
@@ -243,6 +254,35 @@ class PlayerController(private val context: Context) {
         // 队列顺序本身就是最终播放顺序（随机模式已在切换时打乱）
         val next = queue[(index + 1) % queue.size]
         start(next)
+        maybeRefillHeartbeat()
+    }
+
+    /** 进入 / 退出心动模式（进入后由 maybeRefillHeartbeat 负责续拉） */
+    fun useHeartbeatMode(on: Boolean) {
+        heartbeatMode = on
+    }
+
+    /** 心动模式：当前歌后面只剩几首时，异步再拉一批追加到队尾 */
+    private fun maybeRefillHeartbeat() {
+        if (!heartbeatMode || refilling) return
+        val loader = heartbeatRefill ?: return
+        val playing = current ?: return
+        val index = queue.indexOfFirst { it.key == playing.key }
+        if (index < 0) return
+        if (queue.size - index > HEARTBEAT_REFILL_THRESHOLD) return
+        refilling = true
+        scope.launch {
+            val more = runCatching { loader() }.getOrNull().orEmpty()
+            if (more.isNotEmpty()) {
+                val existing = queue.map { it.key }.toHashSet()
+                val add = more.filter { it.key !in existing }
+                if (add.isNotEmpty()) {
+                    queue = queue + add
+                    baseQueue = baseQueue?.let { it + add }
+                }
+            }
+            refilling = false
+        }
     }
 
     fun previous() {
@@ -403,6 +443,8 @@ class PlayerController(private val context: Context) {
     private fun start(song: Song, autoPlay: Boolean = true, startAtMs: Long = 0L) {
         releasePlayer()
         current = song
+        // 记录最近播放（媒体库的播放记录页）
+        PlayHistoryStore.record(context, song)
         positionMs = startAtMs.coerceAtLeast(0L)
         lyricPositionMs = positionMs
         durationMs = song.durationMs

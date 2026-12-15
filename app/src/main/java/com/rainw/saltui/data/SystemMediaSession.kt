@@ -59,7 +59,7 @@ class SystemMediaSession(
     private val notificationManager =
         appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
-    private val session = MediaSession(appContext, "SaltUI").apply {
+    private val session = MediaSession(appContext, "Mizu").apply {
         setFlags(
             MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
                 MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS

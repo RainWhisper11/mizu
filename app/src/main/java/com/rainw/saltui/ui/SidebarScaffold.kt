@@ -106,6 +106,8 @@ fun SidebarScaffold(
     scrimScale: Float = 1f,
     // 侧栏构建号上方的一行自定义文字
     signature: String = "",
+    // 手机模式下是否允许左右拖动拉出侧栏：内置网页等需要横向手势的页面要关掉
+    drawerGesturesEnabled: Boolean = true,
     content: @Composable () -> Unit
 ) {
     BoxWithConstraints(
@@ -238,11 +240,17 @@ fun SidebarScaffold(
                         clip = true
                     }
                     .background(SaltTheme.colors.background)
-                    .draggable(
-                        state = dragState,
-                        orientation = Orientation.Horizontal,
-                        onDragStarted = { dragStartedOpen.value = progress.value > 0.5f },
-                        onDragStopped = { settle() }
+                    .then(
+                        if (drawerGesturesEnabled) {
+                            Modifier.draggable(
+                                state = dragState,
+                                orientation = Orientation.Horizontal,
+                                onDragStarted = { dragStartedOpen.value = progress.value > 0.5f },
+                                onDragStopped = { settle() }
+                            )
+                        } else {
+                            Modifier
+                        }
                     )
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
@@ -355,7 +363,7 @@ private fun SidebarPanel(
                 .statusBarsPadding()
                 .padding(start = 22.dp, end = 22.dp, top = 26.dp, bottom = 20.dp)
         ) {
-            Text(text = "SaltUI", fontSize = 21.sp, fontWeight = FontWeight.Bold)
+            Text(text = "Mizu", fontSize = 21.sp, fontWeight = FontWeight.Bold)
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = "本地媒体库",

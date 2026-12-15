@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -239,6 +240,8 @@ fun PlayerScreen(
     onMore: () -> Unit = {},
     // 歌词页 Aa：跳到设置的歌词样式页
     onOpenLyricStyle: () -> Unit = {},
+    // 歌词列表滚到边界后接住剩余竖向手势（外层传入：上滑开队列 / 下滑收起）
+    lyricDragModifier: Modifier = Modifier,
     modifier: Modifier = Modifier
 ) {
     val song = controller.current ?: return
@@ -269,7 +272,11 @@ fun PlayerScreen(
             if (index == 0) {
                 CoverPage(song = song, loading = controller.loading)
             } else {
-                LyricsPage(controller = controller, onOpenLyricStyle = onOpenLyricStyle)
+                LyricsPage(
+                    controller = controller,
+                    onOpenLyricStyle = onOpenLyricStyle,
+                    dragModifier = lyricDragModifier
+                )
             }
         }
         PlayerBottom(
@@ -416,7 +423,8 @@ private fun CoverPage(
 @Composable
 private fun LyricsPage(
     controller: PlayerController,
-    onOpenLyricStyle: () -> Unit
+    onOpenLyricStyle: () -> Unit,
+    dragModifier: Modifier = Modifier
 ) {
     val style = LyricStyleHolder.style
     val lyrics = controller.lyrics
@@ -519,7 +527,7 @@ private fun LyricsPage(
                 } else {
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.fillMaxSize().then(dragModifier),
                         contentPadding = PaddingValues(
                             start = style.sidePadding.dp,
                             end = style.sidePadding.dp
@@ -562,6 +570,23 @@ private fun LyricsPage(
                             )
                         }
                     }
+                }
+                // 左右留白区不属于歌词列表，单独接管竖向拖动：
+                // 上滑进入播放队列、下滑收起播放器
+                Row(modifier = Modifier.matchParentSize()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .width(style.sidePadding.dp)
+                            .then(dragModifier)
+                    )
+                    Spacer(modifier = Modifier.weight(1f))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .width(style.sidePadding.dp)
+                            .then(dragModifier)
+                    )
                 }
             }
             // 歌词淡出区下缘到“词 …”一行只留一点距离

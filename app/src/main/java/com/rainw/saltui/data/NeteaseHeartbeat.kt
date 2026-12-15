@@ -1,0 +1,317 @@
+package com.rainw.saltui.data
+
+import android.content.Context
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.math.BigInteger
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * 网易云「心动模式」：用网页登录留下的 Cookie 调官方接口拿一组推荐歌曲。
+ * 接口要求 weapi 加密，这里在本地做 AES + RSA，不依赖脚本引擎。
+ */
+object NeteaseHeartbeat {
+
+    private const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    private const val PRESET_KEY = "0CoJUm6Qyw8W8jud"
+    private const val IV = "0102030405060708"
+    private const val PUB_KEY = "010001"
+    private const val MODULUS =
+        "00e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa76d2" +
+            "e417629ec4ee341f56135fccf695280104e0312ecbda92557c93870114af6c9d05c4f7f0c3685b7a46bee2" +
+            "55932575cce10b424d813cfe4875d3e82047b97ddef52741d546b8e289dc6935b3ece0462db0a22b8e7"
+    private const val BASE62 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+    /**
+     * 拉取心动模式歌曲：seed 是当前播放的歌（网易云来源时用作起点），
+     * 任何一步失败都抛出带中文说明的 IOException。
+     */
+    suspend fun fetch(context: Context, seed: Song?, count: Int = 30): List<Song> =
+        withContext(Dispatchers.IO) {
+            val cookie = NeteaseAccountStore.cookie(context)
+            if (!cookie.contains("MUSIC_U=")) throw IOException("还没登录网易云账号")
+
+            val uid = accountId(cookie)
+            val likedId = likedPlaylistId(cookie, uid)
+            val seedId = seed?.onlineId
+                ?.takeIf { it.startsWith("wy|") }
+                ?.substringAfter('|')
+                ?.toLongOrNull()
+                ?: firstTrackId(cookie, likedId)
+                ?: throw IOException("没找到可用的种子歌曲")
+
+            val params = JSONObject()
+                .put("songId", seedId)
+                .put("id", seedId)
+                .put("pid", likedId)
+                .put("playlistId", likedId)
+                .put("startMusicId", seedId)
+                .put("sid", seedId)
+                .put("type", "fromPlayOne")
+                .put("count", count)
+            val json = postWeapi("/weapi/playmode/intelligence/list", params, cookie)
+            val code = json.optInt("code", 0)
+            if (code != 200) {
+                if (code == 301 || code == -462) {
+                    throw IOException("网易云登录状态已失效，请重新登录")
+                }
+                throw IOException("心动模式加载失败（code=$code）")
+            }
+            val data = json.optJSONArray("data") ?: JSONArray()
+            // 返回的条目里有一部分 songInfo 是 null，只剩一个 id：
+            // 先收集这些 id，再用 song/detail 批量补齐标题 / 歌手 / 专辑 / 封面
+            val missing = ArrayList<Long>()
+            for (i in 0 until data.length()) {
+                val item = data.optJSONObject(i) ?: continue
+                if (item.optJSONObject("songInfo") == null) {
+                    item.optLong("id", 0L).takeIf { it > 0 }?.let { missing += it }
+                }
+            }
+            val details = if (missing.isNotEmpty()) songDetails(missing, cookie) else emptyMap()
+
+            val songs = ArrayList<Song>(count)
+            for (i in 0 until data.length()) {
+                if (songs.size >= count) break
+                val item = data.optJSONObject(i) ?: continue
+                val info = item.optJSONObject("songInfo")
+                    ?: details[item.optLong("id", 0L)]
+                    ?: continue
+                toSong(info)?.let { songs += it }
+            }
+            if (songs.isEmpty()) throw IOException("心动模式暂时没有返回歌曲")
+            songs
+        }
+
+    /** 批量取歌曲详情：心动模式里只有 id 的条目靠它补元数据 */
+    private fun songDetails(ids: List<Long>, cookie: String): Map<Long, JSONObject> {
+        val c = JSONArray()
+        for (id in ids.take(500)) c.put(JSONObject().put("id", id))
+        val json = runCatching {
+            postWeapi("/weapi/v3/song/detail", JSONObject().put("c", c.toString()), cookie)
+        }.getOrNull() ?: return emptyMap()
+        val songs = json.optJSONArray("songs") ?: return emptyMap()
+        val map = HashMap<Long, JSONObject>(songs.length())
+        for (i in 0 until songs.length()) {
+            val song = songs.optJSONObject(i) ?: continue
+            val id = song.optLong("id", 0L)
+            if (id > 0) map[id] = song
+        }
+        return map
+    }
+
+    /** 账号 id：登录态下用 nuser 接口拿 */
+    private fun accountId(cookie: String): Long {
+        val json = postWeapi("/weapi/nuser/account/get", JSONObject(), cookie)
+        json.optJSONObject("account")?.optLong("id", 0L)?.takeIf { it > 0 }?.let { return it }
+        json.optJSONObject("profile")?.optLong("userId", 0L)?.takeIf { it > 0 }?.let { return it }
+        throw IOException("读取网易云账号信息失败")
+    }
+
+    /** 「我喜欢的音乐」歌单 id（specialType = 5） */
+    private fun likedPlaylistId(cookie: String, uid: Long): String {
+        val json = getApi("/api/user/playlist?uid=$uid&limit=1000&offset=0", cookie)
+        val list = json.optJSONArray("playlist") ?: JSONArray()
+        for (i in 0 until list.length()) {
+            val item = list.optJSONObject(i) ?: continue
+            if (item.optInt("specialType", 0) == 5) {
+                return item.optLong("id", 0L).toString()
+            }
+        }
+        throw IOException("没找到「我喜欢的音乐」歌单")
+    }
+
+    /** 喜欢的音乐里的第一首歌，用作心动模式的起点 */
+    private fun firstTrackId(cookie: String, playlistId: String): Long? {
+        val json = runCatching {
+            getApi("/api/v6/playlist/detail?id=$playlistId&n=1000&s=0", cookie)
+        }.getOrElse {
+            getApi("/api/playlist/detail?id=$playlistId", cookie)
+        }
+        val playlist = json.optJSONObject("playlist") ?: return null
+        val tracks = playlist.optJSONArray("tracks")
+        if (tracks != null && tracks.length() > 0) {
+            return tracks.optJSONObject(0)?.optLong("id", 0L)?.takeIf { it > 0 }
+        }
+        val ids = playlist.optJSONArray("trackIds")
+        if (ids != null && ids.length() > 0) {
+            return ids.optJSONObject(0)?.optLong("id", 0L)?.takeIf { it > 0 }
+        }
+        return null
+    }
+
+    /** 接口歌曲结构 → 音源插件的 OnlineSong，保证取链 / 取词走原有链路 */
+    private fun toSong(item: JSONObject): Song? {
+        // 心动模式把歌曲包在 songInfo / song / track 这类字段里，先拆一层
+        val info = unwrapSong(item)
+        val id = sequenceOf(
+            info.optLong("id", 0L),
+            item.optLong("id", 0L),
+            info.optLong("songId", 0L),
+            item.optLong("songId", 0L),
+            info.optLong("trackId", 0L)
+        ).firstOrNull { it > 0 } ?: return null
+
+        val artists = info.optJSONArray("ar") ?: info.optJSONArray("artists")
+        val names = ArrayList<String>()
+        if (artists != null) {
+            for (i in 0 until artists.length()) {
+                val obj = artists.optJSONObject(i)
+                val name = obj?.optString("name").orEmpty().ifBlank { obj?.optString("nickname").orEmpty() }
+                if (name.isNotBlank()) names += name
+            }
+        }
+        val artist = names.joinToString(" / ").ifBlank {
+            pickString(
+                info, item,
+                "artist", "artistName", "singer", "singers", "arName"
+            ).ifBlank { "未知艺术家" }
+        }
+        val album = info.optJSONObject("al") ?: info.optJSONObject("album")
+        val albumName = album?.optString("name").orEmpty().ifBlank {
+            pickString(info, item, "album", "albumName", "alName")
+        }
+        val albumId = album?.optLong("id", 0L) ?: 0L
+        val artwork = album?.optString("picUrl").orEmpty()
+            .ifBlank { album?.optString("picUrl_str").orEmpty() }
+            .ifBlank {
+                pickString(
+                    info, item,
+                    "artwork", "cover", "coverUrl", "picUrl", "albumPic", "albumPicUrl", "img1v1Url"
+                )
+            }
+            .replace("http://", "https://")
+        val durationMs = sequenceOf(
+            info.optLong("dt", 0L),
+            info.optLong("duration", 0L),
+            item.optLong("dt", 0L),
+            item.optLong("duration", 0L)
+        ).firstOrNull { it > 0 } ?: 0L
+        val title = pickString(info, item, "name", "title", "songName")
+        val artistId = artists?.optJSONObject(0)?.optLong("id", 0L) ?: 0L
+
+        val raw = JSONObject()
+            .put("id", "wy|$id")
+            .put("platform", "蓝克音乐")
+            .put("title", title)
+            .put("artist", artist)
+            .put("album", albumName)
+            .put("artwork", artwork)
+            .put("duration", Math.round(durationMs / 1000.0))
+            .put("source", "wy")
+            .put("sourceId", id.toString())
+            .put("singer", artist)
+            .put("albumName", albumName)
+            .put("albumId", if (albumId > 0) albumId.toString() else "")
+            .put("artistId", if (artistId > 0) artistId.toString() else "")
+
+        return OnlineSong(
+            id = "wy|$id",
+            title = title.ifBlank { "未知曲目" },
+            artist = artist,
+            album = albumName,
+            durationSec = Math.round(durationMs / 1000.0).toInt(),
+            artworkUrl = artwork,
+            source = "wy",
+            rawJson = raw.toString()
+        ).toSong()
+    }
+
+    private fun getApi(path: String, cookie: String): JSONObject =
+        request("https://music.163.com$path", "GET", null, cookie)
+
+    /** 心动模式可能把歌曲包一层：songInfo / song / track 之类 */
+    private fun unwrapSong(item: JSONObject): JSONObject {
+        for (key in listOf("songInfo", "song", "track", "music", "item", "data")) {
+            item.optJSONObject(key)?.let { return it }
+        }
+        return item
+    }
+
+    /** 依次尝试多个字段名，主对象取不到时再看外层对象 */
+    private fun pickString(primary: JSONObject, fallback: JSONObject, vararg keys: String): String {
+        for (key in keys) {
+            val a = primary.optString(key)
+            if (a.isNotBlank() && a != "null") return a
+            val b = fallback.optString(key)
+            if (b.isNotBlank() && b != "null") return b
+        }
+        return ""
+    }
+
+    private fun postWeapi(path: String, params: JSONObject, cookie: String): JSONObject {
+        val secret = randomKey()
+        val first = aesEncrypt(params.toString(), PRESET_KEY)
+        val encrypted = aesEncrypt(first, secret)
+        val body = "params=" + URLEncoder.encode(encrypted, "UTF-8") +
+            "&encSecKey=" + rsaEncrypt(secret)
+        return request("https://music.163.com$path", "POST", body, cookie)
+    }
+
+    private fun aesEncrypt(text: String, key: String): String {
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(
+            Cipher.ENCRYPT_MODE,
+            SecretKeySpec(key.toByteArray(Charsets.UTF_8), "AES"),
+            IvParameterSpec(IV.toByteArray(Charsets.UTF_8))
+        )
+        return Base64.encodeToString(cipher.doFinal(text.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+    }
+
+    private fun rsaEncrypt(secret: String): String {
+        val reversed = secret.reversed()
+        val value = BigInteger(1, reversed.toByteArray(Charsets.UTF_8))
+        val exponent = BigInteger(PUB_KEY, 16)
+        val modulus = BigInteger(MODULUS, 16)
+        return value.modPow(exponent, modulus).toString(16).padStart(256, '0')
+    }
+
+    private fun randomKey(): String {
+        val chars = CharArray(16) { BASE62.random() }
+        return String(chars)
+    }
+
+    private fun request(
+        url: String,
+        method: String,
+        body: String?,
+        cookie: String
+    ): JSONObject {
+        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 10_000
+            readTimeout = 15_000
+            setRequestProperty("User-Agent", UA)
+            setRequestProperty("Referer", "https://music.163.com/")
+            setRequestProperty("Cookie", cookie)
+            if (body != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            }
+        }
+        try {
+            if (body != null) {
+                connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            }
+            val stream = if (connection.responseCode >= 400) {
+                connection.errorStream
+            } else {
+                connection.inputStream
+            }
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            return runCatching { JSONObject(text) }
+                .getOrElse { throw IOException("网易云返回内容异常") }
+        } finally {
+            connection.disconnect()
+        }
+    }
+}

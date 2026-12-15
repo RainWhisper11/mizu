@@ -33,7 +33,8 @@ import com.rainw.saltui.ui.GlyphIcon
 internal fun SongListToolbar(
     count: Int,
     onShufflePlay: () -> Unit,
-    onSort: () -> Unit,
+    // 传入 null 时不显示排序键（播放记录这类顺序固定的列表）
+    onSort: (() -> Unit)?,
     // 传入 null 时不显示多选键；媒体库与歌单详情都传当前多选状态
     selectionMode: Boolean? = null,
     onToggleSelection: () -> Unit = {}
@@ -70,14 +71,16 @@ internal fun SongListToolbar(
             )
         }
         Spacer(modifier = Modifier.weight(1f))
-        Box40(
-            onClick = onSort
-        ) {
-            GlyphIcon(
-                glyph = Glyph.Sort,
-                color = SaltTheme.colors.text,
-                modifier = Modifier.size(20.dp)
-            )
+        onSort?.let { action ->
+            Box40(
+                onClick = action
+            ) {
+                GlyphIcon(
+                    glyph = Glyph.Sort,
+                    color = SaltTheme.colors.text,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
         if (selectionMode != null) {
             Box40(onClick = onToggleSelection) {

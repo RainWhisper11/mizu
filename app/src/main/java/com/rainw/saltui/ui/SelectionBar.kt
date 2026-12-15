@@ -38,7 +38,9 @@ fun SelectionBar(
     onDelete: (() -> Unit)?,
     onAddToPlaylist: (() -> Unit)?,
     onPlaySelected: (() -> Unit)?,
-    extras: List<SelectionExtra> = emptyList()
+    extras: List<SelectionExtra> = emptyList(),
+    // 删除键的文案：播放记录里是「移除」，不删文件
+    deleteLabel: String = "永久删除"
 ) {
     val enabled = count > 0
     val activeColor = SaltTheme.colors.text
@@ -62,7 +64,7 @@ fun SelectionBar(
             onDelete?.let { action ->
                 SelectionAction(
                     glyph = Glyph.Delete,
-                    label = "永久删除",
+                    label = deleteLabel,
                     color = if (enabled) activeColor else inactiveColor,
                     enabled = enabled,
                     onClick = action

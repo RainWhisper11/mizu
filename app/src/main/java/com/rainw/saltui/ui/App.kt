@@ -91,8 +91,11 @@ import com.rainw.saltui.data.Lyrics
 import com.rainw.saltui.data.OnlineMusic
 import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.data.MediaFolderStore
+import com.rainw.saltui.data.NeteaseAccountStore
+import com.rainw.saltui.data.NeteaseHeartbeat
 import com.rainw.saltui.data.OnlineDownloader
 import com.rainw.saltui.data.PlayerController
+import com.rainw.saltui.data.PlayHistoryStore
 import com.rainw.saltui.data.SignatureStore
 import com.rainw.saltui.data.Song
 import com.rainw.saltui.data.SongShare
@@ -106,6 +109,7 @@ import com.rainw.saltui.ui.pages.AboutPage
 import com.rainw.saltui.ui.pages.CreatePlaylistDialog
 import com.rainw.saltui.ui.pages.ConfirmDialog
 import com.rainw.saltui.ui.pages.FuriganaEditorDialog
+import com.rainw.saltui.ui.pages.HistoryPage
 import com.rainw.saltui.ui.pages.LibraryPage
 import com.rainw.saltui.ui.pages.NeteaseImportDialog
 import com.rainw.saltui.ui.pages.PlaylistDetailPage
@@ -122,6 +126,7 @@ import kotlinx.coroutines.withContext
 enum class SaltPage(val label: String, val glyph: Glyph) {
     Library("媒体库", Glyph.Note),
     Playlists("歌单", Glyph.More),
+    History("播放记录", Glyph.History),
     Settings("设置", Glyph.Chevron),
     About("关于", Glyph.Info)
 }
@@ -193,6 +198,13 @@ fun App() {
         val update = rememberUpdateManager()
         // 侧栏签名：构建号上方的一行自定义文字
         var signature by rememberSaveable { mutableStateOf(SignatureStore.get(context)) }
+        // 网易云账号 Cookie：网页登录成功后写入，目前只做登录入口
+        var neteaseCookie by rememberSaveable { mutableStateOf(NeteaseAccountStore.cookie(context)) }
+        // 心动模式续拉：用队列最后一首继续向网易云要推荐
+        DisposableEffect(player) {
+            player.heartbeatRefill = { NeteaseHeartbeat.fetch(context, player.queue.lastOrNull()) }
+            onDispose { player.heartbeatRefill = null }
+        }
 
         // 列表项「+」：把歌曲设为下一首播放并给出提示
         val playNextWithToast: (Song) -> Unit = { song ->
@@ -288,6 +300,11 @@ fun App() {
         val openedPlaylist = playlists.playlists.firstOrNull { it.id == openedPlaylistId }
         val openedPlaylistSongs = remember(openedPlaylist, library.songs) {
             openedPlaylist?.let { playlists.songsOf(it, library.songs) } ?: emptyList()
+        }
+        // 播放记录：最近 100 首，随播放实时更新
+        remember(context) { PlayHistoryStore.ensureLoaded(context) }
+        val historySongs = remember(PlayHistoryStore.entries, library.songs) {
+            PlayHistoryStore.resolve(library.songs)
         }
         // 去除重复歌曲：扫描出结果后弹出确认框
         var dedupeReport by remember { mutableStateOf<DedupeReport?>(null) }
@@ -606,11 +623,14 @@ fun App() {
 
             // 打开搜索：默认目录为空、且没有任何本地歌曲时，顺手打开「默认使用联网搜索」，
             // 因为这种情况下用户很可能不是纯本地播放器用户
+            // 歌单详情 / 播放记录里的搜索只作用于当前列表：无视这个设置，直接进本地搜索
             val openSearch: () -> Unit = {
-                if (library.folders.isEmpty() && library.localSongs.isEmpty()) {
+                val scoped = current == SaltPage.History ||
+                    (current == SaltPage.Playlists && openedPlaylist != null)
+                if (!scoped && library.folders.isEmpty() && library.localSongs.isEmpty()) {
                     OnlinePrefs.setDefaultOnlineSearch(context, true)
                 }
-                val direct = OnlinePrefs.defaultOnlineSearch(context)
+                val direct = !scoped && OnlinePrefs.defaultOnlineSearch(context)
                 searchOpenedDirectly = direct
                 searchOpen = true
                 // 从入口直接进来时没有关键词，避免沿用上一次的记忆
@@ -668,8 +688,9 @@ fun App() {
                     null
                 },
                 onSearch = openSearch,
-                // 搜索键只在歌曲列表页出现：媒体库、歌单详情；歌单列表无搜索
+                // 搜索键只在歌曲列表页出现：媒体库、歌单详情、播放记录；歌单列表无搜索
                 showSearch = current == SaltPage.Library ||
+                    current == SaltPage.History ||
                     (current == SaltPage.Playlists && openedPlaylist != null),
                 miniPlayer = {
                     // 多选操作栏固定在底栏上方；键盘弹起时整组藏掉，收起时滑入
@@ -703,6 +724,18 @@ fun App() {
                                             }
                                         )
                                     )
+                                } else if (current == SaltPage.History) {
+                                    // 播放记录多选：只能移除记录，不删文件
+                                    SelectionBar(
+                                        count = selectedKeys.size,
+                                        onDelete = {
+                                            PlayHistoryStore.remove(context, selectedKeys)
+                                            exitSelection()
+                                        },
+                                        onAddToPlaylist = null,
+                                        onPlaySelected = null,
+                                        deleteLabel = "移除"
+                                    )
                                 } else {
                                     SelectionBar(
                                         count = selectedKeys.size,
@@ -729,7 +762,9 @@ fun App() {
                 drawerController = drawer,
                 // 浮层在上面压了同款遮罩，这里把自带的关掉，避免叠成双倍
                 scrimScale = if (overlayMounted) 0f else 1f,
-                signature = signature
+                signature = signature,
+                // 内置网页登录页需要横向手势，临时关掉侧栏拖动
+                drawerGesturesEnabled = settingsSubPage != SettingsSub.Netease
             ) {
                 // 整页切换：前进时新页面从右往左滑入，返回时从左往右
                 AnimatedContent(
@@ -864,6 +899,34 @@ fun App() {
                                 )
                             }
                         }
+                        SaltPage.History -> HistoryPage(
+                            songs = historySongs,
+                            currentKey = player.current?.key,
+                            selectionMode = selectionMode,
+                            selectedKeys = selectedKeys,
+                            onToggleSelection = { song ->
+                                selectedKeys = if (song.key in selectedKeys) {
+                                    selectedKeys - song.key
+                                } else {
+                                    selectedKeys + song.key
+                                }
+                            },
+                            onEnterSelection = {
+                                selectionMode = true
+                                selectedKeys = emptySet()
+                            },
+                            onExitSelection = exitSelection,
+                            onPlay = { song -> player.play(song, historySongs) },
+                            onPlayNext = playNextWithToast,
+                            onShufflePlay = {
+                                val pool = historySongs.filter { it.key != player.current?.key }
+                                val pick = pool.randomOrNull() ?: historySongs.randomOrNull()
+                                if (pick != null) player.play(pick, historySongs)
+                            },
+                            onShowActions = { song, list ->
+                                actionTarget = SongActionTarget(song, list, null)
+                            }
+                        )
                         SaltPage.Settings -> SettingsPage(
                             isDark = isDark,
                             followSystem = followSystem,
@@ -894,6 +957,18 @@ fun App() {
                             onSignatureChange = {
                                 signature = it
                                 SignatureStore.set(context, it)
+                            },
+                            neteaseLoggedIn = neteaseCookie.contains("MUSIC_U="),
+                            onNeteaseLogin = { cookie ->
+                                NeteaseAccountStore.set(context, cookie)
+                                neteaseCookie = cookie
+                                settingsSubName = null
+                                Toast.makeText(context, "网易云已登录", Toast.LENGTH_SHORT).show()
+                            },
+                            onNeteaseLogout = {
+                                NeteaseAccountStore.clear(context)
+                                neteaseCookie = ""
+                                Toast.makeText(context, "已退出网易云账号", Toast.LENGTH_SHORT).show()
                             }
                         )
 
@@ -923,11 +998,11 @@ fun App() {
                 ) { it }
             ) {
                 SearchScreen(
-                    // 歌单详情里的搜索只作用于歌单内的歌曲
-                    songs = if (current == SaltPage.Playlists && openedPlaylist != null) {
-                        openedPlaylistSongs
-                    } else {
-                        library.songs
+                    // 歌单详情 / 播放记录里的搜索只作用于当前列表
+                    songs = when {
+                        current == SaltPage.Playlists && openedPlaylist != null -> openedPlaylistSongs
+                        current == SaltPage.History -> historySongs
+                        else -> library.songs
                     },
                     controller = player,
                     currentKey = player.current?.key,
@@ -936,10 +1011,10 @@ fun App() {
                         onlineSearchOpen = false
                     },
                     onPlay = { song ->
-                        val scope = if (current == SaltPage.Playlists && openedPlaylist != null) {
-                            openedPlaylistSongs
-                        } else {
-                            library.songs
+                        val scope = when {
+                            current == SaltPage.Playlists && openedPlaylist != null -> openedPlaylistSongs
+                            current == SaltPage.History -> historySongs
+                            else -> library.songs
                         }
                         player.play(song, scope)
                     },
@@ -958,7 +1033,14 @@ fun App() {
                     onOpenPlayer = { openPlayer(playerPage) },
                     backEnabled = !onlineSearchOpen,
                     // 直接进联网搜索时，底下的本地搜索页不抢焦点、不弹输入法
-                    autoFocus = !searchOpenedDirectly
+                    autoFocus = !searchOpenedDirectly,
+                    placeholder = when {
+                        current == SaltPage.History ->
+                            "在历史记录中的 ${historySongs.size} 首歌曲中搜索"
+                        current == SaltPage.Playlists && openedPlaylist != null ->
+                            "在歌单中的 ${openedPlaylistSongs.size} 首歌曲中搜索"
+                        else -> "搜索歌曲、艺术家、专辑"
+                    }
                 )
             }
 
@@ -1325,20 +1407,23 @@ fun App() {
 
                         ActionSource.Player -> Unit
                     }
-                    add(
-                        SongAction(Glyph.SkipNext, "设为下一首播放") {
-                            player.playNext(song)
-                            Toast.makeText(context, "已设置为下一首播放", Toast.LENGTH_SHORT).show()
-                            actionTarget = null
-                        }
-                    )
-                    add(
-                        SongAction(Glyph.ListBullet, "加入播放队列末") {
-                            player.enqueue(song)
-                            Toast.makeText(context, "已加入播放队列", Toast.LENGTH_SHORT).show()
-                            actionTarget = null
-                        }
-                    )
+                    // 底栏菜单打开的就是当前播放歌曲，自己给自己「设为下一首 / 加队列」没有意义
+                    if (target.source != ActionSource.BottomBar) {
+                        add(
+                            SongAction(Glyph.SkipNext, "设为下一首播放") {
+                                player.playNext(song)
+                                Toast.makeText(context, "已设置为下一首播放", Toast.LENGTH_SHORT).show()
+                                actionTarget = null
+                            }
+                        )
+                        add(
+                            SongAction(Glyph.ListBullet, "加入播放队列末") {
+                                player.enqueue(song)
+                                Toast.makeText(context, "已加入播放队列", Toast.LENGTH_SHORT).show()
+                                actionTarget = null
+                            }
+                        )
+                    }
                     add(
                         SongAction(Glyph.PlaylistAdd, "添加到歌单") {
                             pickerSongs = listOf(song)

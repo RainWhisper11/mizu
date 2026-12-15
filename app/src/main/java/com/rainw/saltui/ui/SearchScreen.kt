@@ -80,7 +80,9 @@ fun SearchScreen(
     // 联网搜索页盖在上面时禁用本地搜索的返回键，避免一次返回把两层页面一起关掉
     backEnabled: Boolean = true,
     // 直接进联网搜索时不为本地搜索框抢焦点
-    autoFocus: Boolean = true
+    autoFocus: Boolean = true,
+    // 搜索框空提示：媒体库/歌单/播放记录会显示各自的范围
+    placeholder: String = "搜索歌曲、艺术家、专辑"
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     val focusRequester = remember { FocusRequester() }
@@ -175,7 +177,7 @@ fun SearchScreen(
                     Box {
                         if (query.isEmpty()) {
                             Text(
-                                text = "搜索歌曲、艺术家、专辑",
+                                text = placeholder,
                                 color = SaltTheme.colors.subText,
                                 fontSize = 16.sp
                             )

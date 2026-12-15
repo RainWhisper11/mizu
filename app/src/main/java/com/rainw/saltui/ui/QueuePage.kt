@@ -12,6 +12,7 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -35,6 +36,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,19 +49,26 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.zIndex
+import android.widget.Toast
+import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
+import com.rainw.saltui.data.NeteaseAccountStore
+import com.rainw.saltui.data.NeteaseHeartbeat
 import com.rainw.saltui.data.PlayMode
 import com.rainw.saltui.data.PlayerController
 import com.rainw.saltui.data.Song
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /** 队列行高，长按拖拽时按它换算目标位置 */
@@ -86,6 +95,12 @@ fun QueuePage(
     )
     val rowHeightPx = with(LocalDensity.current) { QueueRowHeight.toPx() }
     val art = rememberAlbumArt(current, 96)
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    // 心动模式：拉取中 / 未登录提示
+    var heartbeatLoading by remember { mutableStateOf(false) }
+    var loginHint by remember { mutableStateOf(false) }
+    var showHeartbeatInfo by remember { mutableStateOf(false) }
 
     var dragIndex by remember { mutableIntStateOf(-1) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
@@ -322,7 +337,61 @@ fun QueuePage(
             }
         }
         Spacer(modifier = Modifier.height(12.dp))
-        Row(modifier = Modifier.fillMaxWidth()) {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (controller.heartbeatMode) {
+                // 心动模式中：播放顺序键让位给说明入口
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color.White.copy(alpha = 0.10f))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { showHeartbeatInfo = true }
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    GlyphIcon(
+                        glyph = Glyph.InfoCircle,
+                        color = Color.White.copy(alpha = 0.7f),
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color.White.copy(alpha = 0.10f))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { controller.cyclePlayMode() }
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    GlyphIcon(
+                        glyph = when (controller.playMode) {
+                            PlayMode.ListRepeat -> Glyph.Repeat
+                            PlayMode.RepeatOne -> Glyph.RepeatOne
+                            PlayMode.Shuffle -> Glyph.Shuffle
+                        },
+                        color = if (controller.playMode == PlayMode.ListRepeat) {
+                            Color.White.copy(alpha = 0.7f)
+                        } else {
+                            Color.White
+                        },
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = controller.playMode.label,
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = 12.sp
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.weight(1f))
+            // 心动模式：用网易云账号拿一组推荐歌曲，直接替换当前播放队列
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(20.dp))
@@ -330,32 +399,133 @@ fun QueuePage(
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
-                    ) { controller.cyclePlayMode() }
+                    ) {
+                        if (heartbeatLoading) return@clickable
+                        if (!NeteaseAccountStore.isLoggedIn(context)) {
+                            loginHint = true
+                        } else {
+                            scope.launch {
+                                heartbeatLoading = true
+                                runCatching { NeteaseHeartbeat.fetch(context, controller.current) }
+                                    .onSuccess { songs ->
+                                        controller.play(songs.first(), songs)
+                                        // 进入心动模式：队列快播完时自动续拉
+                                        controller.useHeartbeatMode(true)
+                                        Toast.makeText(context, "心动模式已开启", Toast.LENGTH_SHORT)
+                                            .show()
+                                    }
+                                    .onFailure {
+                                        Toast.makeText(
+                                            context,
+                                            it.message ?: "心动模式加载失败",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                heartbeatLoading = false
+                            }
+                        }
+                    }
                     .padding(horizontal = 14.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 GlyphIcon(
-                    glyph = when (controller.playMode) {
-                        PlayMode.ListRepeat -> Glyph.Repeat
-                        PlayMode.RepeatOne -> Glyph.RepeatOne
-                        PlayMode.Shuffle -> Glyph.Shuffle
-                    },
-                    color = if (controller.playMode == PlayMode.ListRepeat) {
-                        Color.White.copy(alpha = 0.7f)
-                    } else {
-                        Color.White
-                    },
+                    // 心动模式关闭时空心，开启后实心
+                    glyph = if (controller.heartbeatMode) Glyph.Heart else Glyph.HeartBorder,
+                    color = Color.White,
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = controller.playMode.label,
+                    text = if (heartbeatLoading) "心动模式…" else "心动模式",
                     color = Color.White.copy(alpha = 0.85f),
                     fontSize = 12.sp
                 )
             }
         }
         Spacer(modifier = Modifier.height(10.dp))
+    }
+
+    if (loginHint) {
+        Dialog(onDismissRequest = { loginHint = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(SaltTheme.colors.popup)
+                    .padding(20.dp)
+            ) {
+                Text(
+                    text = "心动模式",
+                    color = SaltTheme.colors.text,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "要先在设置里登录网易云账号哦",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 14.sp
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Text(
+                        text = "知道了",
+                        color = SaltTheme.colors.highlight,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { loginHint = false }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+        }
+    }
+
+    if (showHeartbeatInfo) {
+        Dialog(onDismissRequest = { showHeartbeatInfo = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(SaltTheme.colors.popup)
+                    .padding(20.dp)
+            ) {
+                Text(
+                    text = "心动模式",
+                    color = SaltTheme.colors.text,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "数据来源于网易云和当前登录的账号。队列到达末尾后会自动获取后续队列。" +
+                        "由于种子不同，和官方客户端内的推荐可能会有些差异。",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 14.sp
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Text(
+                        text = "知道了",
+                        color = SaltTheme.colors.highlight,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { showHeartbeatInfo = false }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -377,12 +547,7 @@ private fun QueueRow(
             .fillMaxWidth()
             .height(QueueRowHeight)
             .zIndex(if (dragging) 1f else 0f)
-            .graphicsLayer {
-                translationY = dragOffset
-                if (dragging) {
-                    shadowElevation = 12.dp.toPx()
-                }
-            }
+            .graphicsLayer { translationY = dragOffset }
             .clip(RoundedCornerShape(10.dp))
             .clickable(
                 interactionSource = interaction,

@@ -62,6 +62,7 @@ import kotlinx.coroutines.launch
 
 /** 设置页的子页面；null 表示停留在设置列表 */
 enum class SettingsSub(val title: String) {
+    Netease("网易云账号"),
     Overlay("悬浮窗歌词"),
     ProgressBar("顶部进度条"),
     LyricStyle("歌词样式"),
@@ -89,10 +90,19 @@ fun SettingsPage(
     // 重新扫描白名单目录并清理失效条目
     onRefreshLibrary: () -> Unit,
     // 调试页：去除重复歌曲（先扫描再确认）
-    onDedupeSongs: () -> Unit
+    onDedupeSongs: () -> Unit,
+    // 网易云账号：登录态与登录成功 / 退出登录回调
+    neteaseLoggedIn: Boolean,
+    onNeteaseLogin: (String) -> Unit,
+    onNeteaseLogout: () -> Unit
 ) {
     // 子页面的标题与返回键由外层顶栏承担，这里只渲染内容
     when (subPage) {
+        SettingsSub.Netease -> {
+            NeteaseLoginPage(onSuccess = onNeteaseLogin)
+            return
+        }
+
         SettingsSub.Overlay -> {
             LyricOverlayPage(
                 settings = overlaySettings,
@@ -223,6 +233,28 @@ fun SettingsPage(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 24.dp)
     ) {
+        item { SectionTitle(text = "账号") }
+        item {
+            RippleItem {
+                Item(
+                    onClick = { onOpenSubPage(SettingsSub.Netease) },
+                    text = "网易云账号",
+                    sub = if (neteaseLoggedIn) "已登录" else "未登录，点此登录",
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
+        }
+        if (neteaseLoggedIn) {
+            item {
+                RippleItem {
+                    ItemButton(
+                        onClick = onNeteaseLogout,
+                        text = "退出登录"
+                    )
+                }
+            }
+        }
+        item { ItemSpacer() }
         item { SectionTitle(text = "媒体文件夹（白名单）") }
         items(
             count = library.folders.size,

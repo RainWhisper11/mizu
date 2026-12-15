@@ -12,6 +12,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -161,24 +163,6 @@ fun PlayerOverlay(
     }
     BackHandler(enabled = queueVisible) { closeQueue() }
 
-    val nestedConnection = object : NestedScrollConnection {
-        override fun onPostScroll(
-            consumed: androidx.compose.ui.geometry.Offset,
-            available: androidx.compose.ui.geometry.Offset,
-            source: NestedScrollSource
-        ): androidx.compose.ui.geometry.Offset {
-            // 惯性滑动到顶后剩余的距离直接丢弃，否则会被当成下拉手势把播放器拽下来（还会卡在半路）。
-            // 只有手指按住时的拖动才透传给面板，这样到顶后再用手下滑依旧能收起，和其他页一致。
-            if (source == NestedScrollSource.Fling) return androidx.compose.ui.geometry.Offset.Zero
-            return if (p > 0.9f && available.y > 0.5f) {
-                onVerticalDrag(available.y)
-                androidx.compose.ui.geometry.Offset(0f, available.y)
-            } else {
-                androidx.compose.ui.geometry.Offset.Zero
-            }
-        }
-    }
-
     val cornerPx = rememberScreenCornerRadiusPx()
     val cornerDp = with(LocalDensity.current) { cornerPx.toDp() }
     // 手势只在播放页完全展开后生效（或正在拖动时保持），
@@ -244,6 +228,23 @@ fun PlayerOverlay(
                 queueSettled = false
             }
             if (dragMode == 2) queueDrag(delta) else onVerticalDrag(delta)
+        }
+
+        // 歌词页的歌词列表占满宽度，会先把竖向手势吃掉；
+        // 左右留白单独挂一层拖动：上滑开队列、下滑收起播放器（和封面页一致）
+        val lyricSideDragModifier = if (canDrag) {
+            Modifier.draggable(
+                state = verticalDragState,
+                orientation = Orientation.Vertical,
+                onDragStarted = { dragging = true },
+                onDragStopped = { velocity ->
+                    dragging = false
+                    if (dragMode == 2) queueSettle(velocity) else onDragEnd(velocity)
+                    dragMode = 0
+                }
+            )
+        } else {
+            Modifier
         }
         // 面板顶边从底栏顶端一路推到屏幕顶端：视觉上就是底栏在变高
         val grow = smoothstep(0f, 0.90f, p)
@@ -312,7 +313,6 @@ fun PlayerOverlay(
                 .then(
                     if (canDrag) {
                         Modifier
-                            .nestedScroll(nestedConnection)
                             .draggable(
                                 state = verticalDragState,
                                 orientation = Orientation.Vertical,
@@ -340,6 +340,7 @@ fun PlayerOverlay(
                 onOpenQueue = openQueue,
                 onMore = onMore,
                 onOpenLyricStyle = onOpenLyricStyle,
+                lyricDragModifier = lyricSideDragModifier,
                 modifier = Modifier.fillMaxSize()
             )
         }
