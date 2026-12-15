@@ -200,6 +200,24 @@ class PlayerController(private val context: Context) {
         start(song)
     }
 
+    /** 心动模式：保留当前播放这首，从下一首开始接推荐的队列（不打断正在播放的歌） */
+    fun replaceQueueKeepingCurrent(songs: List<Song>) {
+        val playing = current
+        if (playing == null) {
+            if (songs.isNotEmpty()) play(songs.first(), songs)
+            return
+        }
+        val rest = songs.filter { it.key != playing.key }
+        if (rest.isEmpty()) return
+        if (playMode == PlayMode.Shuffle) {
+            baseQueue = listOf(playing) + rest
+            queue = listOf(playing) + rest.shuffled()
+        } else {
+            baseQueue = null
+            queue = listOf(playing) + rest
+        }
+    }
+
     fun toggle() {
         if (player == null) return
         if (isPlaying) pause() else resume()

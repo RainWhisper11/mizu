@@ -408,7 +408,8 @@ fun QueuePage(
                                 heartbeatLoading = true
                                 runCatching { NeteaseHeartbeat.fetch(context, controller.current) }
                                     .onSuccess { songs ->
-                                        controller.play(songs.first(), songs)
+                                        // 当前这首留在队列最前，从下一首开始才是推荐
+                                        controller.replaceQueueKeepingCurrent(songs)
                                         // 进入心动模式：队列快播完时自动续拉
                                         controller.useHeartbeatMode(true)
                                         Toast.makeText(context, "心动模式已开启", Toast.LENGTH_SHORT)
