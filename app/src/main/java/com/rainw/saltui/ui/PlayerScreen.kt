@@ -54,13 +54,13 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
@@ -84,6 +84,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moriafly.salt.ui.ItemSwitcher
@@ -117,6 +118,8 @@ data class LyricStyle(
     val rubyLineSpacing: Float = 0f,
     val lineSpacing: Float = 8.5f,
     val translationGap: Float = 6.5f,
+    // 关闭译文时，日文歌词的行间距：日文行盒（含假名预留）本身更高，需要单独收一点
+    val japaneseGap: Float = 6f,
     val sidePadding: Float = 24f,
     val leadMs: Long = 550L,
     // 隐藏开关：关闭后歌词行按下不再有任何点击动画（既不显示波浪，也不恢复旧的矩形）
@@ -144,6 +147,7 @@ object LyricStyleHolder {
             rubyLineSpacing = p.getFloat("ruby_line_spacing", 0f),
             lineSpacing = p.getFloat("line_spacing", 8.5f),
             translationGap = p.getFloat("translation_gap", 6.5f),
+            japaneseGap = p.getFloat("japanese_gap", 6f),
             sidePadding = p.getFloat("side_padding", 24f),
             // 660 是旧的默认值，读到它时视为没改过，一并迁移到新的默认 550
             leadMs = p.getLong("lead_ms", 550L).let { if (it == 660L) 550L else it },
@@ -164,6 +168,7 @@ object LyricStyleHolder {
             ?.putFloat("ruby_line_spacing", next.rubyLineSpacing)
             ?.putFloat("line_spacing", next.lineSpacing)
             ?.putFloat("translation_gap", next.translationGap)
+            ?.putFloat("japanese_gap", next.japaneseGap)
             ?.putFloat("side_padding", next.sidePadding)
             ?.putLong("lead_ms", next.leadMs)
             ?.putBoolean("press_wave", next.pressWave)
@@ -190,6 +195,20 @@ private fun Modifier.spacingHeight(gapDp: Float): Modifier = layout { measurable
     val height = (placeable.height + extra).coerceAtLeast(0)
     layout(placeable.width, height) {
         placeable.place(0, 0)
+    }
+}
+
+/**
+ * 按进度收缩高度：先用不限高的约束量出自然高度，再按 progress 占位，
+ * 内容本身完整绘制（配合 clipToBounds 做平滑收起），不会因为父约束变小而反复重排。
+ */
+private fun Modifier.collapsibleHeight(progress: Float): Modifier = layout { measurable, constraints ->
+    val natural = measurable.measure(
+        constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
+    )
+    val height = (natural.height * progress.coerceIn(0f, 1f)).roundToInt()
+    layout(natural.width, height) {
+        natural.place(0, 0)
     }
 }
 
@@ -432,8 +451,14 @@ private fun LyricsPage(
     val style = LyricStyleHolder.style
     val lyrics = controller.lyrics
     val position = controller.lyricPositionMs + style.leadMs
-    // 译文开关：只影响显示，不改歌词数据
-    var showTranslation by rememberSaveable { mutableStateOf(true) }
+    // 译文开关：只影响显示，不改歌词数据；状态存在本地偏好里，退出播放器后仍然记住
+    val context = LocalContext.current
+    val displayPrefs = remember {
+        context.getSharedPreferences("lyric_display", Context.MODE_PRIVATE)
+    }
+    var showTranslation by remember {
+        mutableStateOf(displayPrefs.getBoolean("show_translation", true))
+    }
     val translationProgress by animateFloatAsState(
         targetValue = if (showTranslation) 1f else 0f,
         animationSpec = tween(
@@ -639,7 +664,12 @@ private fun LyricsPage(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable { showTranslation = !showTranslation }
+                        .clickable {
+                            showTranslation = !showTranslation
+                            displayPrefs.edit()
+                                .putBoolean("show_translation", showTranslation)
+                                .apply()
+                        }
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     GlyphIcon(
@@ -667,8 +697,8 @@ private fun LyricRow(
         animationSpec = tween(800),
         label = "lyric-emphasis"
     )
-    // 译文块（间距 + 译文）的实际高度：原文按它的一半做位移，收起/展开时视觉重心不跳
-    var translationBlockPx by remember { mutableStateOf(0) }
+    // 译文块（间距 + 译文）的高度由 translationProgress 驱动收缩；
+    // 行间距也跟着从设定值过渡到无译文行的固定值，收起后与无译文的歌曲完全一致
     val size = style.normalSize + (style.highlightSize - style.normalSize) * emphasis
     // 假名的左侧字面留白比汉字大，按字号做一点光学补偿，让原文和译文视觉左对齐
     val first = line.text.firstOrNull()
@@ -679,7 +709,22 @@ private fun LyricRow(
     // 避免每帧重新排版造成的掉帧。
     val layoutSize = style.highlightSize
     val visualScale = size / layoutSize
-    val spacing = if (line.translation.isNullOrBlank()) 11f else style.lineSpacing
+    val hasTranslation = !line.translation.isNullOrBlank()
+    // 关闭译文后的目标行间距：日文行盒（含假名预留）本身更高，用单独的「行间距（日文）」，
+    // 其余语言沿用无译文行的固定值
+    val hiddenGap = if (line.text.any {
+            it in '\u3040'..'\u30FF' || it in '\uFF66'..'\uFF9F'
+        }
+    ) {
+        style.japaneseGap
+    } else {
+        11f
+    }
+    val spacing = if (hasTranslation) {
+        hiddenGap + (style.lineSpacing - hiddenGap) * translationProgress
+    } else {
+        11f
+    }
 
     // 按下波浪：与媒体库列表一致，从触点扩散铺满整行，松手后继续扩散再淡出；不带外圈光晕
     val pressSource = remember { MutableInteractionSource() }
@@ -707,7 +752,7 @@ private fun LyricRow(
         Column(modifier = Modifier.fillMaxWidth()) {
             RubyText(
                 text = line.text,
-                hasTranslation = !line.translation.isNullOrBlank(),
+                hasTranslation = hasTranslation,
                 color = Color.White.copy(alpha = 0.3f + 0.7f * emphasis),
                 fontSizeSp = layoutSize,
                 lineHeightSp = style.normalSize * 1.42f,
@@ -722,8 +767,6 @@ private fun LyricRow(
                         scaleX = visualScale
                         scaleY = visualScale
                         transformOrigin = TransformOrigin(0f, 0f)
-                        // 译文收起时原文向下移半个译文块，位置随开关平滑过渡
-                        translationY = (1f - translationProgress) * translationBlockPx / 2f
                     }
             )
             val translation = line.translation
@@ -741,7 +784,8 @@ private fun LyricRow(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .onSizeChanged { translationBlockPx = it.height }
+                        .collapsibleHeight(translationProgress)
+                        .clipToBounds()
                         .graphicsLayer { alpha = translationProgress }
                 ) {
                     Spacer(modifier = Modifier.height(style.translationGap.dp))

@@ -69,6 +69,10 @@ fun LyricStylePage() {
         StyleSlider("行间距", style.lineSpacing, 0f, 30f, 0.5f, "dp") {
             LyricStyleHolder.update(style.copy(lineSpacing = it))
         }
+        // 仅在关闭译文时生效：日文行盒（含假名预留）更高，收起译文后要单独收紧
+        StyleSlider("行间距（日文）", style.japaneseGap, 0f, 30f, 0.5f, "dp") {
+            LyricStyleHolder.update(LyricStyleHolder.style.copy(japaneseGap = it))
+        }
         StyleSlider("译文间距", style.translationGap, 0f, 24f, 0.5f, "dp") {
             LyricStyleHolder.update(style.copy(translationGap = it))
         }
