@@ -119,6 +119,22 @@ object NeteaseApi {
         }
     }
 
+    /** 从歌单里移除歌曲（只动网络歌单，不影响本地文件） */
+    suspend fun removeTracks(context: Context, sheetId: Long, songIds: List<Long>) {
+        if (songIds.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            val json = NeteaseHeartbeat.postWeapi(
+                "/weapi/playlist/manipulate/tracks",
+                JSONObject()
+                    .put("op", "del")
+                    .put("pid", sheetId)
+                    .put("trackIds", JSONArray(songIds).toString()),
+                cookie(context)
+            )
+            checkCode(json, "移除歌曲")
+        }
+    }
+
     /** 改名 */
     suspend fun renamePlaylist(context: Context, sheetId: Long, name: String) {
         withContext(Dispatchers.IO) {

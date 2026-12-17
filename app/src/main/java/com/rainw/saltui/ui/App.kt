@@ -179,7 +179,9 @@ private data class SongActionTarget(
     val queue: List<Song>,
     val playlistId: String?,
     val searchResult: Boolean = false,
-    val source: ActionSource = ActionSource.List
+    val source: ActionSource = ActionSource.List,
+    // 从网络歌单详情打开时的歌单 id（用于「移出此歌单」）
+    val neteaseSheetId: Long? = null
 )
 
 /** 这首歌有没有会被自动标注假名的歌词行：有译文且原文含汉字 */
@@ -357,6 +359,23 @@ fun App() {
                 result
                     .onSuccess { neteaseSheetSongs = it }
                     .onFailure { neteaseSheetError = it.message ?: "读取歌单失败" }
+            }
+        }
+        // 重新读取当前打开的网络歌单（移除歌曲后刷新列表）
+        val reloadNeteaseSheet: () -> Unit = {
+            val sheet = openedNeteaseSheet
+            if (sheet != null) {
+                neteaseSheetError = null
+                neteaseSheetLoading = true
+                scope.launch {
+                    val result = runCatching {
+                        withContext(Dispatchers.IO) { NeteaseApi.sheetSongs(context, sheet.id) }
+                    }
+                    neteaseSheetLoading = false
+                    result
+                        .onSuccess { neteaseSheetSongs = it }
+                        .onFailure { neteaseSheetError = it.message ?: "读取歌单失败" }
+                }
             }
         }
         // 播放记录：最近 100 首，随播放实时更新
@@ -805,9 +824,22 @@ fun App() {
                                     val sheetId = openedPlaylist.onlineSheetId
                                     SelectionBar(
                                         count = selectedKeys.size,
-                                        onDelete = null,
+                                        // 歌单多选：把选中的歌移出歌单，不影响本地文件
+                                        onDelete = {
+                                            val keys = selectedKeys
+                                            if (keys.isNotEmpty()) {
+                                                keys.forEach { playlists.removeSong(openedPlaylist.id, it) }
+                                                Toast.makeText(
+                                                    context,
+                                                    "已移出 ${keys.size} 首",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                                exitSelection()
+                                            }
+                                        },
                                         onAddToPlaylist = { pickerSongs = selectedSongs },
                                         onPlaySelected = playSelected,
+                                        deleteLabel = "移出歌单",
                                         extras = if (sheetId != null) {
                                             listOf(
                                                 SelectionExtra(Glyph.Refresh, "同步网络歌曲") {
@@ -817,6 +849,48 @@ fun App() {
                                         } else {
                                             emptyList()
                                         }
+                                    )
+                                } else if (current == SaltPage.Playlists && openedNeteaseSheet != null) {
+                                    // 网络歌单多选：只有「移出歌单」和播放，不涉及本地文件
+                                    val neteaseSelected =
+                                        neteaseSheetSongs.filter { it.key in selectedKeys }
+                                    SelectionBar(
+                                        count = selectedKeys.size,
+                                        onDelete = {
+                                            val sheetId = openedNeteaseSheet?.id
+                                            val ids = neteaseSelected.mapNotNull {
+                                                NeteasePlaylists.wyIdOf(it)
+                                            }
+                                            if (sheetId != null && ids.isNotEmpty()) {
+                                                scope.launch {
+                                                    runCatching {
+                                                        NeteaseApi.removeTracks(context, sheetId, ids)
+                                                    }.onSuccess {
+                                                        Toast.makeText(
+                                                            context,
+                                                            "已移出 ${ids.size} 首",
+                                                            Toast.LENGTH_SHORT
+                                                        ).show()
+                                                        reloadNeteaseSheet()
+                                                        exitSelection()
+                                                    }.onFailure {
+                                                        Toast.makeText(
+                                                            context,
+                                                            "移除失败：${it.message}",
+                                                            Toast.LENGTH_LONG
+                                                        ).show()
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onAddToPlaylist = null,
+                                        onPlaySelected = {
+                                            if (neteaseSelected.isNotEmpty()) {
+                                                player.play(neteaseSelected.first(), neteaseSelected)
+                                                exitSelection()
+                                            }
+                                        },
+                                        deleteLabel = "移出歌单"
                                     )
                                 } else if (current == SaltPage.History) {
                                     // 播放记录多选：只能移除记录，不删文件
@@ -986,9 +1060,14 @@ fun App() {
                                             val pick = pool.randomOrNull() ?: songs.randomOrNull()
                                             if (pick != null) player.play(pick, songs)
                                         },
-                                        // 网络歌单是只读的：菜单里不带「从歌单移除」
+                                        // 网络歌单里同样提供「移出此歌单」
                                         onShowActions = { song, list ->
-                                            actionTarget = SongActionTarget(song, list, null)
+                                            actionTarget = SongActionTarget(
+                                                song = song,
+                                                queue = list,
+                                                playlistId = null,
+                                                neteaseSheetId = state.neteaseSheetId
+                                            )
                                         }
                                     )
                                 }
@@ -1718,7 +1797,7 @@ fun App() {
                 val online = song.onlineId != null
                 val inPlaylist = target.playlistId != null
                 val inLibrary = online && library.onlineSongs.any { it.key == song.key }
-                val removable = online && (inPlaylist || inLibrary)
+                val removable = online && !inPlaylist && inLibrary
                 val actions = buildList {
                     // 底栏 / 播放页横三点打开时不显示「立即播放」；底栏那份换成「下一曲」
                     when (target.source) {
@@ -1812,6 +1891,57 @@ fun App() {
                                         .show()
                                 }
                                 actionTarget = null
+                            }
+                        )
+                    }
+                    // 从歌单详情打开（本地或网易云）：多一个「移出此歌单」，只动歌单不动文件
+                    val neteaseSheetId = target.neteaseSheetId
+                    if (inPlaylist || neteaseSheetId != null) {
+                        add(
+                            SongAction(Glyph.Remove, "移出此歌单", destructive = true) {
+                                val playlistId = target.playlistId
+                                actionTarget = null
+                                when {
+                                    neteaseSheetId != null -> {
+                                        val trackId = NeteasePlaylists.wyIdOf(song)
+                                        if (trackId == null) {
+                                            Toast.makeText(
+                                                context,
+                                                "这首歌没有网易云 id，无法移除",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        } else {
+                                            scope.launch {
+                                                runCatching {
+                                                    NeteaseApi.removeTracks(
+                                                        context,
+                                                        neteaseSheetId,
+                                                        listOf(trackId)
+                                                    )
+                                                }.onSuccess {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "已从歌单移除",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                    reloadNeteaseSheet()
+                                                }.onFailure {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "移除失败：${it.message}",
+                                                        Toast.LENGTH_LONG
+                                                    ).show()
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    playlistId != null -> {
+                                        playlists.removeSong(playlistId, song.key)
+                                        Toast.makeText(context, "已从歌单移除", Toast.LENGTH_SHORT)
+                                            .show()
+                                    }
+                                }
                             }
                         )
                     }
