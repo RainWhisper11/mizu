@@ -66,6 +66,40 @@ class PlaylistStore(context: Context) {
         save()
     }
 
+    /** 解绑网络歌单：只断开绑定关系，已经同步进来的联网歌曲保留 */
+    fun unbindSheet(id: String) {
+        playlists = playlists.map { playlist ->
+            if (playlist.id == id && playlist.onlineSheetId != null) {
+                playlist.copy(onlineSheetId = null)
+            } else {
+                playlist
+            }
+        }
+        save()
+    }
+
+    /** 重命名歌单 */
+    fun rename(id: String, name: String) {
+        val target = name.trim()
+        if (target.isEmpty()) return
+        playlists = playlists.map { playlist ->
+            if (playlist.id == id) playlist.copy(name = target) else playlist
+        }
+        save()
+    }
+
+    /** 复制歌单：歌曲与绑定关系一起复制，名称加「副本」后缀 */
+    fun duplicate(id: String): Playlist? {
+        val source = playlists.firstOrNull { it.id == id } ?: return null
+        val copy = source.copy(
+            id = UUID.randomUUID().toString(),
+            name = "${source.name} 副本"
+        )
+        playlists = playlists + copy
+        save()
+        return copy
+    }
+
     /** 同步网络歌曲：用最新的网络歌单内容替换歌单里的联网歌曲，本地歌曲key不动 */
     fun replaceOnlineSongs(id: String, songs: List<Song>) {
         val targets = songs.filter { it.onlineId != null && it.remoteJson != null }

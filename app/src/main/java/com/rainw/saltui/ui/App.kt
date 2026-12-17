@@ -4,6 +4,7 @@ import android.app.Activity
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.webkit.CookieManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -92,7 +93,10 @@ import com.rainw.saltui.data.OnlineMusic
 import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.data.MediaFolderStore
 import com.rainw.saltui.data.NeteaseAccountStore
+import com.rainw.saltui.data.NeteaseApi
 import com.rainw.saltui.data.NeteaseHeartbeat
+import com.rainw.saltui.data.NeteasePlaylists
+import com.rainw.saltui.data.NeteaseSheet
 import com.rainw.saltui.data.OnlineDownloader
 import com.rainw.saltui.data.PlayerController
 import com.rainw.saltui.data.PlayHistoryStore
@@ -135,12 +139,39 @@ enum class SaltPage(val label: String, val glyph: Glyph) {
 private data class PageState(
     val page: SaltPage,
     val playlistId: String?,
+    val neteaseSheetId: Long?,
     val settingsSub: String?,
     val backward: Boolean
 )
 
 /** 歌曲操作菜单的来源：列表 / 底栏横三点 / 播放页横三点 */
 private enum class ActionSource { List, BottomBar, Player }
+
+/** 网易云歌单详情的居中提示：加载中 / 出错 / 空歌单 */
+@Composable
+private fun NeteaseSheetHint(text: String) {
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            color = SaltTheme.colors.subText,
+            style = SaltTheme.textStyles.sub
+        )
+    }
+}
+
+/** 加入歌单菜单里的灰色提示文字 */
+@Composable
+private fun PickerHint(text: String) {
+    Text(
+        text = text,
+        modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+        color = SaltTheme.colors.subText,
+        fontSize = 14.sp
+    )
+}
 
 /** 歌曲操作菜单：playlistId 不为空表示从歌单里打开；searchResult 表示联网搜索结果 */
 private data class SongActionTarget(
@@ -300,6 +331,33 @@ fun App() {
         val openedPlaylist = playlists.playlists.firstOrNull { it.id == openedPlaylistId }
         val openedPlaylistSongs = remember(openedPlaylist, library.songs) {
             openedPlaylist?.let { playlists.songsOf(it, library.songs) } ?: emptyList()
+        }
+        // 歌单列表顶部标签：是否停在「网易云」页，记忆在本地偏好里
+        var playlistTabNetease by remember {
+            mutableStateOf(OnlinePrefs.playlistTabNetease(context))
+        }
+        // 打开的网易云歌单（只读查看）：歌曲由接口现场拉取
+        var openedNeteaseSheet by remember { mutableStateOf<NeteaseSheet?>(null) }
+        var neteaseSheetSongs by remember { mutableStateOf<List<Song>>(emptyList()) }
+        var neteaseSheetLoading by remember { mutableStateOf(false) }
+        var neteaseSheetError by remember { mutableStateOf<String?>(null) }
+        val openNeteaseSheet: (NeteaseSheet) -> Unit = { sheet ->
+            openedPlaylistId = null
+            // 进入二级页面统一算前进：不清掉上一次返回留下的方向，动画会反着播
+            navBackward = false
+            openedNeteaseSheet = sheet
+            neteaseSheetSongs = emptyList()
+            neteaseSheetError = null
+            neteaseSheetLoading = true
+            scope.launch {
+                val result = runCatching {
+                    withContext(Dispatchers.IO) { NeteaseApi.sheetSongs(context, sheet.id) }
+                }
+                neteaseSheetLoading = false
+                result
+                    .onSuccess { neteaseSheetSongs = it }
+                    .onFailure { neteaseSheetError = it.message ?: "读取歌单失败" }
+            }
         }
         // 播放记录：最近 100 首，随播放实时更新
         remember(context) { PlayHistoryStore.ensureLoaded(context) }
@@ -613,6 +671,11 @@ fun App() {
                 navBackward = true
                 openedPlaylistId = null
             }
+            // 网易云歌单详情按返回：先回到歌单列表
+            BackHandler(enabled = current == SaltPage.Playlists && openedNeteaseSheet != null) {
+                navBackward = true
+                openedNeteaseSheet = null
+            }
             // 设置子页面按返回：先回到设置列表
             BackHandler(enabled = current == SaltPage.Settings && settingsSubPage != null) {
                 navBackward = true
@@ -665,6 +728,8 @@ fun App() {
 
             SidebarScaffold(
                 title = when {
+                    current == SaltPage.Playlists && openedNeteaseSheet != null ->
+                        openedNeteaseSheet?.name ?: ""
                     current == SaltPage.Playlists && openedPlaylist != null -> openedPlaylist.name
                     current == SaltPage.Settings && settingsSubPage != null -> settingsSubPage.title
                     else -> current.label
@@ -675,6 +740,7 @@ fun App() {
                     exitSelection()
                     navBackward = false
                     openedPlaylistId = null
+                    openedNeteaseSheet = null
                     settingsSubName = null
                     pageName = SaltPage.entries[it].name
                 },
@@ -692,6 +758,36 @@ fun App() {
                 showSearch = current == SaltPage.Library ||
                     current == SaltPage.History ||
                     (current == SaltPage.Playlists && openedPlaylist != null),
+                // 歌单列表的网易云页：顶栏右上角显示刷新键
+                onRefresh = if (current == SaltPage.Playlists &&
+                    openedPlaylist == null &&
+                    openedNeteaseSheet == null &&
+                    playlistTabNetease
+                ) {
+                    {
+                        Toast.makeText(context, "正在刷新网络歌单…", Toast.LENGTH_SHORT).show()
+                        scope.launch {
+                            NeteasePlaylists.refresh(context)
+                            // 刷新结束给个明确结果，失败时把原因带出来
+                            val failure = NeteasePlaylists.error
+                            if (failure != null) {
+                                Toast.makeText(
+                                    context,
+                                    "刷新失败：$failure",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            } else {
+                                Toast.makeText(
+                                    context,
+                                    "已刷新，共 ${NeteasePlaylists.items.size} 个歌单",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                } else {
+                    null
+                },
                 miniPlayer = {
                     // 多选操作栏固定在底栏上方；键盘弹起时整组藏掉，收起时滑入
                     ImeAwareBottomBar {
@@ -705,24 +801,22 @@ fun App() {
                                     }
                                 }
                                 if (current == SaltPage.Playlists && openedPlaylist != null) {
-                                    // 歌单多选：多一个同步 / 绑定网络歌单的入口
+                                    // 歌单多选：绑定的歌单多一个同步入口（绑定/解绑已移到歌单右侧菜单）
                                     val sheetId = openedPlaylist.onlineSheetId
                                     SelectionBar(
                                         count = selectedKeys.size,
                                         onDelete = null,
                                         onAddToPlaylist = { pickerSongs = selectedSongs },
                                         onPlaySelected = playSelected,
-                                        extras = listOf(
-                                            if (sheetId != null) {
+                                        extras = if (sheetId != null) {
+                                            listOf(
                                                 SelectionExtra(Glyph.Refresh, "同步网络歌曲") {
                                                     syncOnlineSheet(openedPlaylist.id, sheetId)
                                                 }
-                                            } else {
-                                                SelectionExtra(Glyph.Link, "绑定网络歌单") {
-                                                    bindSheetPlaylistId = openedPlaylist.id
-                                                }
-                                            }
-                                        )
+                                            )
+                                        } else {
+                                            emptyList()
+                                        }
                                     )
                                 } else if (current == SaltPage.History) {
                                     // 播放记录多选：只能移除记录，不删文件
@@ -768,15 +862,32 @@ fun App() {
             ) {
                 // 整页切换：前进时新页面从右往左滑入，返回时从左往右
                 AnimatedContent(
-                    targetState = PageState(current, openedPlaylistId, settingsSubName, navBackward),
+                    targetState = PageState(
+                        current,
+                        openedPlaylistId,
+                        openedNeteaseSheet?.id,
+                        settingsSubName,
+                        navBackward
+                    ),
                     transitionSpec = {
-                        slideInHorizontally(
-                            animationSpec = tween(
-                                durationMillis = 320,
-                                easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                        // 进出页面都做位移：前进时新页从右滑入、旧页向左让开，
+                        // 返回时反过来，避免旧页只是淡出、看起来像被直接抹掉
+                        val dir = if (targetState.backward) -1 else 1
+                        (
+                            slideInHorizontally(
+                                animationSpec = tween(
+                                    durationMillis = 320,
+                                    easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                                )
+                            ) { dir * it } + fadeIn(tween(220))
+                            ) togetherWith (
+                            slideOutHorizontally(
+                                animationSpec = tween(
+                                    durationMillis = 320,
+                                    easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                                )
+                            ) { -dir * it } + fadeOut(tween(220))
                             )
-                        ) { if (targetState.backward) -it else it } togetherWith
-                            fadeOut(tween(200))
                     },
                     label = "pageSwitch"
                 ) { state ->
@@ -839,7 +950,49 @@ fun App() {
                             val playlist = playlists.playlists.firstOrNull {
                                 it.id == state.playlistId
                             }
-                            if (playlist != null) {
+                            // 分支只认 state 里的快照：退场动画里 state 仍是旧值，
+                            // 若改读外层的当前歌单，两个槽位会同时渲染列表，动画就乱了
+                            if (state.neteaseSheetId != null) {
+                                val songs = neteaseSheetSongs
+                                when {
+                                    neteaseSheetLoading -> NeteaseSheetHint("正在读取歌单…")
+                                    neteaseSheetError != null ->
+                                        NeteaseSheetHint(neteaseSheetError ?: "读取歌单失败")
+                                    songs.isEmpty() -> NeteaseSheetHint("这个歌单里还没有歌曲")
+                                    else -> PlaylistDetailPage(
+                                        songs = songs,
+                                        sortSettings = sortSettings,
+                                        currentKey = player.current?.key,
+                                        selectionMode = selectionMode,
+                                        selectedKeys = selectedKeys,
+                                        onToggleSelection = { song ->
+                                            selectedKeys = if (song.key in selectedKeys) {
+                                                selectedKeys - song.key
+                                            } else {
+                                                selectedKeys + song.key
+                                            }
+                                        },
+                                        onEnterSelection = {
+                                            selectionMode = true
+                                            selectedKeys = emptySet()
+                                        },
+                                        onExitSelection = exitSelection,
+                                        onPlay = { song -> player.play(song, songs) },
+                                        onPlayNext = playNextWithToast,
+                                        onShufflePlay = {
+                                            val pool = songs.filter {
+                                                it.key != player.current?.key
+                                            }
+                                            val pick = pool.randomOrNull() ?: songs.randomOrNull()
+                                            if (pick != null) player.play(pick, songs)
+                                        },
+                                        // 网络歌单是只读的：菜单里不带「从歌单移除」
+                                        onShowActions = { song, list ->
+                                            actionTarget = SongActionTarget(song, list, null)
+                                        }
+                                    )
+                                }
+                            } else if (playlist != null) {
                                 val songs = playlists.songsOf(playlist, library.songs)
                                 PlaylistDetailPage(
                                     songs = songs,
@@ -895,7 +1048,21 @@ fun App() {
                                     // 从网易云导入的歌单歌曲自动加入媒体库
                                     onAddOnlineToLibrary = { songs ->
                                         songs.forEach { library.addOnlineSong(it) }
-                                    }
+                                    },
+                                    // 右侧菜单里的「绑定网络歌单」：打开外层的选择弹窗
+                                    onRequestBind = { target ->
+                                        bindSheetPlaylistId = target.id
+                                    },
+                                    // 顶部标签：本地 / 网易云
+                                    neteaseTab = playlistTabNetease,
+                                    onTabChange = { netease ->
+                                        playlistTabNetease = netease
+                                        OnlinePrefs.setPlaylistTabNetease(context, netease)
+                                        openedPlaylistId = null
+                                        openedNeteaseSheet = null
+                                    },
+                                    neteaseLoggedIn = neteaseCookie.contains("MUSIC_U="),
+                                    onOpenNeteaseSheet = openNeteaseSheet
                                 )
                             }
                         }
@@ -967,6 +1134,11 @@ fun App() {
                             },
                             onNeteaseLogout = {
                                 NeteaseAccountStore.clear(context)
+                                // 同步清掉 WebView 里残留的登录 Cookie，否则下次进登录页会立刻自动登录
+                                CookieManager.getInstance().removeAllCookies(null)
+                                CookieManager.getInstance().flush()
+                                // 网络歌单缓存也一并清掉，避免切账号后看到上一个账号的歌单
+                                NeteasePlaylists.clear(context)
                                 neteaseCookie = ""
                                 Toast.makeText(context, "已退出网易云账号", Toast.LENGTH_SHORT).show()
                             }
@@ -1142,6 +1314,16 @@ fun App() {
             val addingSongs = pickerSongs
             if (addingSongs != null) {
                 var showCreatePlaylist by remember { mutableStateOf(false) }
+                // 底栏菜单里的本地 / 网易云切换
+                var pickerNetease by remember { mutableStateOf(false) }
+                // 这批歌里能推到网易云的 id（本地 / 其它平台的歌曲没有）
+                val wyIds = addingSongs.mapNotNull { NeteasePlaylists.wyIdOf(it) }
+                val pickerLoggedIn = neteaseCookie.contains("MUSIC_U=")
+                LaunchedEffect(pickerNetease) {
+                    if (pickerNetease && pickerLoggedIn && !NeteasePlaylists.loaded) {
+                        NeteasePlaylists.refresh(context)
+                    }
+                }
                 AppBottomSheet(onDismissRequest = { pickerSongs = null }) {
                     Column(
                         modifier = Modifier
@@ -1172,6 +1354,26 @@ fun App() {
                                 indication = null
                             )
                         }
+                        // 与歌单列表一致：本地 / 网易云两个标签
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp)
+                                .padding(top = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PlatformTab(
+                                text = "本地",
+                                selected = !pickerNetease,
+                                onClick = { pickerNetease = false }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            PlatformTab(
+                                text = "网易云",
+                                selected = pickerNetease,
+                                onClick = { pickerNetease = true }
+                            )
+                        }
                         Spacer(modifier = Modifier.height(4.dp))
                         val light = SaltTheme.colors.background.luminance() > 0.5f
                         val rippleColor = if (light) RippleColorLight else RippleColorDark
@@ -1180,45 +1382,147 @@ fun App() {
                                 .weight(1f)
                                 .verticalScroll(rememberScrollState())
                         ) {
-                            if (playlists.playlists.isEmpty()) {
-                                Text(
-                                    text = "还没有歌单，点右上角「+」新建",
-                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
-                                    color = SaltTheme.colors.subText,
-                                    fontSize = 14.sp
-                                )
-                            } else {
-                                playlists.playlists.forEach { playlist ->
-                                    val songs = playlists.songsOf(playlist, library.songs)
-                                    PlaylistRow(
-                                        playlist = playlist,
-                                        count = songs.size,
-                                        // 与歌单列表一致：封面取最后加入的歌曲
-                                        coverSong = songs.lastOrNull(),
-                                        rippleColor = rippleColor,
-                                        onClick = {
-                                            // 本地歌曲存 key，联网歌曲存整条记录
-                                            playlists.addSongs(
-                                                playlist.id,
-                                                addingSongs.filter { it.onlineId == null }
-                                                    .map { it.key }
-                                            )
-                                            playlists.addOnlineSongs(
-                                                playlist.id,
-                                                addingSongs.filter { it.onlineId != null }
-                                            )
-                                            // 歌单里的歌一定在媒体库里：联网歌曲顺带补进媒体库
-                                            addingSongs.filter { it.onlineId != null }
-                                                .forEach { library.addOnlineSong(it) }
-                                            Toast.makeText(
-                                                context,
-                                                "已添加到「${playlist.name}」",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                            pickerSongs = null
-                                            exitSelection()
-                                        }
+                            if (!pickerNetease) {
+                                if (playlists.playlists.isEmpty()) {
+                                    Text(
+                                        text = "还没有歌单，点右上角「+」新建",
+                                        modifier = Modifier.padding(
+                                            horizontal = 20.dp,
+                                            vertical = 14.dp
+                                        ),
+                                        color = SaltTheme.colors.subText,
+                                        fontSize = 14.sp
                                     )
+                                } else {
+                                    playlists.playlists.forEach { playlist ->
+                                        val songs = playlists.songsOf(playlist, library.songs)
+                                        PlaylistRow(
+                                            playlist = playlist,
+                                            count = songs.size,
+                                            // 与歌单列表一致：封面取最后加入的歌曲
+                                            coverSong = songs.lastOrNull(),
+                                            rippleColor = rippleColor,
+                                            onClick = {
+                                                // 本地歌曲存 key，联网歌曲存整条记录
+                                                playlists.addSongs(
+                                                    playlist.id,
+                                                    addingSongs.filter { it.onlineId == null }
+                                                        .map { it.key }
+                                                )
+                                                playlists.addOnlineSongs(
+                                                    playlist.id,
+                                                    addingSongs.filter { it.onlineId != null }
+                                                )
+                                                // 歌单里的歌一定在媒体库里：联网歌曲顺带补进媒体库
+                                                addingSongs.filter { it.onlineId != null }
+                                                    .forEach { library.addOnlineSong(it) }
+                                                Toast.makeText(
+                                                    context,
+                                                    "已添加到「${playlist.name}」",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                                // 绑定了网络歌单时，顺手把网易云歌曲推过去
+                                                val boundSheetId = playlist.onlineSheetId
+                                                    ?.removePrefix("wy|")
+                                                    ?.toLongOrNull()
+                                                if (boundSheetId != null && wyIds.isNotEmpty()) {
+                                                    scope.launch {
+                                                        runCatching {
+                                                            withContext(Dispatchers.IO) {
+                                                                NeteaseApi.addTracks(
+                                                                    context,
+                                                                    boundSheetId,
+                                                                    wyIds
+                                                                )
+                                                            }
+                                                        }.onFailure {
+                                                            Toast.makeText(
+                                                                context,
+                                                                "同步到网易云失败：${it.message ?: "未知错误"}",
+                                                                Toast.LENGTH_LONG
+                                                            ).show()
+                                                        }
+                                                        NeteasePlaylists.refresh(context)
+                                                    }
+                                                }
+                                                pickerSongs = null
+                                                exitSelection()
+                                            }
+                                        )
+                                    }
+                                }
+                            } else {
+                                val sheets = NeteasePlaylists.items
+                                when {
+                                    !pickerLoggedIn -> PickerHint("还没登录网易云账号，去设置里登录吧")
+                                    wyIds.isEmpty() -> PickerHint("暂时不能将非网易云歌曲添加到网络歌单")
+                                    NeteasePlaylists.loading && sheets.isEmpty() ->
+                                        PickerHint("正在加载歌单…")
+                                    sheets.isEmpty() ->
+                                        PickerHint(NeteasePlaylists.error ?: "账号里还没有歌单")
+                                    else -> sheets.forEach { sheet ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable(
+                                                    interactionSource = remember {
+                                                        MutableInteractionSource()
+                                                    },
+                                                    indication = null
+                                                ) {
+                                                    scope.launch {
+                                                        val result = runCatching {
+                                                            withContext(Dispatchers.IO) {
+                                                                NeteaseApi.addTracks(
+                                                                    context,
+                                                                    sheet.id,
+                                                                    wyIds
+                                                                )
+                                                            }
+                                                        }
+                                                        result
+                                                            .onSuccess {
+                                                                Toast.makeText(
+                                                                    context,
+                                                                    if (wyIds.size == 1) {
+                                                                        "已添加至「${sheet.name}」"
+                                                                    } else {
+                                                                        "已把 ${wyIds.size} 首添加到网易云歌单「${sheet.name}」"
+                                                                    },
+                                                                    Toast.LENGTH_SHORT
+                                                                ).show()
+                                                                pickerSongs = null
+                                                                exitSelection()
+                                                            }
+                                                            .onFailure {
+                                                                Toast.makeText(
+                                                                    context,
+                                                                    "添加失败：${it.message ?: "未知错误"}",
+                                                                    Toast.LENGTH_LONG
+                                                                ).show()
+                                                            }
+                                                        NeteasePlaylists.refresh(context)
+                                                    }
+                                                }
+                                                .padding(horizontal = 20.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = sheet.name,
+                                                    fontSize = 15.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "${sheet.trackCount} 首",
+                                                    color = SaltTheme.colors.subText,
+                                                    style = SaltTheme.textStyles.sub,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1228,8 +1532,35 @@ fun App() {
                     CreatePlaylistDialog(
                         onDismiss = { showCreatePlaylist = false },
                         onCreate = { name ->
-                            playlists.create(name)
                             showCreatePlaylist = false
+                            if (pickerNetease) {
+                                // 停在网易云页时，新建键建到网易云账号里
+                                scope.launch {
+                                    val result = runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            NeteaseApi.createPlaylist(context, name.trim())
+                                        }
+                                    }
+                                    result
+                                        .onSuccess {
+                                            Toast.makeText(
+                                                context,
+                                                "已在网易云创建歌单「$name」",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                            NeteasePlaylists.refresh(context)
+                                        }
+                                        .onFailure {
+                                            Toast.makeText(
+                                                context,
+                                                "创建失败：${it.message ?: "未知错误"}",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                }
+                            } else {
+                                playlists.create(name)
+                            }
                         }
                     )
                 }

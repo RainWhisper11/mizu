@@ -1,5 +1,6 @@
 package com.rainw.saltui.ui.pages
 
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -36,6 +37,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -44,6 +46,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
+import com.rainw.saltui.data.NeteaseApi
+import com.rainw.saltui.data.NeteasePlaylists
+import com.rainw.saltui.data.NeteaseSheet
 import com.rainw.saltui.data.OnlineMusic
 import com.rainw.saltui.data.OnlineSheet
 import com.rainw.saltui.data.Playlist
@@ -54,8 +59,11 @@ import com.rainw.saltui.ui.AppOptionDialog
 import com.rainw.saltui.ui.Glyph
 import com.rainw.saltui.ui.GlyphIcon
 import com.rainw.saltui.ui.PressRipple
+import com.rainw.saltui.ui.PlatformTab
 import com.rainw.saltui.ui.RippleColorDark
 import com.rainw.saltui.ui.RippleColorLight
+import com.rainw.saltui.ui.SongAction
+import com.rainw.saltui.ui.SongActionSheet
 import com.rainw.saltui.ui.rememberAlbumArt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -72,15 +80,35 @@ fun PlaylistsPage(
     startImport: Boolean = false,
     onImportStarted: () -> Unit = {},
     // 导入网易云歌单时，把歌单里的歌曲一并加入媒体库
-    onAddOnlineToLibrary: (List<Song>) -> Unit = {}
+    onAddOnlineToLibrary: (List<Song>) -> Unit = {},
+    // 绑定网络歌单：交给外层打开选择弹窗
+    onRequestBind: (Playlist) -> Unit = {},
+    // 顶部标签是否停在「网易云」页（选项由外层记忆在本地偏好里）
+    neteaseTab: Boolean = false,
+    onTabChange: (Boolean) -> Unit = {},
+    neteaseLoggedIn: Boolean = false,
+    // 点开一个网易云歌单：交给外层拉歌曲并展示
+    onOpenNeteaseSheet: (NeteaseSheet) -> Unit = {}
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showNewMenu by remember { mutableStateOf(false) }
     var showCreate by remember { mutableStateOf(false) }
     var showImport by remember { mutableStateOf(false) }
     // 长按任意歌单进入编辑状态：右侧换成移除键
     var editMode by remember { mutableStateOf(false) }
     var pendingRemove by remember { mutableStateOf<Playlist?>(null) }
+    // 右侧横三点打开的歌单菜单 / 正在重命名的歌单
+    var actionSheetPlaylist by remember { mutableStateOf<Playlist?>(null) }
+    var renamingPlaylist by remember { mutableStateOf<Playlist?>(null) }
     val playlists = store.playlists
+
+    // 网易云页的横三点菜单 / 正在改名 / 正在删除 / 正在复制 / 正在新建
+    var neteaseMenu by remember { mutableStateOf<NeteaseSheet?>(null) }
+    var neteaseRenaming by remember { mutableStateOf<NeteaseSheet?>(null) }
+    var neteaseDeleting by remember { mutableStateOf<NeteaseSheet?>(null) }
+    var neteaseBusy by remember { mutableStateOf(false) }
+    var neteaseCreating by remember { mutableStateOf(false) }
 
     // 编辑状态下返回键先退出编辑
     BackHandler(enabled = editMode) { editMode = false }
@@ -93,75 +121,202 @@ fun PlaylistsPage(
         }
     }
 
+    // 切到网易云页时先读回上次缓存的封面，再按需拉歌单列表
+    LaunchedEffect(neteaseTab, neteaseLoggedIn) {
+        if (neteaseTab && neteaseLoggedIn) {
+            NeteasePlaylists.loadCachedCovers(context)
+            if (!NeteasePlaylists.loaded) {
+                NeteasePlaylists.refresh(context)
+            }
+        }
+    }
+
+    /** 把网易云歌单整份复制成本地歌单，并顺手绑定（之后可同步） */
+    fun copySheetToLocal(sheet: NeteaseSheet) {
+        if (neteaseBusy) return
+        neteaseBusy = true
+        scope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    OnlineMusic.entireSheet("wy|${sheet.id}", MAX_IMPORT_PAGES)
+                }
+            }
+            neteaseBusy = false
+            result.onSuccess { (title, songs) ->
+                if (songs.isEmpty()) {
+                    Toast.makeText(context, "这个歌单里没有可复制的歌曲", Toast.LENGTH_SHORT).show()
+                } else {
+                    val converted = songs.map { it.toSong() }
+                    onAddOnlineToLibrary(converted)
+                    store.createWithSongs(
+                        title ?: sheet.name,
+                        converted,
+                        "wy|${sheet.id}"
+                    )
+                    Toast.makeText(context, "已复制到本地歌单", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure {
+                Toast.makeText(
+                    context,
+                    "复制失败：${it.message ?: "未知错误"}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
+        // 顶部标签：本地 / 网易云，样式与联网搜索页的平台标签一致
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(46.dp)
-                .padding(start = 16.dp, end = 8.dp),
+                .padding(horizontal = 14.dp)
+                .padding(top = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "${playlists.size} 个歌单",
-                color = SaltTheme.colors.subText,
-                style = SaltTheme.textStyles.sub
+            PlatformTab(
+                text = "本地",
+                selected = !neteaseTab,
+                onClick = { if (neteaseTab) onTabChange(false) }
             )
-            Spacer(modifier = Modifier.weight(1f))
-            // 右上角新建键；编辑状态下换成「完成」
-            Text(
-                text = if (editMode) "完成" else "新建",
-                color = SaltTheme.colors.highlight,
-                fontSize = 14.sp,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(16.dp))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { if (editMode) editMode = false else showNewMenu = true }
-                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            Spacer(modifier = Modifier.width(8.dp))
+            PlatformTab(
+                text = "网易云",
+                selected = neteaseTab,
+                onClick = { if (!neteaseTab) onTabChange(true) }
             )
         }
 
-        if (playlists.isEmpty()) {
-            Column(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally
+        if (neteaseTab) {
+            val sheets = NeteasePlaylists.items
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+                    .padding(start = 16.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "还没有歌单( ′ 3`)",
-                    color = SaltTheme.colors.subText
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-                Text(
-                    text = "在右上角新建或导入吧~",
+                    text = "${sheets.size} 个歌单",
                     color = SaltTheme.colors.subText,
                     style = SaltTheme.textStyles.sub
                 )
+                Spacer(modifier = Modifier.weight(1f))
+                // 与本地页一致的新建键：直接在网易云账号里建歌单
+                if (neteaseLoggedIn) {
+                    Text(
+                        text = "新建",
+                        color = SaltTheme.colors.highlight,
+                        fontSize = 14.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { neteaseCreating = true }
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    )
+                }
+            }
+            when {
+                !neteaseLoggedIn -> HintBox("还没登录网易云账号，在设置 → 网易云账号里登录后即可管理网络歌单")
+                NeteasePlaylists.loading && sheets.isEmpty() -> HintBox("正在加载歌单…")
+                sheets.isEmpty() && NeteasePlaylists.error != null ->
+                    HintBox(NeteasePlaylists.error ?: "获取歌单失败")
+                sheets.isEmpty() -> HintBox("账号里还没有歌单")
+                else -> {
+                    val light = SaltTheme.colors.background.luminance() > 0.5f
+                    val rippleColor = if (light) RippleColorLight else RippleColorDark
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = 12.dp)
+                    ) {
+                        items(
+                            count = sheets.size,
+                            key = { index -> sheets[index].id }
+                        ) { index ->
+                            val sheet = sheets[index]
+                            NeteaseSheetRow(
+                                sheet = sheet,
+                                rippleColor = rippleColor,
+                                onClick = { onOpenNeteaseSheet(sheet) },
+                                onMore = { neteaseMenu = sheet }
+                            )
+                        }
+                    }
+                }
             }
         } else {
-            val light = SaltTheme.colors.background.luminance() > 0.5f
-            val rippleColor = if (light) RippleColorLight else RippleColorDark
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 12.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+                    .padding(start = 16.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                items(
-                    count = playlists.size,
-                    key = { index -> playlists[index].id }
-                ) { index ->
-                    val playlist = playlists[index]
-                    PlaylistRow(
-                        playlist = playlist,
-                        count = store.songsOf(playlist, library).size,
-                        // 封面用最后加入的那首歌的专辑封面
-                        coverSong = store.songsOf(playlist, library).lastOrNull(),
-                        rippleColor = rippleColor,
-                        editing = editMode,
-                        onClick = { if (!editMode) onOpenPlaylist(playlist) },
-                        onLongPress = { editMode = true },
-                        onRemove = { pendingRemove = playlist }
+                Text(
+                    text = "${playlists.size} 个歌单",
+                    color = SaltTheme.colors.subText,
+                    style = SaltTheme.textStyles.sub
+                )
+                Spacer(modifier = Modifier.weight(1f))
+                // 右上角新建键；编辑状态下换成「完成」
+                Text(
+                    text = if (editMode) "完成" else "新建",
+                    color = SaltTheme.colors.highlight,
+                    fontSize = 14.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { if (editMode) editMode = false else showNewMenu = true }
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                )
+            }
+
+            if (playlists.isEmpty()) {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = "还没有歌单( ′ 3`)",
+                        color = SaltTheme.colors.subText
                     )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "在右上角新建或导入吧~",
+                        color = SaltTheme.colors.subText,
+                        style = SaltTheme.textStyles.sub
+                    )
+                }
+            } else {
+                val light = SaltTheme.colors.background.luminance() > 0.5f
+                val rippleColor = if (light) RippleColorLight else RippleColorDark
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 12.dp)
+                ) {
+                    items(
+                        count = playlists.size,
+                        key = { index -> playlists[index].id }
+                    ) { index ->
+                        val playlist = playlists[index]
+                        PlaylistRow(
+                            playlist = playlist,
+                            count = store.songsOf(playlist, library).size,
+                            // 封面用最后加入的那首歌的专辑封面
+                            coverSong = store.songsOf(playlist, library).lastOrNull(),
+                            rippleColor = rippleColor,
+                            editing = editMode,
+                            onClick = { if (!editMode) onOpenPlaylist(playlist) },
+                            onLongPress = { editMode = true },
+                            onRemove = { pendingRemove = playlist },
+                            onMore = { actionSheetPlaylist = playlist }
+                        )
+                    }
                 }
             }
         }
@@ -217,6 +372,275 @@ fun PlaylistsPage(
             onDismiss = { pendingRemove = null }
         )
     }
+
+    // 歌单右侧横三点菜单：重命名 / 绑定（解绑）/ 复制 / 删除
+    actionSheetPlaylist?.let { playlist ->
+        val bound = playlist.onlineSheetId != null
+        SongActionSheet(
+            title = playlist.name,
+            actions = listOf(
+                SongAction(Glyph.Edit, "重命名") {
+                    actionSheetPlaylist = null
+                    renamingPlaylist = playlist
+                },
+                SongAction(
+                    Glyph.Link,
+                    if (bound) "解绑网络歌单" else "绑定网络歌单"
+                ) {
+                    actionSheetPlaylist = null
+                    if (bound) store.unbindSheet(playlist.id) else onRequestBind(playlist)
+                },
+                SongAction(Glyph.Copy, "复制") {
+                    actionSheetPlaylist = null
+                    store.duplicate(playlist.id)
+                },
+                SongAction(Glyph.Delete, "删除", destructive = true) {
+                    actionSheetPlaylist = null
+                    pendingRemove = playlist
+                }
+            ),
+            onDismiss = { actionSheetPlaylist = null }
+        )
+    }
+
+    renamingPlaylist?.let { playlist ->
+        TextInputDialog(
+            title = "重命名歌单",
+            hint = "歌单名称",
+            initial = playlist.name,
+            onDismiss = { renamingPlaylist = null },
+            onConfirm = { name ->
+                if (name.isNotBlank()) store.rename(playlist.id, name)
+                renamingPlaylist = null
+            }
+        )
+    }
+
+    // 网易云歌单的横三点菜单：重命名 / 复制到本地 / 删除（系统歌单只能复制）
+    neteaseMenu?.let { sheet ->
+        SongActionSheet(
+            title = sheet.name,
+            actions = buildList {
+                if (!sheet.special) {
+                    add(
+                        SongAction(Glyph.Edit, "重命名") {
+                            neteaseMenu = null
+                            neteaseRenaming = sheet
+                        }
+                    )
+                }
+                add(
+                    SongAction(Glyph.Copy, "复制到本地") {
+                        neteaseMenu = null
+                        copySheetToLocal(sheet)
+                    }
+                )
+                if (!sheet.special) {
+                    add(
+                        SongAction(Glyph.Delete, "删除", destructive = true) {
+                            neteaseMenu = null
+                            neteaseDeleting = sheet
+                        }
+                    )
+                }
+            },
+            onDismiss = { neteaseMenu = null }
+        )
+    }
+
+    neteaseRenaming?.let { sheet ->
+        TextInputDialog(
+            title = "重命名网络歌单",
+            hint = "歌单名称",
+            initial = sheet.name,
+            onDismiss = { neteaseRenaming = null },
+            onConfirm = { name ->
+                if (name.isNotBlank()) {
+                    scope.launch {
+                        val result = runCatching {
+                            NeteaseApi.renamePlaylist(context, sheet.id, name.trim())
+                        }
+                        result
+                            .onSuccess { NeteasePlaylists.refresh(context) }
+                            .onFailure {
+                                Toast.makeText(
+                                    context,
+                                    "改名失败：${it.message ?: "未知错误"}",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                    }
+                }
+                neteaseRenaming = null
+            }
+        )
+    }
+
+    neteaseDeleting?.let { sheet ->
+        ConfirmDialog(
+            title = "删除网络歌单",
+            message = "确认从网易云账号里删除「${sheet.name}」吗？歌单里的歌曲不会被删除。",
+            onConfirm = {
+                neteaseDeleting = null
+                scope.launch {
+                    val result = runCatching {
+                        NeteaseApi.deletePlaylist(context, sheet.id)
+                    }
+                    result
+                        .onSuccess { NeteasePlaylists.refresh(context) }
+                        .onFailure {
+                            Toast.makeText(
+                                context,
+                                "删除失败：${it.message ?: "未知错误"}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                }
+            },
+            onDismiss = { neteaseDeleting = null }
+        )
+    }
+
+    // 与本地「创建新歌单」同一个弹窗，只是建到网易云账号里
+    if (neteaseCreating) {
+        CreatePlaylistDialog(
+            onDismiss = { neteaseCreating = false },
+            onCreate = { name ->
+                neteaseCreating = false
+                scope.launch {
+                    val result = runCatching {
+                        NeteaseApi.createPlaylist(context, name.trim())
+                    }
+                    result
+                        .onSuccess {
+                            NeteasePlaylists.refresh(context)
+                            Toast.makeText(
+                                context,
+                                "已在网易云创建歌单「$name」",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        .onFailure {
+                            Toast.makeText(
+                                context,
+                                "创建失败：${it.message ?: "未知错误"}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                }
+            }
+        )
+    }
+}
+
+/** 居中提示文字：空账号 / 加载中 / 出错 */
+@Composable
+private fun HintBox(text: String) {
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            color = SaltTheme.colors.subText,
+            style = SaltTheme.textStyles.sub,
+            modifier = Modifier.padding(horizontal = 32.dp)
+        )
+    }
+}
+
+/** 网易云歌单行：与本地歌单行同样的高度与右侧横三点，封面取歌单里最新一首歌 */
+@Composable
+private fun NeteaseSheetRow(
+    sheet: NeteaseSheet,
+    rippleColor: Color,
+    onClick: () -> Unit,
+    onMore: () -> Unit
+) {
+    val context = LocalContext.current
+    // 封面要逐首查，等这一行真正进入组合后再懒加载
+    LaunchedEffect(sheet.id) { NeteasePlaylists.loadCover(context, sheet) }
+    val coverUrl = NeteasePlaylists.cover(sheet.id)
+    // 用封面地址伪造一个 Song 交给统一的封面加载链路（联网封面按 URL 下载）
+    val coverSong = remember(coverUrl) {
+        coverUrl?.takeIf { it.isNotBlank() }?.let { url ->
+            Song(
+                id = url.hashCode().toLong(),
+                title = "",
+                artist = "",
+                album = "",
+                durationMs = 0L,
+                artworkUrl = url
+            )
+        }
+    }
+    val art = if (coverSong != null) rememberAlbumArt(coverSong) else null
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(71.dp)
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick
+            )
+    ) {
+        PressRipple(
+            interactionSource = interaction,
+            color = rippleColor,
+            modifier = Modifier.matchParentSize()
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(71.dp)
+                .padding(start = 16.dp, end = 26.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(50.dp)
+                    .clip(RoundedCornerShape(5.dp))
+            ) {
+                AlbumArtImage(art = art, modifier = Modifier.size(50.dp))
+            }
+            Spacer(modifier = Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = sheet.name,
+                    fontSize = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = "${sheet.trackCount} 首",
+                    color = SaltTheme.colors.subText,
+                    style = SaltTheme.textStyles.sub,
+                    maxLines = 1
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onMore
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                GlyphIcon(
+                    glyph = Glyph.More,
+                    color = SaltTheme.colors.subText,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
 }
 
 /** 与媒体库歌曲项相同的行样式：标题位置为歌单名，副标题为歌曲数量 */
@@ -229,7 +653,8 @@ internal fun PlaylistRow(
     editing: Boolean = false,
     onClick: () -> Unit,
     onLongPress: () -> Unit = {},
-    onRemove: () -> Unit = {}
+    onRemove: () -> Unit = {},
+    onMore: () -> Unit = {}
 ) {
     val interaction = remember { MutableInteractionSource() }
     val art = coverSong?.let { rememberAlbumArt(it) }
@@ -303,11 +728,24 @@ internal fun PlaylistRow(
                     )
                 }
             } else {
-                GlyphIcon(
-                    glyph = Glyph.Chevron,
-                    color = SaltTheme.colors.subText,
-                    modifier = Modifier.size(18.dp)
-                )
+                // 与媒体库竖列表一致：28dp 圆形点击区的横三点
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onMore
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    GlyphIcon(
+                        glyph = Glyph.More,
+                        color = SaltTheme.colors.subText,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
     }

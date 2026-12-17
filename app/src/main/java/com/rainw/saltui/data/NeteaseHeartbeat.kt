@@ -110,7 +110,7 @@ object NeteaseHeartbeat {
     }
 
     /** 账号 id：登录态下用 nuser 接口拿 */
-    private fun accountId(cookie: String): Long {
+    internal fun accountId(cookie: String): Long {
         val json = postWeapi("/weapi/nuser/account/get", JSONObject(), cookie)
         json.optJSONObject("account")?.optLong("id", 0L)?.takeIf { it > 0 }?.let { return it }
         json.optJSONObject("profile")?.optLong("userId", 0L)?.takeIf { it > 0 }?.let { return it }
@@ -150,7 +150,7 @@ object NeteaseHeartbeat {
     }
 
     /** 接口歌曲结构 → 音源插件的 OnlineSong，保证取链 / 取词走原有链路 */
-    private fun toSong(item: JSONObject): Song? {
+    internal fun toSong(item: JSONObject): Song? {
         // 心动模式把歌曲包在 songInfo / song / track 这类字段里，先拆一层
         val info = unwrapSong(item)
         val id = sequenceOf(
@@ -226,7 +226,7 @@ object NeteaseHeartbeat {
         ).toSong()
     }
 
-    private fun getApi(path: String, cookie: String): JSONObject =
+    internal fun getApi(path: String, cookie: String): JSONObject =
         request("https://music.163.com$path", "GET", null, cookie)
 
     /** 心动模式可能把歌曲包一层：songInfo / song / track 之类 */
@@ -248,7 +248,7 @@ object NeteaseHeartbeat {
         return ""
     }
 
-    private fun postWeapi(path: String, params: JSONObject, cookie: String): JSONObject {
+    internal fun postWeapi(path: String, params: JSONObject, cookie: String): JSONObject {
         val secret = randomKey()
         val first = aesEncrypt(params.toString(), PRESET_KEY)
         val encrypted = aesEncrypt(first, secret)

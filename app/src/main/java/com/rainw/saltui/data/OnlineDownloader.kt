@@ -1,4 +1,4 @@
-﻿package com.rainw.saltui.data
+package com.rainw.saltui.data
 
 import android.Manifest
 import android.app.Notification

@@ -95,6 +95,8 @@ fun SidebarScaffold(
     onSearch: () -> Unit = {},
     // 仅在歌曲列表页显示搜索键（媒体库 / 歌单详情）
     showSearch: Boolean = true,
+    // 顶栏右上角的刷新键（歌单列表的网易云页用）
+    onRefresh: (() -> Unit)? = null,
     // 子页面：顶栏左侧显示返回键而不是菜单键
     onBack: (() -> Unit)? = null,
     miniPlayer: @Composable () -> Unit,
@@ -132,7 +134,8 @@ fun SidebarScaffold(
                         onMenu = null,
                         onBack = onBack,
                         onSearch = onSearch,
-                        showSearch = showSearch
+                        showSearch = showSearch,
+                        onRefresh = onRefresh
                     )
                     Box(modifier = Modifier.weight(1f).clipToBounds()) { content() }
                     miniPlayer()
@@ -259,7 +262,8 @@ fun SidebarScaffold(
                         onMenu = open,
                         onBack = onBack,
                         onSearch = onSearch,
-                        showSearch = showSearch
+                        showSearch = showSearch,
+                        onRefresh = onRefresh
                     )
                     Box(modifier = Modifier.weight(1f).clipToBounds()) { content() }
                     miniPlayer()
@@ -292,7 +296,8 @@ private fun TopBar(
     onMenu: (() -> Unit)?,
     onBack: (() -> Unit)?,
     onSearch: () -> Unit,
-    showSearch: Boolean
+    showSearch: Boolean,
+    onRefresh: (() -> Unit)? = null
 ) {
     Row(
         modifier = Modifier
@@ -318,6 +323,9 @@ private fun TopBar(
         )
         if (showSearch) {
             GlyphButton(glyph = Glyph.Search, onClick = onSearch, indication = null)
+        }
+        if (onRefresh != null) {
+            GlyphButton(glyph = Glyph.Refresh, onClick = onRefresh, indication = null)
         }
     }
 }
@@ -402,7 +410,7 @@ private fun SidebarPanel(
                 Spacer(modifier = Modifier.height(6.dp))
             }
             Text(
-                text = "phase 2 · build 0.3",
+                text = "歌单页现在直达网易云了。可以直接往里加歌。",
                 color = SaltTheme.colors.subText,
                 style = SaltTheme.textStyles.sub
             )

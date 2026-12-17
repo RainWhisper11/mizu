@@ -9,7 +9,9 @@ import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.FileDownload
@@ -55,7 +57,7 @@ enum class Glyph {
     SkipPrev, SkipNext, Repeat, Timer, Wave, ListBullet, Broadcast, Down, Translate,
     Back, Close, MoreVert, Plus, Shuffle, Sort, Checklist, Delete, PlaylistAdd, Remove, Check,
     RepeatOne, Download, LibraryAdd, Share, Refresh, Link, Info, InfoCircle, History,
-    Heart, HeartBorder
+    Heart, HeartBorder, Edit, Copy
 }
 
 private fun Glyph.vector(): ImageVector = when (this) {
@@ -97,6 +99,8 @@ private fun Glyph.vector(): ImageVector = when (this) {
     Glyph.History -> Icons.Rounded.History
     Glyph.Heart -> Icons.Rounded.Favorite
     Glyph.HeartBorder -> Icons.Rounded.FavoriteBorder
+    Glyph.Edit -> Icons.Rounded.Edit
+    Glyph.Copy -> Icons.Rounded.ContentCopy
 }
 
 /** 不带圆圈的 i：一个点加一根竖线，和侧栏其它线条图标更统一 */

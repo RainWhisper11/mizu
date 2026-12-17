@@ -1,4 +1,4 @@
-﻿package com.rainw.saltui.ui
+package com.rainw.saltui.ui
 
 import android.content.Context
 import android.os.Build

@@ -1,0 +1,260 @@
+package com.rainw.saltui.data
+
+import android.content.Context
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+
+/** 网易云账号里的一个歌单 */
+data class NeteaseSheet(
+    val id: Long,
+    val name: String,
+    val trackCount: Int,
+    /** 「我喜欢的音乐」这类系统歌单，不允许改名 / 删除 */
+    val special: Boolean
+)
+
+/**
+ * 网易云歌单的读写接口（weapi）。
+ * 只在用户主动操作时调用，频率很低；写失败最多是当次不生效或短暂限流，不影响账号。
+ */
+object NeteaseApi {
+
+    private fun cookie(context: Context): String {
+        val cookie = NeteaseAccountStore.cookie(context)
+        if (!cookie.contains("MUSIC_U=")) throw IOException("还没登录网易云账号")
+        return cookie
+    }
+
+    /** 统一处理 code：200 正常，301 / -462 是登录失效，502 是操作太频繁 */
+    private fun checkCode(json: JSONObject, what: String) {
+        when (val code = json.optInt("code", 0)) {
+            200 -> Unit
+            301, -462 -> throw IOException("网易云登录状态已失效，请重新登录")
+            502 -> throw IOException("操作太频繁，稍后再试")
+            else -> throw IOException("${what}失败（code=$code）")
+        }
+    }
+
+    /** 当前账号的歌单列表（含「我喜欢的音乐」） */
+    suspend fun myPlaylists(context: Context): List<NeteaseSheet> = withContext(Dispatchers.IO) {
+        val cookie = cookie(context)
+        val uid = NeteaseHeartbeat.accountId(cookie)
+        val json = NeteaseHeartbeat.getApi(
+            "/api/user/playlist?uid=$uid&limit=1000&offset=0",
+            cookie
+        )
+        val list = json.optJSONArray("playlist") ?: JSONArray()
+        buildList {
+            for (i in 0 until list.length()) {
+                val item = list.optJSONObject(i) ?: continue
+                val id = item.optLong("id", 0L)
+                if (id <= 0L) continue
+                add(
+                    NeteaseSheet(
+                        id = id,
+                        name = item.optString("name").ifBlank { "未命名歌单" },
+                        trackCount = item.optInt("trackCount", 0),
+                        special = item.optInt("specialType", 0) != 0
+                    )
+                )
+            }
+        }
+    }
+
+    /** 歌单里的歌曲（最多取前 1000 首） */
+    suspend fun sheetSongs(context: Context, sheetId: Long): List<Song> =
+        withContext(Dispatchers.IO) {
+            val cookie = cookie(context)
+            val json = runCatching {
+                NeteaseHeartbeat.getApi("/api/v6/playlist/detail?id=$sheetId&n=1000&s=0", cookie)
+            }.getOrElse {
+                NeteaseHeartbeat.getApi("/api/playlist/detail?id=$sheetId", cookie)
+            }
+            val playlist = json.optJSONObject("playlist") ?: throw IOException("读取歌单失败")
+            val tracks = playlist.optJSONArray("tracks") ?: JSONArray()
+            buildList {
+                for (i in 0 until tracks.length()) {
+                    tracks.optJSONObject(i)?.let { item ->
+                        NeteaseHeartbeat.toSong(item)?.let { add(it) }
+                    }
+                }
+            }
+        }
+
+    /** 新建歌单，返回新歌单 id */
+    suspend fun createPlaylist(context: Context, name: String): Long =
+        withContext(Dispatchers.IO) {
+            val json = NeteaseHeartbeat.postWeapi(
+                "/weapi/playlist/create",
+                JSONObject().put("name", name),
+                cookie(context)
+            )
+            checkCode(json, "新建歌单")
+            json.optLong("id", 0L).takeIf { it > 0L } ?: throw IOException("新建歌单失败")
+        }
+
+    /** 批量加歌：只接受网易云来源的歌曲 id */
+    suspend fun addTracks(context: Context, sheetId: Long, songIds: List<Long>) {
+        if (songIds.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            val json = NeteaseHeartbeat.postWeapi(
+                "/weapi/playlist/manipulate/tracks",
+                JSONObject()
+                    .put("op", "add")
+                    .put("pid", sheetId)
+                    .put("trackIds", JSONArray(songIds).toString())
+                    .put("imme", "true"),
+                cookie(context)
+            )
+            checkCode(json, "添加歌曲")
+        }
+    }
+
+    /** 改名 */
+    suspend fun renamePlaylist(context: Context, sheetId: Long, name: String) {
+        withContext(Dispatchers.IO) {
+            val json = NeteaseHeartbeat.postWeapi(
+                "/weapi/playlist/update",
+                JSONObject()
+                    .put("id", sheetId)
+                    .put("name", name)
+                    .put("desc", "")
+                    .put("tags", ""),
+                cookie(context)
+            )
+            checkCode(json, "重命名歌单")
+        }
+    }
+
+    /** 删除歌单（歌单里的歌不会从账号里消失） */
+    suspend fun deletePlaylist(context: Context, sheetId: Long) {
+        withContext(Dispatchers.IO) {
+            val json = NeteaseHeartbeat.postWeapi(
+                "/weapi/playlist/remove",
+                JSONObject().put("ids", "[$sheetId]"),
+                cookie(context)
+            )
+            checkCode(json, "删除歌单")
+        }
+    }
+}
+
+/**
+ * 「我的网易云歌单」缓存：歌单页、加入歌单菜单与顶栏刷新键共用同一份数据。
+ */
+object NeteasePlaylists {
+
+    var items by mutableStateOf<List<NeteaseSheet>>(emptyList())
+        private set
+    var loading by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+    /** 至少成功拉取过一次（失败后切页不必反复自动重试） */
+    var loaded by mutableStateOf(false)
+        private set
+
+    // 歌单封面：用歌单里最新一首歌的专辑封面，按歌单缓存，刷新列表时清空。
+    // 地址落盘保存，冷启动不用为每个歌单重拉一遍歌曲列表。
+    private val covers = mutableStateMapOf<Long, String?>()
+    // 封面要逐个拉取，串行化避免一次点开就并发几十个请求
+    private val coverMutex = Mutex()
+    private var coverPrefs: android.content.SharedPreferences? = null
+    private var coversLoaded = false
+
+    private fun prefs(context: Context): android.content.SharedPreferences =
+        coverPrefs ?: context.applicationContext
+            .getSharedPreferences(COVER_PREFS, Context.MODE_PRIVATE)
+            .also { coverPrefs = it }
+
+    /** 启动后第一次进网易云页时调用：把上次存的封面地址读回内存 */
+    fun loadCachedCovers(context: Context) {
+        if (coversLoaded) return
+        coversLoaded = true
+        val raw = prefs(context).getString(KEY_COVERS, null) ?: return
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        json.keys().forEach { key ->
+            val id = key.toLongOrNull() ?: return@forEach
+            covers[id] = json.optString(key).takeIf { it.isNotBlank() }
+        }
+    }
+
+    private fun putCover(context: Context, sheetId: Long, url: String?) {
+        covers[sheetId] = url
+        val p = prefs(context)
+        val json = runCatching { JSONObject(p.getString(KEY_COVERS, null) ?: "{}") }
+            .getOrDefault(JSONObject())
+        if (url.isNullOrBlank()) {
+            json.remove(sheetId.toString())
+        } else {
+            json.put(sheetId.toString(), url)
+        }
+        p.edit().putString(KEY_COVERS, json.toString()).apply()
+    }
+
+    private fun clearCovers(context: Context) {
+        covers.clear()
+        prefs(context).edit().remove(KEY_COVERS).apply()
+    }
+
+    fun cover(sheetId: Long): String? = covers[sheetId]
+
+    suspend fun loadCover(context: Context, sheet: NeteaseSheet) {
+        if (covers.containsKey(sheet.id)) return
+        coverMutex.withLock {
+            if (covers.containsKey(sheet.id)) return
+            val url = runCatching {
+                val songs = NeteaseApi.sheetSongs(context.applicationContext, sheet.id)
+                // 我喜欢的音乐按收藏时间倒序（最新在最前），自建歌单按添加顺序（最新在最后）
+                if (sheet.special) songs.firstOrNull()?.artworkUrl else songs.lastOrNull()?.artworkUrl
+            }.getOrNull()
+            putCover(context, sheet.id, url)
+        }
+    }
+
+    suspend fun refresh(context: Context) {
+        if (loading) return
+        loading = true
+        error = null
+        val result = runCatching {
+            NeteaseApi.myPlaylists(context.applicationContext)
+        }
+        loading = false
+        loaded = true
+        result
+            .onSuccess {
+                items = it
+                // 最新一首歌可能变了，封面重新取
+                clearCovers(context)
+            }
+            .onFailure { error = it.message ?: "获取歌单失败" }
+    }
+
+    /** 退出登录时清空，避免下一个账号看到上一个账号的歌单与封面 */
+    fun clear(context: Context) {
+        items = emptyList()
+        loaded = false
+        error = null
+        loading = false
+        coversLoaded = false
+        clearCovers(context)
+    }
+
+    /** 网易云歌曲的 id（本地 / 其它平台的歌曲没有） */
+    fun wyIdOf(song: Song): Long? = song.onlineId
+        ?.takeIf { it.startsWith("wy|") }
+        ?.substringAfter('|')
+        ?.toLongOrNull()
+
+    private const val COVER_PREFS = "netease_playlist_covers"
+    private const val KEY_COVERS = "covers"
+}

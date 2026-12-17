@@ -1,4 +1,4 @@
-﻿package com.rainw.saltui.ui.pages
+package com.rainw.saltui.ui.pages
 
 import android.Manifest
 import android.content.pm.PackageManager

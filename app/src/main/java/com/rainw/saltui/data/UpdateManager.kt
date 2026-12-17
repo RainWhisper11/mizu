@@ -300,7 +300,7 @@ class UpdateManager(private val context: Context) {
         const val KEY_AUTO_CHECK = "auto_check"
         const val UPDATE_DIR = "update"
         const val API_URL =
-            "https://gitee.com/api/v5/repos/rainwhisper11/wyplayer/releases?page=1&per_page=20&direction=desc"
+            "https://gitee.com/api/v5/repos/rainwhisper11/mizu/releases?page=1&per_page=20&direction=desc"
     }
 }
 

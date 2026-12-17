@@ -52,6 +52,17 @@ fun AboutPage() {
         item {
             PressRippleArea {
                 Item(
+                    onClick = { showArtDialog = true },
+                    text = "原画",
+                    sub = "WY & lcl",
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
+        }
+        item { ItemSpacer() }
+        item {
+            PressRippleArea {
+                Item(
                     onClick = { open("https://github.com/Moriafly/SaltPlayerSource") },
                     text = "抄袭目标",
                     sub = "Salt Player",
@@ -85,9 +96,9 @@ fun AboutPage() {
         item {
             PressRippleArea {
                 Item(
-                    onClick = { open("https://gitee.com/rainwhisper11/wyplayer") },
+                    onClick = { open("https://gitee.com/rainwhisper11/mizu") },
                     text = "Gitee",
-                    sub = "方便国内更新就不用 Github 了",
+                    sub = "https://gitee.com/rainwhisper11/mizu",
                     arrowType = ItemArrowType.Arrow
                 )
             }
@@ -96,9 +107,9 @@ fun AboutPage() {
         item {
             PressRippleArea {
                 Item(
-                    onClick = { showArtDialog = true },
-                    text = "原画",
-                    sub = "WY & lcl",
+                    onClick = { open("https://github.com/RainWhisper11/mizu") },
+                    text = "GitHub",
+                    sub = "https://github.com/RainWhisper11/mizu",
                     arrowType = ItemArrowType.Arrow
                 )
             }

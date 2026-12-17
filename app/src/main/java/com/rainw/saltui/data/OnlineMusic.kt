@@ -432,4 +432,18 @@ object OnlinePrefs {
             .putBoolean(KEY_DEFAULT_ONLINE_SEARCH, enabled)
             .apply()
     }
+
+    private const val KEY_PLAYLIST_TAB = "playlist_tab_wy"
+
+    /** 歌单页顶部的标签是否停在「网易云」页，退出后仍然记住 */
+    fun playlistTabNetease(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PLAYLIST_TAB, false)
+
+    fun setPlaylistTabNetease(context: Context, netease: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_PLAYLIST_TAB, netease)
+            .apply()
+    }
 }

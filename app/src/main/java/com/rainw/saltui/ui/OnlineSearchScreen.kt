@@ -433,9 +433,9 @@ fun OnlineSearchScreen(
     }
 }
 
-/** 平台标签：选中时用高亮色调的圆角底 */
+/** 平台标签：选中时用高亮色调的圆角底（歌单页的本地 / 网易云标签也复用） */
 @Composable
-private fun PlatformTab(
+internal fun PlatformTab(
     text: String,
     selected: Boolean,
     onClick: () -> Unit

@@ -16,6 +16,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -53,6 +54,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -116,7 +118,7 @@ data class LyricStyle(
     val lineSpacing: Float = 8.5f,
     val translationGap: Float = 6.5f,
     val sidePadding: Float = 24f,
-    val leadMs: Long = 660L,
+    val leadMs: Long = 550L,
     // 隐藏开关：关闭后歌词行按下不再有任何点击动画（既不显示波浪，也不恢复旧的矩形）
     val pressWave: Boolean = false
 )
@@ -143,7 +145,8 @@ object LyricStyleHolder {
             lineSpacing = p.getFloat("line_spacing", 8.5f),
             translationGap = p.getFloat("translation_gap", 6.5f),
             sidePadding = p.getFloat("side_padding", 24f),
-            leadMs = p.getLong("lead_ms", 660L),
+            // 660 是旧的默认值，读到它时视为没改过，一并迁移到新的默认 550
+            leadMs = p.getLong("lead_ms", 550L).let { if (it == 660L) 550L else it },
             pressWave = p.getBoolean("press_wave", false)
         )
     }
@@ -429,6 +432,16 @@ private fun LyricsPage(
     val style = LyricStyleHolder.style
     val lyrics = controller.lyrics
     val position = controller.lyricPositionMs + style.leadMs
+    // 译文开关：只影响显示，不改歌词数据
+    var showTranslation by rememberSaveable { mutableStateOf(true) }
+    val translationProgress by animateFloatAsState(
+        targetValue = if (showTranslation) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = 360,
+            easing = CubicBezierEasing(0.33f, 0f, 0.15f, 1f)
+        ),
+        label = "lyric-translation"
+    )
     val listState = rememberLazyListState()
     var anchorPx by remember { mutableStateOf(0) }
     var viewportPx by remember { mutableStateOf(0) }
@@ -553,6 +566,7 @@ private fun LyricsPage(
                                 line = line,
                                 selected = index == currentIndex,
                                 style = style,
+                                translationProgress = translationProgress,
                                 onClick = {
                                     if (lyrics.synced && line.timeMs >= 0) {
                                         controller.seekTo(line.timeMs)
@@ -621,11 +635,19 @@ private fun LyricsPage(
                     )
                 }
                 Spacer(modifier = Modifier.width(10.dp))
-                GlyphIcon(
-                    glyph = Glyph.Translate,
-                    color = Color.White.copy(alpha = 0.55f),
-                    modifier = Modifier.size(18.dp)
-                )
+                // 译文开关：按下切换，图标亮度跟着状态变化
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { showTranslation = !showTranslation }
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    GlyphIcon(
+                        glyph = Glyph.Translate,
+                        color = Color.White.copy(alpha = if (showTranslation) 0.55f else 0.28f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         }
     }
@@ -636,6 +658,8 @@ private fun LyricRow(
     line: LyricLine,
     selected: Boolean,
     style: LyricStyle,
+    // 译文显示进度：0 收起、1 展开（由歌词页顶部的译文开关驱动）
+    translationProgress: Float = 1f,
     onClick: () -> Unit
 ) {
     val emphasis by animateFloatAsState(
@@ -643,6 +667,8 @@ private fun LyricRow(
         animationSpec = tween(800),
         label = "lyric-emphasis"
     )
+    // 译文块（间距 + 译文）的实际高度：原文按它的一半做位移，收起/展开时视觉重心不跳
+    var translationBlockPx by remember { mutableStateOf(0) }
     val size = style.normalSize + (style.highlightSize - style.normalSize) * emphasis
     // 假名的左侧字面留白比汉字大，按字号做一点光学补偿，让原文和译文视觉左对齐
     val first = line.text.firstOrNull()
@@ -655,103 +681,79 @@ private fun LyricRow(
     val visualScale = size / layoutSize
     val spacing = if (line.translation.isNullOrBlank()) 11f else style.lineSpacing
 
-    // 按下时的波浪：淡透明白色圆角矩形，高度随歌词行高变化，宽度固定为整行
-    val pressing = remember { mutableStateOf(false) }
-    val pressCenter = remember { mutableStateOf(Offset.Zero) }
-    val wave = remember { Animatable(0f) }
-    val waveScope = rememberCoroutineScope()
-    val waveAlpha by animateFloatAsState(
-        targetValue = if (pressing.value && style.pressWave) 1f else 0f,
-        animationSpec = tween(if (pressing.value) 80 else 220),
-        label = "lyric-press-alpha"
-    )
+    // 按下波浪：与媒体库列表一致，从触点扩散铺满整行，松手后继续扩散再淡出；不带外圈光晕
+    val pressSource = remember { MutableInteractionSource() }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = spacing.dp)
             .clip(RoundedCornerShape(10.dp))
-            .drawBehind {
-                val a = waveAlpha
-                if (a <= 0.01f) return@drawBehind
-                drawRect(Color.White.copy(alpha = 0.10f * a))
-                // 半径取宽高之和，必定覆盖整块，波浪从触点扩散到全部铺满
-                // 外层的 size 是字号局部变量，这里必须显式取 DrawScope 的尺寸
-                val maxRadius = this.size.width + this.size.height
-                drawCircle(
-                    color = Color.White.copy(alpha = 0.16f * a),
-                    radius = maxRadius * wave.value,
-                    center = pressCenter.value
-                )
-            }
-            .pointerInput(style.pressWave) {
-                if (!style.pressWave) {
-                    // 关闭后彻底没有任何点击反馈
-                    detectTapGestures(onTap = { onClick() })
-                    return@pointerInput
-                }
-                detectTapGestures(
-                    onPress = { offset ->
-                        pressCenter.value = offset
-                        pressing.value = true
-                        val spread = waveScope.launch {
-                            wave.snapTo(0f)
-                            wave.animateTo(
-                                targetValue = 1f,
-                                animationSpec = tween(320, easing = LinearOutSlowInEasing)
-                            )
-                        }
-                        try {
-                            tryAwaitRelease()
-                        } finally {
-                            spread.cancel()
-                            pressing.value = false
-                        }
-                    },
-                    onTap = { onClick() },
-                    onLongPress = { }
-                )
-            }
-    ) {
-        RubyText(
-            text = line.text,
-            hasTranslation = !line.translation.isNullOrBlank(),
-            color = Color.White.copy(alpha = 0.3f + 0.7f * emphasis),
-            fontSizeSp = layoutSize,
-            lineHeightSp = style.normalSize * 1.42f,
-            rubySizeSp = style.rubySize,
-            rubyGapDp = style.rubyGap,
-            rubyGapWrapDp = style.rubyGapWrap,
-            rubyLineSpacingDp = style.rubyLineSpacing,
-            modifier = Modifier
-                .fillMaxWidth()
-                .offset(x = (-opticalShift).dp)
-                .graphicsLayer {
-                    scaleX = visualScale
-                    scaleY = visualScale
-                    transformOrigin = TransformOrigin(0f, 0f)
-                }
-        )
-        val translation = line.translation
-        if (!translation.isNullOrBlank()) {
-            // 未高亮时原文变小，同样的间距看起来偏宽；用绘制偏移收紧（不影响布局高度，滚动不跳）。
-            // 英文原文下方无汉字那种留白，反而显得偏窄，单独下移一点。
-            val head = line.text.trimStart().firstOrNull()
-            val latinLead = head != null && head.isLetter() && head.code < 0x3000
-            val translationShift = if (latinLead) {
-                // 英文原文：非高亮时间距收到 0，再补 1dp
-                (style.translationGap * (1f - emphasis) - 1f).coerceAtLeast(0f)
-            } else {
-                style.translationGap * 0.33f * (1f - emphasis)
-            }
-            Spacer(modifier = Modifier.height(style.translationGap.dp))
-            Text(
-                text = translation,
-                color = Color.White.copy(alpha = 0.22f + 0.4f * emphasis),
-                fontSize = style.translationSize.sp,
-                lineHeight = (style.translationSize * 1.4f).sp,
-                modifier = Modifier.offset(y = (-translationShift).dp)
+            .combinedClickable(
+                interactionSource = pressSource,
+                indication = null,
+                onClick = onClick,
+                onLongClick = { }
             )
+    ) {
+        if (style.pressWave) {
+            PressRipple(
+                interactionSource = pressSource,
+                color = Color.White.copy(alpha = 0.14f),
+                haloColor = Color.Transparent,
+                modifier = Modifier.matchParentSize()
+            )
+        }
+        Column(modifier = Modifier.fillMaxWidth()) {
+            RubyText(
+                text = line.text,
+                hasTranslation = !line.translation.isNullOrBlank(),
+                color = Color.White.copy(alpha = 0.3f + 0.7f * emphasis),
+                fontSizeSp = layoutSize,
+                lineHeightSp = style.normalSize * 1.42f,
+                rubySizeSp = style.rubySize,
+                rubyGapDp = style.rubyGap,
+                rubyGapWrapDp = style.rubyGapWrap,
+                rubyLineSpacingDp = style.rubyLineSpacing,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .offset(x = (-opticalShift).dp)
+                    .graphicsLayer {
+                        scaleX = visualScale
+                        scaleY = visualScale
+                        transformOrigin = TransformOrigin(0f, 0f)
+                        // 译文收起时原文向下移半个译文块，位置随开关平滑过渡
+                        translationY = (1f - translationProgress) * translationBlockPx / 2f
+                    }
+            )
+            val translation = line.translation
+            if (!translation.isNullOrBlank()) {
+                // 未高亮时原文变小，同样的间距看起来偏宽；用绘制偏移收紧（不影响布局高度，滚动不跳）。
+                // 英文原文下方无汉字那种留白，反而显得偏窄，单独下移一点。
+                val head = line.text.trimStart().firstOrNull()
+                val latinLead = head != null && head.isLetter() && head.code < 0x3000
+                val translationShift = if (latinLead) {
+                    // 英文原文：非高亮时间距收到 0，再补 1dp
+                    (style.translationGap * (1f - emphasis) - 1f).coerceAtLeast(0f)
+                } else {
+                    style.translationGap * 0.33f * (1f - emphasis)
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onSizeChanged { translationBlockPx = it.height }
+                        .graphicsLayer { alpha = translationProgress }
+                ) {
+                    Spacer(modifier = Modifier.height(style.translationGap.dp))
+                    Text(
+                        text = translation,
+                        color = Color.White.copy(alpha = 0.22f + 0.4f * emphasis),
+                        fontSize = style.translationSize.sp,
+                        lineHeight = (style.translationSize * 1.4f).sp,
+                        modifier = Modifier.offset(y = (-translationShift).dp)
+                    )
+                }
+            }
         }
     }
 }
