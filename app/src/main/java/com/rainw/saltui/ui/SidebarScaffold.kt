@@ -410,7 +410,7 @@ private fun SidebarPanel(
                 Spacer(modifier = Modifier.height(6.dp))
             }
             Text(
-                text = "歌单页现在直达网易云了。可以直接往里加歌。",
+                text = "phase 2 · build 0.4",
                 color = SaltTheme.colors.subText,
                 style = SaltTheme.textStyles.sub
             )

@@ -558,9 +558,11 @@ private fun NeteaseSheetRow(
     onMore: () -> Unit
 ) {
     val context = LocalContext.current
-    // 封面要逐首查，等这一行真正进入组合后再懒加载
-    LaunchedEffect(sheet.id) { NeteasePlaylists.loadCover(context, sheet) }
     val coverUrl = NeteasePlaylists.cover(sheet.id)
+    // 封面缺失（刚刷新清空 / 新歌单）时补拉；已有缓存就不再请求
+    LaunchedEffect(sheet.id, coverUrl) {
+        if (coverUrl == null) NeteasePlaylists.loadCover(context, sheet)
+    }
     // 用封面地址伪造一个 Song 交给统一的封面加载链路（联网封面按 URL 下载）
     val coverSong = remember(coverUrl) {
         coverUrl?.takeIf { it.isNotBlank() }?.let { url ->

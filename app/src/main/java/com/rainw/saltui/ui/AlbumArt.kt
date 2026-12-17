@@ -35,6 +35,7 @@ import com.moriafly.salt.ui.SaltTheme
 import com.rainw.saltui.data.Song
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -59,9 +60,9 @@ object ArtCache {
     }
 
     private fun decode(context: Context, song: Song, sizePx: Int): Bitmap? {
-        // 联网歌曲：封面是远程地址，直接按 URL 下载
+        // 联网歌曲：封面是远程地址，先查磁盘缓存再下载，冷启动不用每次重下
         song.artworkUrl?.let { url ->
-            if (url.isNotBlank()) return loadFromUrl(url, sizePx)
+            if (url.isNotBlank()) return loadFromUrl(context, url, sizePx)
         }
         if (song.uri.isNotEmpty()) {
             return runCatching {
@@ -83,7 +84,34 @@ object ArtCache {
         }.getOrNull()
     }
 
-    private fun loadFromUrl(url: String, target: Int): Bitmap? = runCatching {
+    private fun loadFromUrl(context: Context, url: String, target: Int): Bitmap? {
+        val bytes = coverBytes(context, url) ?: return null
+        return decodeScaled(bytes, target)
+    }
+
+    /** 封面原始字节：优先读磁盘缓存，没有就下载后落盘 */
+    private fun coverBytes(context: Context, url: String): ByteArray? {
+        val dir = File(context.cacheDir, "art")
+        val file = File(dir, url.hashCode().toString())
+        if (file.length() > 0L) {
+            runCatching { file.readBytes() }.getOrNull()?.let { return it }
+        }
+        val bytes = download(url) ?: return null
+        runCatching {
+            dir.mkdirs()
+            file.writeBytes(bytes)
+            // 磁盘缓存简单限个量：超过 600 张就删掉最旧的一半
+            val files = dir.listFiles() ?: return@runCatching
+            if (files.size > 600) {
+                files.sortedBy { it.lastModified() }
+                    .take(files.size / 2)
+                    .forEach { it.delete() }
+            }
+        }
+        return bytes
+    }
+
+    private fun download(url: String): ByteArray? = runCatching {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 8000
             readTimeout = 15000
@@ -91,8 +119,7 @@ object ArtCache {
             setRequestProperty("User-Agent", "Mozilla/5.0")
         }
         try {
-            val bytes = connection.inputStream.use { it.readBytes() }
-            decodeScaled(bytes, target)
+            connection.inputStream.use { it.readBytes() }
         } finally {
             connection.disconnect()
         }

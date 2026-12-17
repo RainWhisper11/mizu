@@ -123,12 +123,10 @@ object NeteaseApi {
     suspend fun renamePlaylist(context: Context, sheetId: Long, name: String) {
         withContext(Dispatchers.IO) {
             val json = NeteaseHeartbeat.postWeapi(
-                "/weapi/playlist/update",
+                "/weapi/playlist/update/name",
                 JSONObject()
                     .put("id", sheetId)
-                    .put("name", name)
-                    .put("desc", "")
-                    .put("tags", ""),
+                    .put("name", name),
                 cookie(context)
             )
             checkCode(json, "重命名歌单")
@@ -221,7 +219,8 @@ object NeteasePlaylists {
         }
     }
 
-    suspend fun refresh(context: Context) {
+    /** 拉取歌单列表；只有顶栏手动刷新才清封面（新建 / 改名后封面没变，清了会短暂空图） */
+    suspend fun refresh(context: Context, resetCovers: Boolean = false) {
         if (loading) return
         loading = true
         error = null
@@ -234,7 +233,7 @@ object NeteasePlaylists {
             .onSuccess {
                 items = it
                 // 最新一首歌可能变了，封面重新取
-                clearCovers(context)
+                if (resetCovers) clearCovers(context)
             }
             .onFailure { error = it.message ?: "获取歌单失败" }
     }

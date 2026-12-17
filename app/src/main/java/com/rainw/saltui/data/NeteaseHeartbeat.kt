@@ -249,13 +249,26 @@ object NeteaseHeartbeat {
     }
 
     internal fun postWeapi(path: String, params: JSONObject, cookie: String): JSONObject {
+        // weapi 的写操作（新建 / 改名 / 删歌单等）要求 csrf_token 与 cookie 里的 __csrf 一致，
+        // 缺了会被 403；读接口带上也没有副作用，所以统一注入
+        val payload = JSONObject(params.toString())
+        csrfFrom(cookie).takeIf { it.isNotBlank() }?.let { payload.put("csrf_token", it) }
         val secret = randomKey()
-        val first = aesEncrypt(params.toString(), PRESET_KEY)
+        val first = aesEncrypt(payload.toString(), PRESET_KEY)
         val encrypted = aesEncrypt(first, secret)
         val body = "params=" + URLEncoder.encode(encrypted, "UTF-8") +
             "&encSecKey=" + rsaEncrypt(secret)
         return request("https://music.163.com$path", "POST", body, cookie)
     }
+
+    /** 从登录 cookie 里取 __csrf */
+    private fun csrfFrom(cookie: String): String =
+        cookie.split(';')
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("__csrf=") }
+            ?.substringAfter('=')
+            ?.trim()
+            .orEmpty()
 
     private fun aesEncrypt(text: String, key: String): String {
         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")

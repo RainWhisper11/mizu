@@ -767,7 +767,7 @@ fun App() {
                     {
                         Toast.makeText(context, "正在刷新网络歌单…", Toast.LENGTH_SHORT).show()
                         scope.launch {
-                            NeteasePlaylists.refresh(context)
+                            NeteasePlaylists.refresh(context, resetCovers = true)
                             // 刷新结束给个明确结果，失败时把原因带出来
                             val failure = NeteasePlaylists.error
                             if (failure != null) {
