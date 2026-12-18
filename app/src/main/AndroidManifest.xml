@@ -20,8 +20,22 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|screenLayout|uiMode"
-            android:windowSoftInputMode="adjustResize" />
+            android:windowSoftInputMode="adjustResize">
+            <!-- 网易云分享链接：完整链接与 163cn.tv 短链都接受，解析不出来的再交回网易云 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="music.163.com" />
+                <data android:scheme="http" android:host="music.163.com" />
+                <data android:scheme="https" android:host="y.music.163.com" />
+                <data android:scheme="https" android:host="m.music.163.com" />
+                <data android:scheme="https" android:host="163cn.tv" />
+                <data android:scheme="http" android:host="163cn.tv" />
+            </intent-filter>
+        </activity>
 
         <!-- 桌面入口：同一时间只启用一个别名，用于切换应用图标（默认交给系统） -->
         <activity-alias

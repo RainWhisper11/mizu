@@ -264,6 +264,10 @@ fun PlayerScreen(
     onOpenLyricStyle: () -> Unit = {},
     // 歌词列表滚到边界后接住剩余竖向手势（外层传入：上滑开队列 / 下滑收起）
     lyricDragModifier: Modifier = Modifier,
+    // 点歌手名：进入艺术家页
+    onArtistClick: () -> Unit = {},
+    // 底部评论区键：收起播放页并进入评论区
+    onOpenComments: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val song = controller.current ?: return
@@ -281,7 +285,7 @@ fun PlayerScreen(
     }
 
     Column(modifier = modifier.fillMaxSize()) {
-        PlayerHeader(song = song)
+        PlayerHeader(song = song, onArtistClick = onArtistClick)
         HorizontalPager(
             state = pagerState,
             modifier = Modifier
@@ -305,14 +309,17 @@ fun PlayerScreen(
             controller = controller,
             song = song,
             onOpenQueue = onOpenQueue,
-            onMore = onMore
+            onMore = onMore,
+            onArtistClick = onArtistClick,
+            onOpenComments = onOpenComments
         )
     }
 }
 
 @Composable
 private fun PlayerHeader(
-    song: Song
+    song: Song,
+    onArtistClick: () -> Unit
 ) {
     val context = LocalContext.current
     // SaltPlayer 实测：标题距屏幕顶端约 230px
@@ -354,7 +361,13 @@ private fun PlayerHeader(
                     platformStyle = PlatformTextStyle(includeFontPadding = false)
                 ),
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                // 点歌手名进入艺术家页
+                modifier = Modifier.clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onArtistClick
+                )
             )
         }
         // 投屏键：打开系统的共享音频 / 媒体输出页面
@@ -807,10 +820,11 @@ private fun PlayerBottom(
     controller: PlayerController,
     song: Song,
     onOpenQueue: () -> Unit,
-    onMore: () -> Unit
+    onMore: () -> Unit,
+    onArtistClick: () -> Unit,
+    onOpenComments: () -> Unit
 ) {
     val duration = controller.durationMs.takeIf { it > 0L } ?: song.durationMs
-    val context = LocalContext.current
     var timerOpen by remember { mutableStateOf(false) }
     Column(
         modifier = Modifier
@@ -886,10 +900,10 @@ private fun PlayerBottom(
                 onClick = { timerOpen = true }
             )
             PlayerIconButton(
-                glyph = Glyph.Wave,
+                glyph = Glyph.Comment,
                 size = 22.dp,
                 tint = Color.White.copy(alpha = 0.7f),
-                onClick = { openSystemEqualizer(context, controller) }
+                onClick = onOpenComments
             )
             PlayerIconButton(
                 glyph = Glyph.ListBullet,

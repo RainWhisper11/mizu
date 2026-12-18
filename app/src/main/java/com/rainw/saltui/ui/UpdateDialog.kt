@@ -29,6 +29,11 @@ import androidx.compose.ui.unit.sp
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.UpdateInfo
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 
 /**
  * 更新提示弹窗：底部菜单式。
@@ -57,6 +62,15 @@ fun UpdateDialog(
                 fontSize = 17.sp,
                 fontWeight = FontWeight.SemiBold
             )
+            val publishText = remember(info.publishedAt) { formatPublishTime(info.publishedAt) }
+            if (publishText.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "发布于 $publishText",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 12.sp
+                )
+            }
             Spacer(modifier = Modifier.height(10.dp))
             Text(
                 text = info.body.ifBlank { "本次更新没有填写说明" },
@@ -122,5 +136,22 @@ fun UpdateDialog(
                 }
             }
         }
+    }
+}
+
+/** 发布时间：两天内显示 今天 / 昨天 / 前天 + 时分秒，超过两天显示完整日期 + 时分 */
+private fun formatPublishTime(raw: String): String {
+    if (raw.isBlank()) return ""
+    val time = runCatching {
+        OffsetDateTime.parse(raw).atZoneSameInstant(ZoneId.systemDefault())
+    }.getOrNull() ?: return ""
+    val now = ZonedDateTime.now()
+    val days = ChronoUnit.DAYS.between(time.toLocalDate(), now.toLocalDate())
+    val timePart = time.format(DateTimeFormatter.ofPattern("HH:mm:ss"))
+    return when {
+        days <= 0L -> "今天 $timePart"
+        days == 1L -> "昨天 $timePart"
+        days == 2L -> "前天 $timePart"
+        else -> time.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
     }
 }

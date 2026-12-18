@@ -71,6 +71,35 @@ data class OnlineLyric(val raw: String, val translation: String?) {
     }
 }
 
+/** 评论下的一条回复（楼中楼）；replyTo 非空表示回复的是楼内另一位用户 */
+data class OnlineCommentReply(
+    val id: String,
+    val nickName: String,
+    val avatar: String,
+    val comment: String,
+    val like: Int,
+    val createAt: Long,
+    val replyTo: String = ""
+)
+
+/** 一条歌曲评论 */
+data class OnlineComment(
+    val id: String,
+    val nickName: String,
+    val avatar: String,
+    val comment: String,
+    val like: Int,
+    val createAt: Long,
+    val location: String,
+    val replies: List<OnlineCommentReply>
+)
+
+/** 一页评论；isEnd 表示没有更多了 */
+data class OnlineCommentPage(
+    val comments: List<OnlineComment>,
+    val isEnd: Boolean
+)
+
 /**
  * 联网音源：用 Rhino 执行 MusicFree 格式的音源插件（assets/online/lanke.js）。
  * 插件本身是 ES5 + Promise，宿主只需要提供 request(url, options) 这一层网络实现，
@@ -83,14 +112,21 @@ object OnlineMusic {
     private const val JS_TIMEOUT_SEC = 90L
     private const val DEFAULT_TIMEOUT_MS = 15000
 
-    private val executor = Executors.newSingleThreadExecutor { runnable ->
+    // 多个 Rhino 引擎并行跑，匹配本地歌曲时可以同时向多个平台发请求
+    private const val WORKERS = 3
+
+    private class Engine(
+        val cx: JsContext,
+        val scope: Scriptable,
+        val call: Function
+    )
+
+    private val executor = Executors.newFixedThreadPool(WORKERS) { runnable ->
         Thread(runnable, "online-music-js").apply { isDaemon = true }
     }
 
     private var appContext: Context? = null
-    private var jsContext: JsContext? = null
-    private var scope: Scriptable? = null
-    private var callFunction: Function? = null
+    private val localEngine = ThreadLocal<Engine?>()
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -153,6 +189,53 @@ object OnlineMusic {
         if (raw.isBlank()) return null
         val translation = data.optString("translation").takeIf { it.isNotBlank() }
         return OnlineLyric(raw, translation)
+    }
+
+    /**
+     * 取一页评论（page 从 1 开始，每页 20 条）。
+     * 网易云评论已改由 [NeteaseComments] 直接调新版接口获取（能正确拿到楼中楼回复）；
+     * 这里现在只用于 QQ 音乐（插件内部对 QQ 评论接口做了适配）。
+     */
+    fun comments(rawJson: String, page: Int): OnlineCommentPage {
+        val args = JSONArray()
+            .put(JSONObject(rawJson))
+            .put(page)
+            .toString()
+        val result = call("getMusicComments", args)
+        if (!result.optBoolean("ok")) {
+            throw IOException(result.optString("error").ifBlank { "获取评论失败" })
+        }
+        val payload = result.optJSONObject("data") ?: return OnlineCommentPage(emptyList(), true)
+        val array = payload.optJSONArray("data") ?: JSONArray()
+        val comments = ArrayList<OnlineComment>(array.length())
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            val replyArray = item.optJSONArray("replies") ?: JSONArray()
+            val replies = ArrayList<OnlineCommentReply>(replyArray.length())
+            for (j in 0 until replyArray.length()) {
+                val reply = replyArray.optJSONObject(j) ?: continue
+                replies += OnlineCommentReply(
+                    id = reply.optString("id"),
+                    nickName = reply.optString("nickName").ifBlank { "匿名用户" },
+                    avatar = reply.optString("avatar"),
+                    comment = reply.optString("comment"),
+                    like = reply.optInt("like"),
+                    createAt = reply.optLong("createAt"),
+                    replyTo = reply.optString("replyTo")
+                )
+            }
+            comments += OnlineComment(
+                id = item.optString("id"),
+                nickName = item.optString("nickName").ifBlank { "匿名用户" },
+                avatar = item.optString("avatar"),
+                comment = item.optString("comment"),
+                like = item.optInt("like"),
+                createAt = item.optLong("createAt"),
+                location = item.optString("location"),
+                replies = replies
+            )
+        }
+        return OnlineCommentPage(comments, payload.optBoolean("isEnd"))
     }
 
     /** 某个网易云用户公开的歌单列表（免登录，私密歌单拿不到） */
@@ -228,9 +311,14 @@ object OnlineMusic {
 
     private fun call(name: String, argsJson: String): JSONObject {
         val raw = runOnJsThread {
-            val function = callFunction ?: throw IllegalStateException("音源插件未初始化")
+            val engine = ensureEngine()
             JsContext.toString(
-                function.call(jsContext, scope, scope, arrayOf<Any>(name, argsJson, 20000.0))
+                engine.call.call(
+                    engine.cx,
+                    engine.scope,
+                    engine.scope,
+                    arrayOf<Any>(name, argsJson, 20000.0)
+                )
             )
         }
         return runCatching { JSONObject(raw) }
@@ -250,9 +338,9 @@ object OnlineMusic {
         }
     }
 
-    /** 只在 JS 线程内调用 */
-    private fun ensureEngine() {
-        if (scope != null) return
+    /** 只在 JS 工作线程内调用；每个线程拥有独立的 Rhino 上下文与插件作用域 */
+    private fun ensureEngine(): Engine {
+        localEngine.get()?.let { return it }
         val assets = appContext?.assets ?: throw IllegalStateException("OnlineMusic 未初始化")
         val cx = JsContext.enter()
         cx.optimizationLevel = -1
@@ -285,9 +373,11 @@ object OnlineMusic {
         cx.evaluateString(newScope, plugin, "lanke.js", 1, null)
         Log.d(TAG, "音源插件加载完成 ${System.currentTimeMillis() - started}ms")
 
-        callFunction = newScope.get("__call", newScope) as? Function
-        jsContext = cx
-        scope = newScope
+        val callFn = newScope.get("__call", newScope) as? Function
+            ?: throw IllegalStateException("音源插件初始化失败")
+        val engine = Engine(cx, newScope, callFn)
+        localEngine.set(engine)
+        return engine
     }
 
     /** 插件里 req() 的宿主实现：阻塞式 HTTP，返回响应正文 */

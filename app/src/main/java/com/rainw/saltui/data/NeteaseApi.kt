@@ -13,6 +13,17 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 
+/** 刚发表成功的网易云评论，用于在评论区直接本地渲染 */
+data class PostedComment(
+    val id: String,
+    val nickName: String,
+    val avatar: String,
+    val comment: String,
+    val like: Int,
+    val createAt: Long,
+    val location: String
+)
+
 /** 网易云账号里的一个歌单 */
 data class NeteaseSheet(
     val id: Long,
@@ -147,6 +158,82 @@ object NeteaseApi {
             )
             checkCode(json, "重命名歌单")
         }
+    }
+
+    /**
+     * 发布歌曲评论：songId 是网易云歌曲 id（纯数字）。
+     * replyCommentId 不为空时表示回复某条评论 / 楼中楼回复，走回复接口并带上被回复评论的 id。
+     * 返回刚发表的评论，供评论区直接渲染到列表里，不必整页重新加载。
+     */
+    suspend fun addComment(
+        context: Context,
+        songId: String,
+        content: String,
+        replyCommentId: String? = null
+    ): PostedComment {
+        val text = content.trim()
+        if (text.isEmpty()) throw IOException("评论内容不能为空")
+        val target = replyCommentId?.trim().orEmpty()
+        val isReply = target.isNotBlank() && target != "0"
+        return withContext(Dispatchers.IO) {
+            val params = JSONObject()
+                .put("threadId", "R_SO_4_$songId")
+                .put("content", text)
+                .put("type", 1)
+            if (isReply) params.put("commentId", target)
+            val cookie = cookie(context)
+            val json = NeteaseHeartbeat.postWeapi(
+                if (isReply) "/weapi/resource/comments/reply" else "/weapi/resource/comments/add",
+                params,
+                cookie
+            )
+            checkCode(json, if (isReply) "回复评论" else "发布评论")
+            buildPostedComment(json, text, cookie)
+        }
+    }
+
+    /** 从发布接口返回里取刚发表的评论；接口没带用户信息时补拉一次账号资料 */
+    private fun buildPostedComment(json: JSONObject, text: String, cookie: String): PostedComment {
+        val candidates = listOfNotNull(
+            json.optJSONObject("comment"),
+            json.optJSONObject("data")?.optJSONObject("comment"),
+            json.optJSONObject("data")
+        )
+        val item = candidates.firstOrNull {
+            it.optString("commentId").isNotBlank() || it.optLong("commentId", 0L) > 0L
+        }
+        val user = item?.optJSONObject("user")
+        var nick = user?.optString("nickname").orEmpty()
+        var avatar = user?.optString("avatarUrl").orEmpty()
+        if (nick.isBlank()) {
+            val profile = runCatching {
+                NeteaseHeartbeat.postWeapi("/weapi/nuser/account/get", JSONObject(), cookie)
+                    .optJSONObject("profile")
+            }.getOrNull()
+            nick = profile?.optString("nickname").orEmpty()
+            avatar = avatar.ifBlank { profile?.optString("avatarUrl").orEmpty() }
+        }
+        val rawTime = item?.optLong("time", 0L) ?: 0L
+        val seconds = when {
+            rawTime > 10_000_000_000L -> rawTime / 1000L
+            rawTime > 0L -> rawTime
+            else -> System.currentTimeMillis() / 1000L
+        }
+        val id = item?.optString("commentId").orEmpty()
+            .ifBlank { "local-${System.currentTimeMillis()}" }
+        return PostedComment(
+            id = id,
+            nickName = nick.ifBlank { "我" },
+            avatar = if (avatar.startsWith("http://")) {
+                "https://" + avatar.removePrefix("http://")
+            } else {
+                avatar
+            },
+            comment = item?.optString("content").orEmpty().ifBlank { text },
+            like = item?.optInt("likedCount", 0) ?: 0,
+            createAt = seconds,
+            location = item?.optJSONObject("ipLocation")?.optString("location").orEmpty()
+        )
     }
 
     /** 删除歌单（歌单里的歌不会从账号里消失） */

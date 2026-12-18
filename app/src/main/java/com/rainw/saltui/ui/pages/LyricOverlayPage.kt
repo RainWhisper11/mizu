@@ -202,8 +202,7 @@ fun LyricOverlayPage(
                     ItemSwitcher(
                         state = style.hardCut,
                         onChange = { settings.update { s -> s.copy(hardCut = it) } },
-                        text = "关闭动画",
-                        sub = "切行时直接硬切，并忽略提前过渡"
+                        text = "关闭动画"
                     )
                 }
             }

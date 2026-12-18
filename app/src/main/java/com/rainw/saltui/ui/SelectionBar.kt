@@ -38,6 +38,9 @@ fun SelectionBar(
     onDelete: (() -> Unit)?,
     onAddToPlaylist: (() -> Unit)?,
     onPlaySelected: (() -> Unit)?,
+    // 绑定网络歌曲：仅当选中项里含本地歌曲时可用
+    onBindOnline: (() -> Unit)? = null,
+    bindOnlineEnabled: Boolean = false,
     extras: List<SelectionExtra> = emptyList(),
     // 删除键的文案：播放记录里是「移除」，不删文件
     deleteLabel: String = "永久删除"
@@ -45,6 +48,7 @@ fun SelectionBar(
     val enabled = count > 0
     val activeColor = SaltTheme.colors.text
     val inactiveColor = SaltTheme.colors.subText.copy(alpha = 0.4f)
+    val bindEnabled = enabled && bindOnlineEnabled
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Box(
@@ -76,6 +80,15 @@ fun SelectionBar(
                     label = "添加到歌单",
                     color = if (enabled) activeColor else inactiveColor,
                     enabled = enabled,
+                    onClick = action
+                )
+            }
+            onBindOnline?.let { action ->
+                SelectionAction(
+                    glyph = Glyph.Link,
+                    label = "绑定网络歌曲",
+                    color = if (bindEnabled) activeColor else inactiveColor,
+                    enabled = bindEnabled,
                     onClick = action
                 )
             }

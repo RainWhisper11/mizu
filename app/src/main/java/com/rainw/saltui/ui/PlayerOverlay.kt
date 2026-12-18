@@ -130,7 +130,11 @@ fun PlayerOverlay(
     // 播放页右下角横三点：打开当前歌曲的操作菜单
     onMore: () -> Unit = {},
     // 歌词页 Aa：跳到设置的歌词样式页
-    onOpenLyricStyle: () -> Unit = {}
+    onOpenLyricStyle: () -> Unit = {},
+    // 点歌手名：进入艺术家页
+    onArtistClick: () -> Unit = {},
+    // 底部评论区键：进入评论区
+    onOpenComments: () -> Unit = {}
 ) {
     val song = controller.current ?: return
     val density = LocalDensity.current
@@ -340,8 +344,9 @@ fun PlayerOverlay(
                 onOpenQueue = openQueue,
                 onMore = onMore,
                 onOpenLyricStyle = onOpenLyricStyle,
-                lyricDragModifier = lyricSideDragModifier,
-                modifier = Modifier.fillMaxSize()
+                onArtistClick = onArtistClick,
+                onOpenComments = onOpenComments,
+                lyricDragModifier = lyricSideDragModifier,                modifier = Modifier.fillMaxSize()
             )
         }
 

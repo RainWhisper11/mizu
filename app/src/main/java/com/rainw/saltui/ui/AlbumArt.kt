@@ -59,6 +59,17 @@ object ArtCache {
         return image
     }
 
+    /** 加载任意远程图片（评论头像等），与封面共用磁盘缓存 */
+    fun loadImage(context: Context, url: String, sizePx: Int): ImageBitmap? {
+        if (url.isBlank()) return null
+        val key = "img:$url@$sizePx"
+        cache.get(key)?.let { return it }
+        val bitmap = loadFromUrl(context, url, sizePx) ?: return null
+        val image = bitmap.asImageBitmap()
+        cache.put(key, image)
+        return image
+    }
+
     private fun decode(context: Context, song: Song, sizePx: Int): Bitmap? {
         // 联网歌曲：封面是远程地址，先查磁盘缓存再下载，冷启动不用每次重下
         song.artworkUrl?.let { url ->
@@ -155,6 +166,23 @@ fun rememberAlbumArt(song: Song, sizePx: Int = 256): ImageBitmap? {
         value = withContext(Dispatchers.IO) { ArtCache.load(context, song, sizePx) }
     }
     return art
+}
+
+@Composable
+fun rememberUrlImage(url: String, sizePx: Int = 96): ImageBitmap? {
+    val context = LocalContext.current
+    val image by produceState<ImageBitmap?>(
+        initialValue = null,
+        key1 = url,
+        key2 = sizePx
+    ) {
+        value = if (url.isBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.IO) { ArtCache.loadImage(context, url, sizePx) }
+        }
+    }
+    return image
 }
 
 @Composable

@@ -161,7 +161,8 @@ fun SettingsPage(
     if (signatureDialogOpen) {
         TextInputDialog(
             title = "签名",
-            hint = "显示在侧栏构建号上方的一行文字",
+            hint = "请输入签名",
+            description = "在侧栏下方显示自定义文本",
             initial = signature,
             onDismiss = { signatureDialogOpen = false },
             onConfirm = {
@@ -398,6 +399,16 @@ fun SettingsPage(
                 )
             }
         }
+        item {
+            RippleItem {
+                Item(
+                    onClick = { signatureDialogOpen = true },
+                    text = "签名",
+                    sub = signature.ifBlank { "在侧栏下方显示自定义文本" },
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
+        }
         item { ItemSpacer() }
         item { SectionTitle(text = "更新") }
         item {
@@ -419,16 +430,6 @@ fun SettingsPage(
                 )
             }
         }
-        item {
-            RippleItem {
-                Item(
-                    onClick = { signatureDialogOpen = true },
-                    text = "签名",
-                    sub = signature.ifBlank { "在侧栏构建号上方显示一行自定义文字" },
-                    arrowType = ItemArrowType.Arrow
-                )
-            }
-        }
         item { ItemSpacer() }
         item { SectionTitle(text = "调试") }
         item {
@@ -436,7 +437,6 @@ fun SettingsPage(
                 Item(
                     onClick = { onOpenSubPage(SettingsSub.Debug) },
                     text = "功能调试",
-                    sub = "调试用功能",
                     arrowType = ItemArrowType.Arrow
                 )
             }

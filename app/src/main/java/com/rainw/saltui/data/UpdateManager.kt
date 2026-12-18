@@ -33,6 +33,8 @@ data class UpdateInfo(
     val commitShort: String,
     /** Gitee 上填写的发行版说明 */
     val body: String,
+    /** 发行版发布时间（ISO 8601 带时区） */
+    val publishedAt: String,
     val apkUrl: String,
     val apkName: String
 )
@@ -267,6 +269,8 @@ class UpdateManager(private val context: Context) {
                     version = version,
                     commitShort = release.optString("target_commitish").take(7),
                     body = release.optString("body").trim(),
+                    publishedAt = release.optString("published_at").trim()
+                        .ifBlank { release.optString("created_at").trim() },
                     apkUrl = apkUrl,
                     apkName = apkName
                 )

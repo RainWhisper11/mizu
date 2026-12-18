@@ -65,6 +65,8 @@ fun LibraryPage(
     onToggleSelection: (Song) -> Unit,
     onEnterSelection: () -> Unit,
     onExitSelection: () -> Unit,
+    allSelected: Boolean = false,
+    onToggleSelectAll: () -> Unit = {},
     onPlay: (Song) -> Unit,
     onPlayNext: (Song) -> Unit,
     onShufflePlay: () -> Unit,
@@ -72,7 +74,7 @@ fun LibraryPage(
     onShowActions: (Song, List<Song>) -> Unit,
     // 空媒体库提示里的三个入口
     onOpenFolderSettings: () -> Unit,
-    onImportNetease: () -> Unit,
+    onLoginNetease: () -> Unit,
     onOpenSearch: () -> Unit
 ) {
     val context = LocalContext.current
@@ -149,7 +151,7 @@ fun LibraryPage(
                 ) {
                     EmptyHintLink(text = "在设置中添加本地文件夹", onClick = onOpenFolderSettings)
                     Text(text = "、", color = SaltTheme.colors.subText, fontSize = 14.sp)
-                    EmptyHintLink(text = "从网易云导入歌单", onClick = onImportNetease)
+                    EmptyHintLink(text = "登录网易云账号", onClick = onLoginNetease)
                     Text(text = "或", color = SaltTheme.colors.subText, fontSize = 14.sp)
                     EmptyHintLink(text = "直接搜索歌曲", onClick = onOpenSearch)
                 }
@@ -173,7 +175,9 @@ fun LibraryPage(
                     selectionMode = selectionMode,
                     onToggleSelection = {
                         if (selectionMode) onExitSelection() else onEnterSelection()
-                    }
+                    },
+                    allSelected = allSelected,
+                    onToggleSelectAll = onToggleSelectAll
                 )
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),

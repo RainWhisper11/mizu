@@ -28,9 +28,9 @@ object SongShare {
         send(context, uri, mimeOf(uri), "${song.artist} - ${song.title}")
     }
 
-    /** 联网歌曲的分享链接，按音源平台拼接；未知平台返回 null */
-    fun onlineLink(song: Song): String? {
-        val onlineId = song.onlineId ?: return null
+    /** 按「平台|id」拼接分享链接；未知平台返回 null */
+    fun linkOf(onlineId: String?): String? {
+        if (onlineId == null) return null
         val source = onlineId.substringBefore('|')
         val id = onlineId.substringAfter('|', "")
         if (id.isBlank()) return null
@@ -43,11 +43,19 @@ object SongShare {
         }
     }
 
+    /** 联网歌曲的分享链接，按音源平台拼接；未知平台返回 null */
+    fun onlineLink(song: Song): String? = linkOf(song.onlineId)
+
     /** 复制联网歌曲的分享链接 */
     fun copyLink(context: Context, song: Song): Boolean {
         val link = onlineLink(song) ?: return false
+        return copyText(context, song.title, link)
+    }
+
+    /** 复制一段文本到剪贴板 */
+    fun copyText(context: Context, label: String, text: String): Boolean {
         val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        manager.setPrimaryClip(ClipData.newPlainText(song.title, link))
+        manager.setPrimaryClip(ClipData.newPlainText(label, text))
         return true
     }
 

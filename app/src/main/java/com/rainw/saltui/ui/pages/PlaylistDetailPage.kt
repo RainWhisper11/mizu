@@ -34,6 +34,8 @@ fun PlaylistDetailPage(
     onToggleSelection: (Song) -> Unit,
     onEnterSelection: () -> Unit,
     onExitSelection: () -> Unit,
+    allSelected: Boolean = false,
+    onToggleSelectAll: () -> Unit = {},
     onPlay: (Song) -> Unit,
     onPlayNext: (Song) -> Unit,
     onShufflePlay: () -> Unit,
@@ -51,7 +53,9 @@ fun PlaylistDetailPage(
             selectionMode = selectionMode,
             onToggleSelection = {
                 if (selectionMode) onExitSelection() else onEnterSelection()
-            }
+            },
+            allSelected = allSelected,
+            onToggleSelectAll = onToggleSelectAll
         )
         if (sorted.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

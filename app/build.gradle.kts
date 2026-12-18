@@ -15,8 +15,8 @@ android {
         applicationId = "com.rainw.rainwy"
         minSdk = 29
         targetSdk = 36
-        versionCode = 19
-        versionName = "0.4.1"
+        versionCode = 20
+        versionName = "0.4.2"
     }
 
     compileOptions {

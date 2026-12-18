@@ -1,6 +1,7 @@
 package com.rainw.saltui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -10,6 +11,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.rainw.saltui.data.NeteaseShareLink
 import com.rainw.saltui.ui.App
 import com.rainw.saltui.ui.ImeState
 
@@ -22,6 +24,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ensureNotificationPermission()
+        // 冷启动时可能是从网易云分享链接进来的
+        handleShareIntent(intent)
         // 读取上次保存的歌词样式
         com.rainw.saltui.ui.LyricStyleHolder.attach(applicationContext)
         enableEdgeToEdge()
@@ -33,6 +37,20 @@ class MainActivity : ComponentActivity() {
         setContent {
             App()
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // 应用已在后台时又点了一次分享链接
+        handleShareIntent(intent)
+    }
+
+    /** 网易云的分享链接交给 NeteaseShareLink 处理，其他链接不接管 */
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        if (NeteaseShareLink.isSupported(uri)) NeteaseShareLink.pending = uri
     }
 
     private fun ensureNotificationPermission() {

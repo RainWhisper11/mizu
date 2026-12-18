@@ -261,6 +261,14 @@ object NeteaseHeartbeat {
         return request("https://music.163.com$path", "POST", body, cookie)
     }
 
+    /** 明文表单 POST，用于不需要 weapi 加密的接口（例如楼中楼回复列表） */
+    internal fun postForm(path: String, form: Map<String, String>, cookie: String): JSONObject {
+        val body = form.entries.joinToString("&") { (key, value) ->
+            "${URLEncoder.encode(key, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}"
+        }
+        return request("https://music.163.com$path", "POST", body, cookie)
+    }
+
     /** 从登录 cookie 里取 __csrf */
     private fun csrfFrom(cookie: String): String =
         cookie.split(';')

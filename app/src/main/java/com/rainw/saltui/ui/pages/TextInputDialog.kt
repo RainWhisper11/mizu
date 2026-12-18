@@ -38,6 +38,8 @@ fun TextInputDialog(
     title: String,
     hint: String,
     initial: String = "",
+    /** 输入框上方的灰色说明文字，为空则不显示 */
+    description: String = "",
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
@@ -52,6 +54,10 @@ fun TextInputDialog(
         ) {
             Text(text = title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             Spacer(modifier = Modifier.height(14.dp))
+            if (description.isNotBlank()) {
+                Text(text = description, color = SaltTheme.colors.subText, fontSize = 12.sp)
+                Spacer(modifier = Modifier.height(8.dp))
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()

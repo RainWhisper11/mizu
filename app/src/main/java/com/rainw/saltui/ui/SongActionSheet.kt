@@ -80,15 +80,18 @@ fun SongActionSheet(
     }
 }
 
-/** 联网歌曲的分享弹窗：分享媒体文件（临时下载）或复制所属平台的分享链接 */
+/** 分享弹窗：分享媒体文件，或复制网络歌曲的分享链接（本地歌曲绑定网易云后也可复制网易云链接） */
 @Composable
 fun ShareSongDialog(
     song: Song,
     onDismiss: () -> Unit,
     onShareFile: () -> Unit,
-    onCopyLink: () -> Unit
+    onCopyLink: () -> Unit,
+    // 复制链接这一项的文案：联网歌曲默认「分享链接」，本地歌曲绑定网易云后为「复制网易云链接」
+    linkLabel: String = "分享链接",
+    // 是否可复制链接：联网歌曲按 onlineLink 判断，本地歌曲由调用方根据绑定数据传入
+    linkAvailable: Boolean = SongShare.onlineLink(song) != null
 ) {
-    val linkAvailable = SongShare.onlineLink(song) != null
     Dialog(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
@@ -108,7 +111,7 @@ fun ShareSongDialog(
             )
             Spacer(modifier = Modifier.height(14.dp))
             ShareOption(text = "分享媒体文件", onClick = onShareFile)
-            ShareOption(text = "分享链接", enabled = linkAvailable, onClick = onCopyLink)
+            ShareOption(text = linkLabel, enabled = linkAvailable, onClick = onCopyLink)
             Spacer(modifier = Modifier.height(4.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),

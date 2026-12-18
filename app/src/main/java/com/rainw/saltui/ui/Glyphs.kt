@@ -6,11 +6,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Deselect
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
@@ -57,7 +60,7 @@ enum class Glyph {
     SkipPrev, SkipNext, Repeat, Timer, Wave, ListBullet, Broadcast, Down, Translate,
     Back, Close, MoreVert, Plus, Shuffle, Sort, Checklist, Delete, PlaylistAdd, Remove, Check,
     RepeatOne, Download, LibraryAdd, Share, Refresh, Link, Info, InfoCircle, History,
-    Heart, HeartBorder, Edit, Copy
+    Heart, HeartBorder, Edit, Copy, SelectAll, Deselect, Comment
 }
 
 private fun Glyph.vector(): ImageVector = when (this) {
@@ -101,6 +104,9 @@ private fun Glyph.vector(): ImageVector = when (this) {
     Glyph.HeartBorder -> Icons.Rounded.FavoriteBorder
     Glyph.Edit -> Icons.Rounded.Edit
     Glyph.Copy -> Icons.Rounded.ContentCopy
+    Glyph.SelectAll -> Icons.Rounded.SelectAll
+    Glyph.Deselect -> Icons.Rounded.Deselect
+    Glyph.Comment -> Icons.Rounded.Chat
 }
 
 /** 不带圆圈的 i：一个点加一根竖线，和侧栏其它线条图标更统一 */

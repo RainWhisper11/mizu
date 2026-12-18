@@ -3732,7 +3732,7 @@ function mapQQComment(c) {
 	var text = String(c.rootcommentcontent || c.commentcontent || '')
 		.replace(/\[em\][^[]*\[\/em\]/g, '')
 		.trim();
-	return {
+	var item = {
 		id: String(c.commentid || ''),
 		nickName: String(c.nick || '匿名用户'),
 		avatar: httpsPic(c.avatarurl),
@@ -3741,6 +3741,28 @@ function mapQQComment(c) {
 		createAt: Number(c.time || 0),
 		location: ''
 	};
+	// QQ 主评论里附带 middlecommentcontent 回复预览，映射成楼中楼挂在评论下方
+	var mids = c.middlecommentcontent || [];
+	if (Object.prototype.toString.call(mids) !== '[object Array]') mids = [mids];
+	var replies = [];
+	for (var i = 0; i < mids.length; i++) {
+		var m = mids[i] || {};
+		var rc = String(m.subcommentcontent || '')
+			.replace(/\[em\][^[]*\[\/em\]/g, '')
+			.trim();
+		if (!rc) continue;
+		replies.push({
+			id: String(m.subcommentid || ''),
+			nickName: String(m.replynick || '').replace(/^@/, '') || '匿名用户',
+			avatar: '',
+			comment: rc,
+			like: 0,
+			createAt: 0,
+			replyTo: String(m.replyednick || '').replace(/^@/, '')
+		});
+	}
+	if (replies.length) item.replies = replies;
+	return item;
 }
 
 function getQQComments(musicItem, page) {

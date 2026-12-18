@@ -37,7 +37,10 @@ internal fun SongListToolbar(
     onSort: (() -> Unit)?,
     // 传入 null 时不显示多选键；媒体库与歌单详情都传当前多选状态
     selectionMode: Boolean? = null,
-    onToggleSelection: () -> Unit = {}
+    onToggleSelection: () -> Unit = {},
+    // 多选时排序键的位置变成全选键（没有排序键的历史记录页同样出现在这个位置）
+    allSelected: Boolean = false,
+    onToggleSelectAll: (() -> Unit)? = null
 ) {
     Row(
         modifier = Modifier
@@ -71,15 +74,29 @@ internal fun SongListToolbar(
             )
         }
         Spacer(modifier = Modifier.weight(1f))
-        onSort?.let { action ->
-            Box40(
-                onClick = action
-            ) {
+        if (selectionMode == true && onToggleSelectAll != null) {
+            Box40(onClick = onToggleSelectAll) {
                 GlyphIcon(
-                    glyph = Glyph.Sort,
-                    color = SaltTheme.colors.text,
+                    glyph = if (allSelected) Glyph.Deselect else Glyph.SelectAll,
+                    color = if (allSelected) {
+                        SaltTheme.colors.highlight
+                    } else {
+                        SaltTheme.colors.text
+                    },
                     modifier = Modifier.size(20.dp)
                 )
+            }
+        } else {
+            onSort?.let { action ->
+                Box40(
+                    onClick = action
+                ) {
+                    GlyphIcon(
+                        glyph = Glyph.Sort,
+                        color = SaltTheme.colors.text,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
         if (selectionMode != null) {
