@@ -18,6 +18,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 /** 播放模式：列表循环 / 单曲循环 / 列表随机 */
 enum class PlayMode(val label: String) {
@@ -25,6 +26,27 @@ enum class PlayMode(val label: String) {
     RepeatOne("单曲循环"),
     Shuffle("列表随机")
 }
+
+/** 流转到另一台设备时，把本机操作转发过去的指令 */
+data class PlaybackCommand(
+    val action: String,
+    val song: Song? = null,
+    val songs: List<Song> = emptyList(),
+    val from: Int = 0,
+    val to: Int = 0,
+    val positionMs: Long = 0L
+)
+
+/** 互联同步用的播放状态快照：当前歌曲 + 当前队列 + 播放状态 */
+data class PlaybackSnapshot(
+    val current: Song?,
+    val queue: List<Song>,
+    val isPlaying: Boolean,
+    val positionMs: Long,
+    val playMode: PlayMode,
+    /** 发送端递增序号，接收端用来丢弃乱序到达的旧快照 */
+    val revision: Long = 0L
+)
 
 /** 心动模式：当前歌之后剩余不超过这么多首时续拉 */
 private const val HEARTBEAT_REFILL_THRESHOLD = 3
@@ -35,6 +57,34 @@ class PlayerController(private val context: Context) {
     private var lyricJob: Job? = null
     private var lastSaveAt = 0L
     private var restoreTried = false
+
+    /** 互联控制指令拦截：返回 true 表示已转发给另一台设备，本机不执行 */
+    var commandInterceptor: ((PlaybackCommand) -> Boolean)? = null
+
+    /** 本机播放状态 / 队列 / 播放模式变化时回调（应用远端快照时不会触发） */
+    var stateChangeListener: (() -> Unit)? = null
+
+    /** 当前歌曲的本地源（本地文件 / 网络地址）准备完成时回调，用于一起听就绪握手 */
+    var sourceReadyListener: ((Song) -> Unit)? = null
+
+    /** 一起听同步下源准备好后是否需要等待对方也准备好（返回 true 表示延迟起播） */
+    var syncStartGate: ((Song) -> Boolean)? = null
+
+    /** 本地歌曲不在本机时，由互联层取出缓存文件或从对端临时传输 */
+    var remoteSongResolver: (suspend (Song) -> Song?)? = null
+
+    /** 当前是否允许本机在播完后自动切下一首（一起听 / 流转时只由一端负责推进） */
+    var autoAdvanceAllowed: (() -> Boolean)? = null
+
+    /** 只在流转模式下非当前输出设备时为 true：不创建 MediaPlayer，仅镜像远端状态 */
+    var outputSilent by mutableStateOf(false)
+        private set
+
+    private var applyingRemote = false
+    private var applyingRemoteCommand = false
+    private var currentStartSilent = false
+    private var autoPlayWhenPrepared = false
+    private var deferredStartKey: String? = null
 
     // MediaPlayer 不是线程安全的：轮询在后台线程，播放控制在主线程，
     // 所有对它的调用都必须串行化，否则 start() 会偶发失败
@@ -142,7 +192,44 @@ class PlayerController(private val context: Context) {
     // 进入随机模式前的原始队列顺序，切回循环模式时恢复
     private var baseQueue: List<Song>? = null
 
+    /** 通知互联层本机播放状态有变化；应用远端状态时不触发，避免回声 */
+    private fun notifyChanged() {
+        if (!applyingRemote) stateChangeListener?.invoke()
+    }
+
+    /** 播放控制指令拦截：流转模式下非输出设备的操作转给对端，本机不执行 */
+    private fun intercept(cmd: PlaybackCommand): Boolean {
+        if (applyingRemote || applyingRemoteCommand) return false
+        return commandInterceptor?.invoke(cmd) == true
+    }
+
+    /** 由互联层设置当前是否是流转输出设备（静音但不停止，保持进度与状态同步） */
+    fun setPlaybackSilent(silent: Boolean) {
+        if (outputSilent == silent) return
+        outputSilent = silent
+        synchronized(lock) {
+            runCatching {
+                val v = if (silent) 0f else 1f
+                player?.setVolume(v, v)
+            }
+        }
+    }
+
+    /** 获取当前播放状态快照（进度取播放器实时位置） */
+    fun currentSnapshot(): PlaybackSnapshot {
+        val pos = synchronized(lock) {
+            val mp = player
+            if (mp != null && prepared && isPlaying) {
+                runCatching { mp.currentPosition.toLong() }.getOrDefault(positionMs)
+            } else {
+                positionMs
+            }
+        }
+        return PlaybackSnapshot(current, queue, isPlaying, pos, playMode)
+    }
+
     fun cyclePlayMode() {
+        if (intercept(PlaybackCommand("cyclePlayMode"))) return
         applyPlayMode(
             when (playMode) {
                 PlayMode.ListRepeat -> PlayMode.RepeatOne
@@ -150,6 +237,7 @@ class PlayerController(private val context: Context) {
                 PlayMode.Shuffle -> PlayMode.ListRepeat
             }
         )
+        notifyChanged()
     }
 
     private fun applyPlayMode(mode: PlayMode) {
@@ -181,6 +269,7 @@ class PlayerController(private val context: Context) {
     }
 
     fun play(song: Song, list: List<Song>) {
+        if (intercept(PlaybackCommand("play", song = song, songs = list))) return
         // 手动开始播放新的内容：退出心动模式的自动续拉
         heartbeatMode = false
         val source = if (list.isEmpty()) listOf(song) else list
@@ -198,6 +287,7 @@ class PlayerController(private val context: Context) {
             return
         }
         start(song)
+        notifyChanged()
     }
 
     /** 心动模式：保留当前播放这首，从下一首开始接推荐的队列（不打断正在播放的歌） */
@@ -219,17 +309,22 @@ class PlayerController(private val context: Context) {
     }
 
     fun toggle() {
+        if (intercept(PlaybackCommand("toggle"))) return
         if (player == null) return
         if (isPlaying) pause() else resume()
     }
 
     private fun pause() {
+        autoPlayWhenPrepared = false
+        deferredStartKey = null
         synchronized(lock) {
+            pendingResume = false
             runCatching { player?.pause() }
         }
         isPlaying = false
         saveState()
         publishMedia()
+        notifyChanged()
     }
 
     /** 记录最后播放的歌曲与进度 */
@@ -254,17 +349,30 @@ class PlayerController(private val context: Context) {
     }
 
     fun seekTo(ms: Long) {
+        if (intercept(PlaybackCommand("seek", positionMs = ms))) return
+        seekInternal(ms)
+        notifyChanged()
+    }
+
+    private fun seekInternal(ms: Long) {
         positionMs = ms.coerceAtLeast(0L)
         lyricPositionMs = positionMs
         synchronized(lock) {
-            if (player == null || !prepared) return
-            runCatching { player?.seekTo(positionMs.toInt()) }
+            val mp = player
+            if (mp != null && prepared) {
+                runCatching { mp.seekTo(positionMs.toInt()) }
+            }
         }
         saveState()
         publishMedia(repost = false)
     }
 
     fun next() {
+        if (intercept(PlaybackCommand("next"))) return
+        nextInternal()
+    }
+
+    private fun nextInternal() {
         val song = current ?: return
         if (queue.isEmpty()) return
         val index = queue.indexOfFirst { it.key == song.key }
@@ -272,6 +380,7 @@ class PlayerController(private val context: Context) {
         // 队列顺序本身就是最终播放顺序（随机模式已在切换时打乱）
         val next = queue[(index + 1) % queue.size]
         start(next)
+        notifyChanged()
         maybeRefillHeartbeat()
     }
 
@@ -304,21 +413,25 @@ class PlayerController(private val context: Context) {
     }
 
     fun previous() {
+        if (intercept(PlaybackCommand("previous"))) return
         val song = current ?: return
         if (queue.isEmpty()) return
         val index = queue.indexOfFirst { it.key == song.key }
         if (index < 0) return
         val prev = queue[(index - 1 + queue.size) % queue.size]
         start(prev)
+        notifyChanged()
     }
 
     /** 从播放队列里点歌：保持当前队列顺序，直接切歌 */
     fun playFromQueue(song: Song) {
+        if (intercept(PlaybackCommand("playFromQueue", song = song))) return
         if (song.key == current?.key) {
             if (!isPlaying) resume()
             return
         }
         start(song)
+        notifyChanged()
     }
 
     /**
@@ -326,6 +439,7 @@ class PlayerController(private val context: Context) {
      * 随机模式下同步维护原始顺序，切回循环模式时顺序依然合理。
      */
     fun playNext(song: Song) {
+        if (intercept(PlaybackCommand("playNext", song = song))) return
         val playing = current
         if (playing == null) {
             // 还没有在播放的歌曲：直接开始播放这首歌
@@ -343,17 +457,21 @@ class PlayerController(private val context: Context) {
                 without + song
             }
         }
+        notifyChanged()
     }
 
     fun removeFromQueue(song: Song) {
+        if (intercept(PlaybackCommand("removeFromQueue", song = song))) return
         if (queue.size <= 1) return
         val index = queue.indexOfFirst { it.key == song.key }
         if (index < 0) return
         queue = queue.filterIndexed { i, _ -> i != index }
+        notifyChanged()
     }
 
     /** 把歌曲追加到播放队列末尾；已在队列里则移动到末尾 */
     fun enqueue(song: Song) {
+        if (intercept(PlaybackCommand("enqueue", song = song))) return
         val playing = current
         if (playing == null) {
             // 还没有在播放的歌曲：直接开始播放这首歌
@@ -362,26 +480,37 @@ class PlayerController(private val context: Context) {
         }
         queue = queue.filter { it.key != song.key } + song
         baseQueue = baseQueue?.let { base -> base.filter { it.key != song.key } + song }
+        notifyChanged()
     }
 
     /** 长按拖动排序：把 from 位置的歌曲移动到 to 位置 */
     fun moveInQueue(from: Int, to: Int) {
+        if (intercept(PlaybackCommand("moveInQueue", from = from, to = to))) return
         if (from == to) return
         if (from !in queue.indices || to !in queue.indices) return
         val list = queue.toMutableList()
         val song = list.removeAt(from)
         list.add(to, song)
         queue = list
+        notifyChanged()
     }
 
     /** 清空队列，只保留正在播放的歌曲 */
     fun clearQueue() {
+        if (intercept(PlaybackCommand("clearQueue"))) return
         val song = current ?: return
         queue = listOf(song)
+        notifyChanged()
     }
 
     /** 调试用：清空当前播放状态，让底栏回到「未在播放」 */
     fun clearPlayback() {
+        if (intercept(PlaybackCommand("clearPlayback"))) return
+        clearPlaybackInternal()
+        notifyChanged()
+    }
+
+    private fun clearPlaybackInternal() {
         cancelSleepTimer()
         lyricJob?.cancel()
         releasePlayer()
@@ -443,6 +572,7 @@ class PlayerController(private val context: Context) {
     }
 
     private fun resume() {
+        var started = false
         synchronized(lock) {
             val mp = player ?: return
             if (!prepared) {
@@ -453,16 +583,23 @@ class PlayerController(private val context: Context) {
             runCatching {
                 mp.start()
                 isPlaying = true
+                started = true
             }
         }
-        publishMedia()
+        if (started) {
+            publishMedia()
+            notifyChanged()
+        }
     }
 
     private fun start(song: Song, autoPlay: Boolean = true, startAtMs: Long = 0L) {
+        currentStartSilent = applyingRemote
         releasePlayer()
         current = song
-        // 记录最近播放（媒体库的播放记录页）
-        PlayHistoryStore.record(context, song)
+        // 记录最近播放（媒体库的播放记录页）；对端同步来的播放不写入本机历史
+        if (!applyingRemote && song.ownerId == null) {
+            PlayHistoryStore.record(context, song)
+        }
         positionMs = startAtMs.coerceAtLeast(0L)
         lyricPositionMs = positionMs
         durationMs = song.durationMs
@@ -480,6 +617,11 @@ class PlayerController(private val context: Context) {
         // 联网歌曲：先解析真实播放地址，再交给 MediaPlayer 流式播放
         if (song.onlineId != null) {
             startOnline(song, autoPlay, startAtMs)
+            return
+        }
+        // 其他设备的本地歌曲：先取缓存或临时传过来
+        if (song.ownerId != null) {
+            startRemoteLocal(song, autoPlay, startAtMs)
             return
         }
 
@@ -501,6 +643,48 @@ class PlayerController(private val context: Context) {
                 ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id)
             }
             mp.setDataSource(context, dataSource)
+        }
+    }
+
+    /** 其他设备的本地歌曲：通过互联层从缓存或临时传输拿到文件后再播放 */
+    private fun startRemoteLocal(song: Song, autoPlay: Boolean, startAtMs: Long) {
+        val resolver = remoteSongResolver
+        if (resolver == null) {
+            error = "无法获取歌曲文件"
+            publishMedia()
+            return
+        }
+        loading = true
+        publishMedia()
+        lyricJob = scope.launch {
+            val resolved = runCatching { resolver(song) }.getOrNull()
+            if (current?.key != song.key) return@launch
+            if (resolved == null) {
+                loading = false
+                error = "无法获取歌曲文件"
+                publishMedia()
+                return@launch
+            }
+            loading = false
+            publishMedia()
+            val lyricText = withContext(Dispatchers.IO) {
+                runCatching { TagReader.loadLyricsText(context, resolved) }.getOrNull()
+            }
+            if (current?.key != song.key) return@launch
+            if (!useOverride(song)) {
+                lyrics = LyricsParser.parse(lyricText)
+            }
+            preparePlayer(song, autoPlay, startAtMs) { mp ->
+                val dataSource = if (resolved.uri.isNotEmpty()) {
+                    Uri.parse(resolved.uri)
+                } else {
+                    ContentUris.withAppendedId(
+                        MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                        resolved.id
+                    )
+                }
+                mp.setDataSource(context, dataSource)
+            }
         }
     }
 
@@ -594,7 +778,9 @@ class PlayerController(private val context: Context) {
         synchronized(lock) {
             player = mp
             prepared = false
-            pendingResume = false
+            // 注意不要在这里清 pendingResume：对端快照可能在文件传输 / 解析地址期间
+            // 就要求播放，新的 preparePlayer 若把它清掉会让接收方永远不开始播放
+            autoPlayWhenPrepared = autoPlay
         }
         try {
             synchronized(lock) {
@@ -604,10 +790,15 @@ class PlayerController(private val context: Context) {
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build()
                 )
+                val volume = if (outputSilent) 0f else 1f
+                mp.setVolume(volume, volume)
                 applyDataSource(mp)
                 mp.setOnPreparedListener { preparedPlayer ->
                     var stale = true
+                    var startedNow = false
+                    var wantStart = false
                     synchronized(lock) {
+                        // 这类回调可能晚于 start()/release()：对象不是当前的直接放弃
                         if (player !== preparedPlayer) return@synchronized
                         stale = false
                         prepared = true
@@ -617,18 +808,40 @@ class PlayerController(private val context: Context) {
                         if (startAtMs > 0L) {
                             runCatching { preparedPlayer.seekTo(startAtMs.toInt()) }
                         }
-                        if (autoPlay || pendingResume) {
+                        wantStart = autoPlayWhenPrepared || pendingResume
+                        if (wantStart) {
                             pendingResume = false
-                            runCatching {
-                                preparedPlayer.start()
-                                isPlaying = true
-                            }
+                            autoPlayWhenPrepared = false
                         }
                     }
                     if (!stale) {
+                        // 本地源已就绪：一起听模式下通知对端，并决定是否等对端也准备好
+                        sourceReadyListener?.invoke(song)
+                        if (wantStart) {
+                            if (syncStartGate?.invoke(song) == true) {
+                                synchronized(lock) {
+                                    if (player === preparedPlayer && prepared && !isPlaying) {
+                                        deferredStartKey = song.key
+                                    }
+                                }
+                            } else {
+                                synchronized(lock) {
+                                    if (player === preparedPlayer && prepared &&
+                                        deferredStartKey != song.key
+                                    ) {
+                                        runCatching {
+                                            preparedPlayer.start()
+                                            isPlaying = true
+                                            startedNow = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         // 准备完成后才能拿到真实时长，补一次系统媒体信息
                         media.updateMetadata(song, durationMs)
                         publishMedia()
+                        if (startedNow && !currentStartSilent) notifyChanged()
                     }
                 }
                 mp.setOnCompletionListener {
@@ -650,11 +863,17 @@ class PlayerController(private val context: Context) {
                                 player?.start()
                             }
                             isPlaying = true
+                            autoPlayWhenPrepared = false
                         }
                         saveState()
                         publishMedia()
+                        if (autoAdvanceAllowed?.invoke() != false) notifyChanged()
+                    } else if (autoAdvanceAllowed?.invoke() == false) {
+                        // 一起听 / 流转时只由一端负责自动切歌，另一端等同步快照
+                        isPlaying = false
+                        publishMedia()
                     } else {
-                        next()
+                        nextInternal()
                     }
                 }
                 mp.setOnErrorListener { _, _, _ ->
@@ -678,6 +897,8 @@ class PlayerController(private val context: Context) {
             player = null
             prepared = false
             pendingResume = false
+            autoPlayWhenPrepared = false
+            deferredStartKey = null
             runCatching {
                 mp?.setOnPreparedListener(null)
                 mp?.setOnCompletionListener(null)
@@ -687,5 +908,138 @@ class PlayerController(private val context: Context) {
             }
         }
         isPlaying = false
+    }
+
+    /** 一起听就绪握手完成后由互联层放行，开始播放当前等待中的歌曲 */
+    fun allowDeferredStart(key: String) {
+        var started = false
+        synchronized(lock) {
+            if (deferredStartKey != key) return
+            deferredStartKey = null
+            val mp = player
+            if (mp != null && prepared && !isPlaying) {
+                runCatching {
+                    mp.start()
+                    isPlaying = true
+                    started = true
+                }
+            }
+        }
+        if (started) {
+            publishMedia()
+            notifyChanged()
+        }
+    }
+
+    /** 应用对端同步过来的播放状态与队列（不再触发本机回发） */
+    fun applyRemoteSnapshot(snap: PlaybackSnapshot) {
+        applyingRemote = true
+        try {
+            playMode = snap.playMode
+            baseQueue = if (snap.playMode == PlayMode.Shuffle) snap.queue.toList() else null
+            val remoteCurrent = snap.current
+            if (remoteCurrent == null) {
+                if (current != null) {
+                    clearPlaybackInternal()
+                } else {
+                    queue = snap.queue
+                    isPlaying = false
+                }
+                return
+            }
+            val localCurrent = current
+            if (localCurrent == null || localCurrent.key != remoteCurrent.key) {
+                queue = snap.queue
+                start(remoteCurrent, autoPlay = snap.isPlaying, startAtMs = snap.positionMs)
+            } else {
+                // 同一首：保留本机当前对象（可能已经解析了本地文件或在线地址）
+                queue = snap.queue.map { if (it.key == localCurrent.key) localCurrent else it }
+                val hasPlayer = synchronized(lock) { player != null }
+                if (snap.isPlaying) {
+                    if (hasPlayer) {
+                        if (!isPlaying) resume()
+                    } else {
+                        synchronized(lock) { pendingResume = true }
+                    }
+                } else {
+                    deferredStartKey = null
+                    if (hasPlayer) {
+                        if (isPlaying) pause()
+                        else synchronized(lock) { autoPlayWhenPrepared = false; pendingResume = false }
+                    } else {
+                        synchronized(lock) { autoPlayWhenPrepared = false; pendingResume = false }
+                    }
+                }
+                val targetPos = snap.positionMs.coerceAtLeast(0L)
+                if (!snap.isPlaying) {
+                    seekInternal(targetPos)
+                } else {
+                    val currentPos = synchronized(lock) {
+                        val mp = player
+                        if (mp != null && prepared) {
+                            runCatching { mp.currentPosition.toLong() }.getOrDefault(positionMs)
+                        } else {
+                            positionMs
+                        }
+                    }
+                    if (abs(currentPos - targetPos) > 1200L) {
+                        seekInternal(targetPos)
+                    }
+                }
+            }
+        } finally {
+            applyingRemote = false
+        }
+    }
+
+    /** 流转模式下执行对端转发过来的控制指令，执行结果仍会通过快照回传给对端 */
+    fun applyRemoteCommand(cmd: PlaybackCommand) {
+        applyingRemoteCommand = true
+        try {
+            when (cmd.action) {
+                "play" -> cmd.song?.let { play(it, cmd.songs) }
+                "toggle" -> toggle()
+                "seek" -> seekTo(cmd.positionMs)
+                "next" -> next()
+                "previous" -> previous()
+                "playFromQueue" -> cmd.song?.let { playFromQueue(it) }
+                "playNext" -> cmd.song?.let { playNext(it) }
+                "removeFromQueue" -> cmd.song?.let { removeFromQueue(it) }
+                "enqueue" -> cmd.song?.let { enqueue(it) }
+                "moveInQueue" -> moveInQueue(cmd.from, cmd.to)
+                "clearQueue" -> clearQueue()
+                "cyclePlayMode" -> cyclePlayMode()
+                "clearPlayback" -> clearPlayback()
+            }
+        } finally {
+            applyingRemoteCommand = false
+        }
+    }
+
+    /** 应用对端发来的进度校正，仅在偏差较大时微调，避免频繁 seek */
+    fun applyRemotePosition(songKey: String, position: Long) {
+        if (current?.key != songKey || !isPlaying) return
+        val target = position.coerceAtLeast(0L)
+        val now = synchronized(lock) {
+            val mp = player
+            if (mp != null && prepared) {
+                runCatching { mp.currentPosition.toLong() }.getOrDefault(positionMs)
+            } else {
+                positionMs
+            }
+        }
+        if (abs(now - target) <= 1200L) return
+        applyingRemote = true
+        try {
+            positionMs = target
+            lyricPositionMs = target
+            synchronized(lock) {
+                val mp = player
+                if (mp != null && prepared) runCatching { mp.seekTo(target.toInt()) }
+            }
+            publishMedia(repost = false)
+        } finally {
+            applyingRemote = false
+        }
     }
 }

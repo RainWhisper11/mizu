@@ -1,5 +1,6 @@
 package com.rainw.saltui.ui.pages
 
+import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -94,12 +95,24 @@ private data class CommentTab(
     val wySongId: String? = null
 )
 
+/** 一页评论的加载结果，带上本次实际抓取到的平台歌曲 */
+private data class CommentLoadResult(
+    val raw: String?,
+    val page: OnlineCommentPage,
+    val wySongId: String?,
+    val onlineSong: OnlineSong
+)
+
 /**
  * 评论区页：顶部用平台标签切换网易云 / QQ，下面是对应平台的评论列表。
  * 网易云的回复挂在评论下方展示；已登录网易云账号时底部可以发布评论。
+ * onMatched 在某个平台第一次解析到对应歌曲时回调，供外层「查看匹配到的歌曲」使用。
  */
 @Composable
-fun CommentPage(song: Song) {
+fun CommentPage(
+    song: Song,
+    onMatched: ((String, OnlineSong) -> Unit)? = null
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     // 酷我 / 酷狗插件自身没有评论接口（官方接口风控 / 需要签名），之前会回退去网易云搜，
@@ -155,29 +168,35 @@ fun CommentPage(song: Song) {
                 withContext(Dispatchers.IO) {
                     if (source == "wy") {
                         // 网易云走原生接口：主列表只保留顶层评论，楼中楼回复挂在评论下方
-                        val wyId = base.wySongId ?: resolveWyIdFor(song, matched)
+                        val hit = resolveOnlineSongFor("wy", song, matched)
+                            ?: throw IOException(notFoundMessage(song, "wy"))
+                        val wyId = if (base.wySongId != null) base.wySongId else wyIdOfOnline(hit)
+                        if (wyId.isNullOrBlank()) throw IOException(notFoundMessage(song, "wy"))
                         val page = NeteaseComments.page(context, wyId, base.nextPage)
-                        Triple<String?, OnlineCommentPage, String?>(base.rawJson, page, wyId)
+                        CommentLoadResult(base.rawJson, page, wyId, hit)
                     } else {
-                        val raw = base.rawJson ?: resolveRawFor(source, song, matched)
+                        val hit = resolveOnlineSongFor(source, song, matched)
+                            ?: throw IOException(notFoundMessage(song, source))
+                        val raw = base.rawJson ?: rawOfOnline(hit, song, source)
                         val page = OnlineMusic.comments(raw, base.nextPage)
-                        Triple<String?, OnlineCommentPage, String?>(raw, page, null)
+                        CommentLoadResult(raw, page, null, hit)
                     }
                 }
             }
             val now = states[source] ?: CommentTab()
             outcome
-                .onSuccess { (raw, page, wyId) ->
+                .onSuccess { loaded ->
+                    onMatched?.invoke(source, loaded.onlineSong)
                     states = states + (
                         source to now.copy(
-                            comments = if (reset) page.comments else now.comments + page.comments,
+                            comments = if (reset) loaded.page.comments else now.comments + loaded.page.comments,
                             nextPage = base.nextPage + 1,
-                            end = page.isEnd || page.comments.isEmpty(),
+                            end = loaded.page.isEnd || loaded.page.comments.isEmpty(),
                             loading = false,
                             loaded = true,
                             error = null,
-                            rawJson = raw,
-                            wySongId = wyId ?: now.wySongId
+                            rawJson = loaded.raw,
+                            wySongId = loaded.wySongId ?: now.wySongId
                         )
                         )
                 }
@@ -720,44 +739,42 @@ private fun platformName(source: String): String = when (source) {
 }
 
 /** 当前歌曲直接带有的指定平台条目（联网歌曲本身，或本地歌曲绑定的网络歌曲） */
-private fun directRaw(source: String, song: Song, matched: OnlineSong?): String? {
+private fun directOnlineSong(source: String, song: Song, matched: OnlineSong?): OnlineSong? {
     val onlineId = song.onlineId
     if (!onlineId.isNullOrBlank() && onlineId.startsWith("$source|")) {
-        val remote = song.remoteJson?.let { runCatching { JSONObject(it) }.getOrNull() }
-        if (remote != null && (remote.optString("id").isNotBlank() || remote.optString("sourceId").isNotBlank())) {
-            return remote.toString()
-        }
-        return JSONObject()
-            .put("id", onlineId)
-            .put("source", source)
-            .put("sourceId", onlineId.substringAfter('|'))
-            .put("title", song.title)
-            .put("artist", song.artist)
-            .toString()
+        return OnlineSong(
+            id = onlineId,
+            title = song.title,
+            artist = song.artist,
+            album = song.album,
+            durationSec = (song.durationMs / 1000L).toInt(),
+            artworkUrl = song.artworkUrl.orEmpty(),
+            source = source,
+            rawJson = song.remoteJson.orEmpty()
+        )
     }
     if (matched != null) {
         val matchedSource = matched.source.ifBlank { matched.id.substringBefore('|') }
-        if (matchedSource == source) {
-            if (matched.rawJson.isNotBlank()) return matched.rawJson
-            return JSONObject()
-                .put("id", matched.id)
-                .put("source", matchedSource)
-                .put("sourceId", matched.id.substringAfter('|'))
-                .put("title", matched.title.ifBlank { song.title })
-                .put("artist", matched.artist.ifBlank { song.artist })
-                .toString()
-        }
+        if (matchedSource == source || matched.id.startsWith("$source|")) return matched
     }
     return null
 }
 
-/** 取指定平台的评论所需条目：有现成的直接用，没有就用歌名 + 歌手去该平台搜第一条 */
-private fun resolveRawFor(source: String, song: Song, matched: OnlineSong?): String {
-    directRaw(source, song, matched)?.let { return it }
+/** 取指定平台的对应歌曲：有现成的直接用，没有就用歌名 + 歌手去该平台搜第一条 */
+private fun resolveOnlineSongFor(source: String, song: Song, matched: OnlineSong?): OnlineSong? {
+    directOnlineSong(source, song, matched)?.let { return it }
     val keyword = keywordOf(song)
-    if (keyword.isBlank()) throw IOException("歌曲信息不足，找不到${platformName(source)}的对应歌曲")
-    val hit = searchHit(source, keyword)
-        ?: throw IOException("没有找到这首歌在${platformName(source)}的对应歌曲")
+    if (keyword.isBlank()) return null
+    return searchHit(source, keyword)
+}
+
+/** 外层「查看匹配到的网易云 / QQ 歌曲」入口：按评论区同样的规则解析对应歌曲 */
+internal fun resolveCommentMatchedSong(context: Context, song: Song, source: String): OnlineSong? {
+    val matched = if (song.onlineId.isNullOrBlank()) OnlineMatchStore.get(context, song.key) else null
+    return resolveOnlineSongFor(source, song, matched)
+}
+
+private fun rawOfOnline(hit: OnlineSong, song: Song, source: String): String {
     if (hit.rawJson.isNotBlank()) return hit.rawJson
     return JSONObject()
         .put("id", hit.id)
@@ -768,17 +785,18 @@ private fun resolveRawFor(source: String, song: Song, matched: OnlineSong?): Str
         .toString()
 }
 
-/** 网易云评论只需要纯数字歌曲 id，优先用歌曲自带 / 本地绑定的条目，否则按歌名 + 歌手搜第一条 */
-private fun resolveWyIdFor(song: Song, matched: OnlineSong?): String {
-    directRaw("wy", song, matched)?.let { raw -> wyIdOfRaw(raw)?.let { return it } }
-    val keyword = keywordOf(song)
-    if (keyword.isBlank()) throw IOException("歌曲信息不足，找不到网易云的对应歌曲")
-    val hit = searchHit("wy", keyword)
-        ?: throw IOException("没有找到这首歌在网易云的对应歌曲")
-    return wyIdOfRaw(hit.rawJson)
-        ?: hit.id.substringAfter('|').takeIf { it.isNotBlank() }
-        ?: throw IOException("没有找到这首歌在网易云的对应歌曲")
+private fun wyIdOfOnline(hit: OnlineSong): String? {
+    if (hit.id.startsWith("wy|")) return hit.id.substringAfter('|').takeIf { it.isNotBlank() }
+    wyIdOfRaw(hit.rawJson)?.let { return it }
+    return hit.id.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
 }
+
+private fun notFoundMessage(song: Song, source: String): String =
+    if (keywordOf(song).isBlank()) {
+        "歌曲信息不足，找不到${platformName(source)}的对应歌曲"
+    } else {
+        "没有找到这首歌在${platformName(source)}的对应歌曲"
+    }
 
 private fun keywordOf(song: Song): String {
     val title = song.title.trim().takeUnless { it.isBlank() || it == "未知曲目" }.orEmpty()

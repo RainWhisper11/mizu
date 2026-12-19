@@ -88,8 +88,11 @@ import com.rainw.saltui.data.DedupeReport
 import com.rainw.saltui.data.DeleteReport
 import com.rainw.saltui.data.FuriganaEngine
 import com.rainw.saltui.data.FuriganaOverrides
+import com.rainw.saltui.data.InterconnectManager
+import com.rainw.saltui.data.BoundPeer
 import com.rainw.saltui.data.Lyrics
 import com.rainw.saltui.data.OnlineMusic
+import com.rainw.saltui.data.OnlineSong
 import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.data.MediaFolderStore
 import com.rainw.saltui.data.NeteaseAccountStore
@@ -118,16 +121,20 @@ import com.rainw.saltui.ui.pages.AboutPage
 import com.rainw.saltui.ui.pages.ArtistChoiceDialog
 import com.rainw.saltui.ui.pages.ArtistPage
 import com.rainw.saltui.ui.pages.CommentPage
+import com.rainw.saltui.ui.pages.resolveCommentMatchedSong
 import com.rainw.saltui.ui.pages.CreatePlaylistDialog
 import com.rainw.saltui.ui.pages.ConfirmDialog
 import com.rainw.saltui.ui.pages.FuriganaEditorDialog
 import com.rainw.saltui.ui.pages.HistoryPage
+import com.rainw.saltui.ui.pages.InterconnectPage
+import com.rainw.saltui.ui.pages.InterconnectRoute
 import com.rainw.saltui.ui.pages.LibraryPage
 import com.rainw.saltui.ui.pages.MatchFailedPage
 import com.rainw.saltui.ui.pages.NeteaseImportDialog
 import com.rainw.saltui.ui.pages.PlaylistDetailPage
 import com.rainw.saltui.ui.pages.PlaylistRow
 import com.rainw.saltui.ui.pages.PlaylistsPage
+import com.rainw.saltui.ui.pages.RankingPage
 import com.rainw.saltui.ui.pages.SettingsPage
 import com.rainw.saltui.ui.pages.SettingsSub
 import com.rainw.saltui.ui.pages.TextInputDialog
@@ -139,9 +146,11 @@ import kotlinx.coroutines.withContext
 
 enum class SaltPage(val label: String, val glyph: Glyph) {
     Library("媒体库", Glyph.Note),
-    Playlists("歌单", Glyph.More),
+    Playlists("歌单", Glyph.LibraryMusic),
+    Ranking("排行榜", Glyph.Chart),
     History("播放记录", Glyph.History),
-    Settings("设置", Glyph.Chevron),
+    Interconnect("互联", Glyph.Wifi),
+    Settings("设置", Glyph.Settings),
     About("关于", Glyph.Info)
 }
 
@@ -156,7 +165,10 @@ private data class PageState(
     // 匹配失败的歌曲临时页
     val matchFailed: Boolean = false,
     // 评论区临时页
-    val comment: Boolean = false
+    val comment: Boolean = false,
+    // 互联子页面与已绑定设备（驱动互联页内部切换动画）
+    val interconnectRoute: String = InterconnectRoute.Home.name,
+    val interconnectPeer: BoundPeer? = null
 )
 
 /** 歌曲操作菜单的来源：列表 / 底栏横三点 / 播放页横三点 */
@@ -241,6 +253,7 @@ fun App() {
         remember(context) { DebugFlags.init(context) }
         val library = rememberLibraryState()
         val player = remember(context) { PlayerController(context) }
+        val interconnect = remember(context) { InterconnectManager(context, player) }
         val overlaySettings = rememberLyricOverlaySettings()
         val progressSettings = rememberProgressBarSettings()
         val update = rememberUpdateManager()
@@ -279,6 +292,9 @@ fun App() {
 
         DisposableEffect(player) {
             onDispose { player.release() }
+        }
+        DisposableEffect(interconnect) {
+            onDispose { interconnect.release() }
         }
 
         // 位置轮询放在后台线程，不依赖界面帧调度，退到后台也能继续推进
@@ -324,6 +340,33 @@ fun App() {
         var pageName by rememberSaveable { mutableStateOf(SaltPage.Library.name) }
         // 版本升级后旧页面名可能已不存在（如「最近播放」被移除），回退到媒体库
         val current = SaltPage.entries.firstOrNull { it.name == pageName } ?: SaltPage.Library
+        var interconnectRouteName by rememberSaveable { mutableStateOf(InterconnectRoute.Home.name) }
+        val interconnectRoute = InterconnectRoute.entries.firstOrNull {
+            it.name == interconnectRouteName
+        } ?: InterconnectRoute.Home
+        // 停在互联页时才能被局域网内其他设备发现；搜索页才主动搜索
+        LaunchedEffect(current, interconnectRoute, interconnect) {
+            val onPage = current == SaltPage.Interconnect
+            interconnect.setDiscoverable(onPage)
+            if (onPage && interconnectRoute == InterconnectRoute.Search &&
+                interconnect.boundPeer == null
+            ) {
+                interconnect.startSearching()
+            } else {
+                interconnect.stopSearching()
+                if (interconnectRoute != InterconnectRoute.Search) {
+                    interconnect.cancelOutgoingPair()
+                }
+            }
+        }
+        // 绑定成功后回到互联首页（展示已绑定设置页）
+        LaunchedEffect(interconnect.boundPeer) {
+            if (interconnect.boundPeer != null &&
+                interconnectRouteName != InterconnectRoute.Home.name
+            ) {
+                interconnectRouteName = InterconnectRoute.Home.name
+            }
+        }
         var searchOpen by rememberSaveable { mutableStateOf(false) }
         // 联网搜索页：从搜索页里的「前往联网搜索」进入
         var onlineSearchOpen by rememberSaveable { mutableStateOf(false) }
@@ -501,6 +544,11 @@ fun App() {
         // 评论区页：当前歌曲与是否打开
         var commentOpen by remember { mutableStateOf(false) }
         var commentSong by remember { mutableStateOf<Song?>(null) }
+        // 评论区各平台抓取评论时实际选中的歌曲（wy / tx），供标题栏三点菜单查看
+        var commentMatchedSongs by remember { mutableStateOf<Map<String, OnlineSong>>(emptyMap()) }
+        var commentMenuOpen by remember { mutableStateOf(false) }
+        // 匹配失败页右上角导出键：是否弹保存为歌单的确认弹窗
+        var saveFailedPlaylistOpen by remember { mutableStateOf(false) }
         val exitSelection: () -> Unit = {
             selectionMode = false
             selectedKeys = emptySet()
@@ -516,8 +564,9 @@ fun App() {
             current == SaltPage.History ->
                 historySongs.filter { it.key in selectedKeys }
 
-            current == SaltPage.Playlists || current == SaltPage.Settings ||
-                current == SaltPage.About -> emptyList()
+            current == SaltPage.Playlists || current == SaltPage.Ranking ||
+                current == SaltPage.Interconnect ||
+                current == SaltPage.Settings || current == SaltPage.About -> emptyList()
 
             else -> library.songs.filter { it.key in selectedKeys }
         }
@@ -799,6 +848,14 @@ fun App() {
                 navBackward = true
                 commentOpen = false
             }
+            // 互联子页按返回：回到互联首页
+            BackHandler(
+                enabled = current == SaltPage.Interconnect &&
+                    interconnectRoute != InterconnectRoute.Home
+            ) {
+                navBackward = true
+                interconnectRouteName = InterconnectRoute.Home.name
+            }
             // 多选模式：返回键先退出多选
             BackHandler(enabled = selectionMode) { exitSelection() }
 
@@ -849,6 +906,7 @@ fun App() {
                     commentOpen -> "评论区"
                     matchFailedOpen -> "匹配失败的歌曲"
                     artistName != null -> artistName ?: ""
+                    current == SaltPage.Interconnect -> interconnectRoute.title
                     current == SaltPage.Playlists && openedNeteaseSheet != null ->
                         openedNeteaseSheet?.name ?: ""
                     current == SaltPage.Playlists && openedPlaylist != null -> openedPlaylist.name
@@ -866,6 +924,7 @@ fun App() {
                     artistName = null
                     matchFailedOpen = false
                     commentOpen = false
+                    interconnectRouteName = InterconnectRoute.Home.name
                     pageName = SaltPage.entries[it].name
                 },
                 // 设置子页面 / 艺术家页 / 匹配失败页：顶栏左侧换成返回键
@@ -892,6 +951,13 @@ fun App() {
                         {
                             navBackward = true
                             settingsSubName = null
+                        }
+                    }
+                    current == SaltPage.Interconnect &&
+                        interconnectRoute != InterconnectRoute.Home -> {
+                        {
+                            navBackward = true
+                            interconnectRouteName = InterconnectRoute.Home.name
                         }
                     }
                     else -> null
@@ -930,6 +996,32 @@ fun App() {
                     }
                 } else {
                     null
+                },
+                // 匹配失败页：右上角导出键，把未匹配到的歌曲保存为歌单
+                onExport = if (matchFailedOpen) {
+                    { saveFailedPlaylistOpen = true }
+                } else {
+                    null
+                },
+                // 评论区页 / 互联页：右上角三点菜单
+                onMore = when {
+                    commentOpen -> {
+                        { commentMenuOpen = true }
+                    }
+                    current == SaltPage.Interconnect &&
+                        interconnectRoute != InterconnectRoute.Trusted -> {
+                        {
+                            navBackward = false
+                            interconnectRouteName = InterconnectRoute.Trusted.name
+                        }
+                    }
+                    else -> null
+                },
+                // 互联页右上角菜单改为设备图标，评论区仍用三点
+                moreGlyph = if (!commentOpen && current == SaltPage.Interconnect) {
+                    Glyph.Devices
+                } else {
+                    Glyph.MoreVert
                 },
                 miniPlayer = {
                     // 多选操作栏固定在底栏上方；键盘弹起时整组藏掉，收起时滑入
@@ -988,7 +1080,7 @@ fun App() {
                                         onDelete = {
                                             val sheetId = openedNeteaseSheet?.id
                                             val ids = neteaseSelected.mapNotNull {
-                                                NeteasePlaylists.wyIdOf(it)
+                                                NeteasePlaylists.wyIdOf(context, it)
                                             }
                                             if (sheetId != null && ids.isNotEmpty()) {
                                                 scope.launch {
@@ -1088,7 +1180,12 @@ fun App() {
                         artistName,
                         navBackward,
                         matchFailedOpen,
-                        commentOpen
+                        commentOpen,
+                        interconnectRouteName.takeIf { name ->
+                            interconnect.boundPeer == null ||
+                                name == InterconnectRoute.Trusted.name
+                        } ?: InterconnectRoute.Home.name,
+                        interconnect.boundPeer
                     ),
                     transitionSpec = {
                         // 进出页面都做位移：前进时新页从右滑入、旧页向左让开，
@@ -1115,7 +1212,12 @@ fun App() {
                     // 评论区临时页：盖在进入前的页面之上，同样使用整页切换动画
                     val commentSongOfState = commentSong
                     if (state.comment && commentSongOfState != null) {
-                        CommentPage(song = commentSongOfState)
+                        CommentPage(
+                            song = commentSongOfState,
+                            onMatched = { source, onlineSong ->
+                                commentMatchedSongs = commentMatchedSongs + (source to onlineSong)
+                            }
+                        )
                     } else if (state.matchFailed) {
                         // 匹配失败的歌曲临时页：盖在进入前的页面之上，同样使用整页切换动画
                         MatchFailedPage(
@@ -1358,6 +1460,20 @@ fun App() {
                                 )
                             }
                         }
+                        SaltPage.Ranking -> RankingPage(
+                            currentKey = player.current?.key,
+                            onPlay = { song, list ->
+                                if (song.key == player.current?.key) {
+                                    openPlayer(playerPage)
+                                } else {
+                                    player.play(song, list)
+                                }
+                            },
+                            onPlayNext = playNextWithToast,
+                            onShowActions = { song, list ->
+                                actionTarget = SongActionTarget(song, list, null)
+                            }
+                        )
                         SaltPage.History -> HistoryPage(
                             songs = historySongs,
                             currentKey = player.current?.key,
@@ -1395,6 +1511,17 @@ fun App() {
                             },
                             onShowActions = { song, list ->
                                 actionTarget = SongActionTarget(song, list, null)
+                            }
+                        )
+                        SaltPage.Interconnect -> InterconnectPage(
+                            manager = interconnect,
+                            route = InterconnectRoute.entries.firstOrNull {
+                                it.name == state.interconnectRoute
+                            } ?: InterconnectRoute.Home,
+                            peer = state.interconnectPeer,
+                            onRouteChange = {
+                                navBackward = false
+                                interconnectRouteName = it.name
                             }
                         )
                         SaltPage.Settings -> SettingsPage(
@@ -1591,6 +1718,8 @@ fun App() {
                             when {
                                 names.size == 1 -> {
                                     settleClose(900f)
+                                    commentOpen = false
+                                    matchFailedOpen = false
                                     artistName = names.first()
                                 }
                                 names.size > 1 -> artistChoices = names
@@ -1601,6 +1730,7 @@ fun App() {
                             val song = player.current
                             if (song != null) {
                                 commentSong = song
+                                commentMatchedSongs = emptyMap()
                                 settleClose(900f)
                                 searchOpen = false
                                 onlineSearchOpen = false
@@ -1616,6 +1746,10 @@ fun App() {
                             onlineSearchOpen = false
                             navBackward = false
                             openedPlaylistId = null
+                            // 从评论区或匹配失败页展开播放器再点 Aa：清掉临时页，否则设置页会被它挡住
+                            commentOpen = false
+                            matchFailedOpen = false
+                            artistName = null
                             settingsSubName = SettingsSub.LyricStyle.name
                             pageName = SaltPage.Settings.name
                         }
@@ -1643,9 +1777,85 @@ fun App() {
                     onSelect = {
                         artistChoices = null
                         settleClose(900f)
+                        commentOpen = false
+                        matchFailedOpen = false
                         artistName = it
                     },
                     onDismiss = { artistChoices = null }
+                )
+            }
+
+            // 评论区标题栏三点菜单：查看并播放抓取评论时匹配到的平台歌曲
+            if (commentMenuOpen) {
+                val playMatched: (String) -> Unit = { source ->
+                    val cached = commentMatchedSongs[source]
+                    if (cached != null) {
+                        val converted = cached.toSong()
+                        player.play(converted, listOf(converted))
+                        openPlayer(0)
+                    } else {
+                        val base = commentSong
+                        if (base == null) {
+                            Toast.makeText(context, "还没有进入评论区", Toast.LENGTH_SHORT).show()
+                        } else {
+                            scope.launch {
+                                val hit = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        resolveCommentMatchedSong(context, base, source)
+                                    }.getOrNull()
+                                }
+                                if (hit == null) {
+                                    val name = if (source == "wy") "网易云" else "QQ"
+                                    Toast.makeText(
+                                        context,
+                                        "没有找到这首歌在${name}的对应歌曲",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    commentMatchedSongs = commentMatchedSongs + (source to hit)
+                                    val converted = hit.toSong()
+                                    player.play(converted, listOf(converted))
+                                    openPlayer(0)
+                                }
+                            }
+                        }
+                    }
+                }
+                AppOptionDialog(
+                    title = "评论区",
+                    options = listOf(
+                        "wy" to "查看匹配到的网易云歌曲",
+                        "tx" to "查看匹配到的QQ歌曲"
+                    ),
+                    selected = null,
+                    onDismissRequest = { commentMenuOpen = false },
+                    onPick = { source -> playMatched(source) }
+                )
+            }
+
+            // 匹配失败页导出：把未匹配到的歌曲保存为本地歌单
+            if (saveFailedPlaylistOpen) {
+                ConfirmDialog(
+                    title = "保存为歌单",
+                    message = "将未匹配到的歌曲保存为歌单？",
+                    confirmText = "确定",
+                    onConfirm = {
+                        saveFailedPlaylistOpen = false
+                        if (matchFailedSongs.isEmpty()) {
+                            Toast.makeText(context, "没有未匹配到的歌曲", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val created = playlists.createWithSongs(
+                                "未匹配到的歌曲",
+                                matchFailedSongs
+                            )
+                            Toast.makeText(
+                                context,
+                                "已保存为歌单「${created.name}」",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    onDismiss = { saveFailedPlaylistOpen = false }
                 )
             }
 
@@ -1655,8 +1865,8 @@ fun App() {
                 var showCreatePlaylist by remember { mutableStateOf(false) }
                 // 底栏菜单里的本地 / 网易云切换
                 var pickerNetease by remember { mutableStateOf(false) }
-                // 这批歌里能推到网易云的 id（本地 / 其它平台的歌曲没有）
-                val wyIds = addingSongs.mapNotNull { NeteasePlaylists.wyIdOf(it) }
+                // 这批歌里能推到网易云的 id（含已绑定网易云歌曲的本地歌曲）
+                val wyIds = addingSongs.mapNotNull { NeteasePlaylists.wyIdOf(context, it) }
                 val pickerLoggedIn = neteaseCookie.contains("MUSIC_U=")
                 LaunchedEffect(pickerNetease) {
                     if (pickerNetease && pickerLoggedIn && !NeteasePlaylists.loaded) {
@@ -2213,7 +2423,7 @@ fun App() {
                                 actionTarget = null
                                 when {
                                     neteaseSheetId != null -> {
-                                        val trackId = NeteasePlaylists.wyIdOf(song)
+                                        val trackId = NeteasePlaylists.wyIdOf(context, song)
                                         if (trackId == null) {
                                             Toast.makeText(
                                                 context,

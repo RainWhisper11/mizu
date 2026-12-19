@@ -309,6 +309,69 @@ object OnlineMusic {
         return title to all
     }
 
+    /** 当前音源文件包含的全部排行榜分组（网易云 / QQ / 酷狗等，由插件现场返回） */
+    fun topLists(): List<OnlineChartGroup> {
+        val result = call("getTopLists", "[]")
+        if (!result.optBoolean("ok")) {
+            throw IOException(result.optString("error").ifBlank { "获取排行榜失败" })
+        }
+        val groupsArray = result.optJSONArray("data") ?: return emptyList()
+        val groups = ArrayList<OnlineChartGroup>(groupsArray.length())
+        for (i in 0 until groupsArray.length()) {
+            val group = groupsArray.optJSONObject(i) ?: continue
+            val array = group.optJSONArray("data") ?: continue
+            val charts = ArrayList<OnlineChart>(array.length())
+            for (j in 0 until array.length()) {
+                val item = array.optJSONObject(j) ?: continue
+                val id = item.optString("id")
+                if (id.isBlank()) continue
+                charts += OnlineChart(
+                    id = id,
+                    title = item.optString("title").ifBlank { "未命名榜单" },
+                    source = item.optString("source"),
+                    artworkUrl = item.optString("artwork"),
+                    rawJson = item.toString()
+                )
+            }
+            if (charts.isNotEmpty()) {
+                groups += OnlineChartGroup(
+                    title = group.optString("title").ifBlank { "排行榜" },
+                    charts = charts
+                )
+            }
+        }
+        return groups
+    }
+
+    /** 取某个榜单的一页歌曲；chartRawJson 原样传回插件，page 从 1 开始 */
+    fun topListDetail(chartRawJson: String, page: Int): OnlineChartPage {
+        val args = JSONArray()
+            .put(JSONObject(chartRawJson))
+            .put(page)
+            .toString()
+        val result = call("getTopListDetail", args)
+        if (!result.optBoolean("ok")) {
+            throw IOException(result.optString("error").ifBlank { "获取榜单歌曲失败" })
+        }
+        val data = result.optJSONObject("data") ?: return OnlineChartPage(emptyList(), true)
+        val array = data.optJSONArray("musicList") ?: JSONArray()
+        val songs = ArrayList<OnlineSong>(array.length())
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            songs += OnlineSong(
+                id = item.optString("id"),
+                title = item.optString("title"),
+                artist = item.optString("artist"),
+                album = item.optString("album"),
+                durationSec = item.optInt("duration"),
+                artworkUrl = item.optString("artwork"),
+                source = item.optString("source"),
+                rawJson = item.toString()
+            )
+        }
+        return OnlineChartPage(songs = songs, isEnd = data.optBoolean("isEnd"))
+    }
+
     private fun call(name: String, argsJson: String): JSONObject {
         val raw = runOnJsThread {
             val engine = ensureEngine()

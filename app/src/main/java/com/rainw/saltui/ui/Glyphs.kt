@@ -4,9 +4,14 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.Chat
+import androidx.compose.material.icons.outlined.Devices
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.LibraryMusic
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Cast
-import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
@@ -22,6 +27,7 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Leaderboard
 import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Menu
@@ -45,13 +51,12 @@ import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.unit.dp
 
@@ -60,7 +65,8 @@ enum class Glyph {
     SkipPrev, SkipNext, Repeat, Timer, Wave, ListBullet, Broadcast, Down, Translate,
     Back, Close, MoreVert, Plus, Shuffle, Sort, Checklist, Delete, PlaylistAdd, Remove, Check,
     RepeatOne, Download, LibraryAdd, Share, Refresh, Link, Info, InfoCircle, History,
-    Heart, HeartBorder, Edit, Copy, SelectAll, Deselect, Comment
+    Heart, HeartBorder, Edit, Copy, SelectAll, Deselect, Comment, Wifi, Chart,
+    TimerOutline, LibraryMusic, Settings, Devices
 }
 
 private fun Glyph.vector(): ImageVector = when (this) {
@@ -97,7 +103,7 @@ private fun Glyph.vector(): ImageVector = when (this) {
     Glyph.Share -> Icons.Rounded.Share
     Glyph.Refresh -> Icons.Rounded.Refresh
     Glyph.Link -> Icons.Rounded.Link
-    Glyph.Info -> BareInfo
+    Glyph.Info -> Icons.Outlined.Info
     Glyph.InfoCircle -> Icons.Rounded.Info
     Glyph.History -> Icons.Rounded.History
     Glyph.Heart -> Icons.Rounded.Favorite
@@ -106,25 +112,13 @@ private fun Glyph.vector(): ImageVector = when (this) {
     Glyph.Copy -> Icons.Rounded.ContentCopy
     Glyph.SelectAll -> Icons.Rounded.SelectAll
     Glyph.Deselect -> Icons.Rounded.Deselect
-    Glyph.Comment -> Icons.Rounded.Chat
-}
-
-/** 不带圆圈的 i：一个点加一根竖线，和侧栏其它线条图标更统一 */
-private val BareInfo: ImageVector by lazy {
-    ImageVector.Builder(
-        name = "BareInfo",
-        defaultWidth = 24.dp,
-        defaultHeight = 24.dp,
-        viewportWidth = 24f,
-        viewportHeight = 24f
-    ).apply {
-        addPath(
-            pathData = PathParser()
-                .parsePathString("M11 10.2h2v7.2h-2z M11 6.6h2v2.3h-2z")
-                .toNodes(),
-            fill = SolidColor(Color.Black)
-        )
-    }.build()
+    Glyph.Comment -> Icons.Outlined.Chat
+    Glyph.Wifi -> Icons.Rounded.Wifi
+    Glyph.Chart -> Icons.Rounded.Leaderboard
+    Glyph.TimerOutline -> Icons.Outlined.Timer
+    Glyph.LibraryMusic -> Icons.Outlined.LibraryMusic
+    Glyph.Settings -> Icons.Outlined.Settings
+    Glyph.Devices -> Icons.Outlined.Devices
 }
 
 @Composable

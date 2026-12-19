@@ -25,10 +25,14 @@ data class Song(
     /** 联网歌曲的封面地址 */
     val artworkUrl: String? = null,
     /** 联网歌曲的插件原始条目，取链 / 取词时原样传回 */
-    val remoteJson: String? = null
+    val remoteJson: String? = null,
+    /** 互联同步时沿用的原设备歌曲 key（为空时按本机规则计算） */
+    val keyOverride: String? = null,
+    /** 互联快照里本地文件所属设备 id；本机原始歌曲为空，来自其他设备的本地歌曲为该设备 id */
+    val ownerId: String? = null
 ) {
     val key: String
-        get() = when {
+        get() = keyOverride ?: when {
             onlineId != null -> "online:$onlineId"
             uri.isNotEmpty() -> uri
             else -> "ms:$id"

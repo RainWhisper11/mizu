@@ -351,11 +351,33 @@ object NeteasePlaylists {
         clearCovers(context)
     }
 
-    /** 网易云歌曲的 id（本地 / 其它平台的歌曲没有） */
-    fun wyIdOf(song: Song): Long? = song.onlineId
-        ?.takeIf { it.startsWith("wy|") }
-        ?.substringAfter('|')
-        ?.toLongOrNull()
+    /**
+     * 网易云歌曲的 id：联网网易云歌曲直接取 onlineId；
+     * 本地歌曲绑定了网易云歌曲时用绑定条目的 id；其它平台歌曲没有。
+     */
+    fun wyIdOf(context: Context, song: Song): Long? {
+        val direct = song.onlineId
+            ?.takeIf { it.startsWith("wy|") }
+            ?.substringAfter('|')
+            ?.toLongOrNull()
+        if (direct != null) return direct
+        if (!song.onlineId.isNullOrBlank()) return null
+        val matched = OnlineMatchStore.get(context, song.key) ?: return null
+        val isWy = matched.id.startsWith("wy|") ||
+            matched.source == "wy" ||
+            matched.rawJson.contains("\"source\":\"wy\"")
+        if (!isWy) return null
+        val idText = if (matched.id.startsWith("wy|")) {
+            matched.id.substringAfter('|')
+        } else {
+            runCatching {
+                val json = JSONObject(matched.rawJson)
+                val sourceId = json.optString("sourceId")
+                if (sourceId.isNotBlank()) sourceId else json.optString("id").substringAfter('|')
+            }.getOrNull().orEmpty()
+        }
+        return idText.toLongOrNull()
+    }
 
     private const val COVER_PREFS = "netease_playlist_covers"
     private const val KEY_COVERS = "covers"

@@ -97,6 +97,12 @@ fun SidebarScaffold(
     showSearch: Boolean = true,
     // 顶栏右上角的刷新键（歌单列表的网易云页用）
     onRefresh: (() -> Unit)? = null,
+    // 顶栏右上角的导出键（匹配失败页保存歌单用）
+    onExport: (() -> Unit)? = null,
+    // 顶栏右上角的三点菜单（评论区 / 互联页用）
+    onMore: (() -> Unit)? = null,
+    // 右上角菜单按钮的图标：默认三点，互联页用设备图标
+    moreGlyph: Glyph = Glyph.MoreVert,
     // 子页面：顶栏左侧显示返回键而不是菜单键
     onBack: (() -> Unit)? = null,
     miniPlayer: @Composable () -> Unit,
@@ -135,7 +141,10 @@ fun SidebarScaffold(
                         onBack = onBack,
                         onSearch = onSearch,
                         showSearch = showSearch,
-                        onRefresh = onRefresh
+                        onRefresh = onRefresh,
+                        onExport = onExport,
+                        onMore = onMore,
+                        moreGlyph = moreGlyph
                     )
                     Box(modifier = Modifier.weight(1f).clipToBounds()) { content() }
                     miniPlayer()
@@ -263,7 +272,10 @@ fun SidebarScaffold(
                         onBack = onBack,
                         onSearch = onSearch,
                         showSearch = showSearch,
-                        onRefresh = onRefresh
+                        onRefresh = onRefresh,
+                        onExport = onExport,
+                        onMore = onMore,
+                        moreGlyph = moreGlyph
                     )
                     Box(modifier = Modifier.weight(1f).clipToBounds()) { content() }
                     miniPlayer()
@@ -297,7 +309,10 @@ private fun TopBar(
     onBack: (() -> Unit)?,
     onSearch: () -> Unit,
     showSearch: Boolean,
-    onRefresh: (() -> Unit)? = null
+    onRefresh: (() -> Unit)? = null,
+    onExport: (() -> Unit)? = null,
+    onMore: (() -> Unit)? = null,
+    moreGlyph: Glyph = Glyph.MoreVert
 ) {
     Row(
         modifier = Modifier
@@ -326,6 +341,12 @@ private fun TopBar(
         }
         if (onRefresh != null) {
             GlyphButton(glyph = Glyph.Refresh, onClick = onRefresh, indication = null)
+        }
+        if (onExport != null) {
+            GlyphButton(glyph = Glyph.Download, onClick = onExport, indication = null)
+        }
+        if (onMore != null) {
+            GlyphButton(glyph = moreGlyph, onClick = onMore, indication = null)
         }
     }
 }
@@ -435,7 +456,8 @@ private fun SidebarRow(
         label = "sidebarPress"
     )
     val light = SaltTheme.colors.background.luminance() > 0.5f
-    val fill = if (light) RippleColorLight else RippleColorDark
+    // 暗色模式侧栏底色很深，按压色需要比列表波纹更浅才看得清；浅色模式保持原样
+    val fill = if (light) RippleColorLight else Color(0xFF3A3A3C)
     Row(
         modifier = Modifier
             .fillMaxWidth()

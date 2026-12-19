@@ -890,7 +890,7 @@ private fun PlayerBottom(
                 onClick = { controller.cyclePlayMode() }
             )
             PlayerIconButton(
-                glyph = Glyph.Timer,
+                glyph = if (controller.sleepTimerEndsAt > 0L) Glyph.Timer else Glyph.TimerOutline,
                 size = 22.dp,
                 tint = if (controller.sleepTimerEndsAt > 0L) {
                     Color.White

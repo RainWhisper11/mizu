@@ -32,6 +32,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.moriafly.salt.ui.SaltTheme
+import com.rainw.saltui.data.InterconnectFileCache
 import com.rainw.saltui.data.Song
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -74,6 +75,26 @@ object ArtCache {
         // 联网歌曲：封面是远程地址，先查磁盘缓存再下载，冷启动不用每次重下
         song.artworkUrl?.let { url ->
             if (url.isNotBlank()) return loadFromUrl(context, url, sizePx)
+        }
+        // 来自其他设备的本地歌曲：文件还没落到本机时 URI 为空，封面要去互联缓存里找
+        if (song.ownerId != null) {
+            val cached = InterconnectFileCache.resolve(song.key)
+            val uri = when {
+                cached != null && cached.isFile -> Uri.fromFile(cached)
+                song.uri.isNotEmpty() -> Uri.parse(song.uri)
+                else -> null
+            }
+            if (uri != null) {
+                return runCatching {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(context, uri)
+                        retriever.embeddedPicture?.let { decodeScaled(it, sizePx) }
+                    } finally {
+                        runCatching { retriever.release() }
+                    }
+                }.getOrNull()
+            }
         }
         if (song.uri.isNotEmpty()) {
             return runCatching {
@@ -158,9 +179,12 @@ object ArtCache {
 @Composable
 fun rememberAlbumArt(song: Song, sizePx: Int = 256): ImageBitmap? {
     val context = LocalContext.current
+    // 对端本地歌曲在缓存文件传输完成后递增版本号，触发重新读取内嵌封面
+    val cacheVersion = if (song.ownerId != null) InterconnectFileCache.version else 0
     val art by produceState<ImageBitmap?>(
         initialValue = ArtCache.peek(song, sizePx),
-        key1 = "${song.key}@$sizePx"
+        key1 = "${song.key}@$sizePx",
+        key2 = cacheVersion
     ) {
         // 换歌时必须重新读取，不能因为旧封面非空就跳过
         value = withContext(Dispatchers.IO) { ArtCache.load(context, song, sizePx) }

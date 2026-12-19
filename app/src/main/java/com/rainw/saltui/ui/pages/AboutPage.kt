@@ -63,6 +63,17 @@ fun AboutPage() {
         item {
             PressRippleArea {
                 Item(
+                    onClick = { open("https://pd.qq.com/hs/dif60lzrti?b=29&b=29") },
+                    text = "音源",
+                    sub = "glory",
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
+        }
+        item { ItemSpacer() }
+        item {
+            PressRippleArea {
+                Item(
                     onClick = { open("https://github.com/Moriafly/SaltPlayerSource") },
                     text = "抄袭目标",
                     sub = "Salt Player",
@@ -77,17 +88,6 @@ fun AboutPage() {
                     onClick = { open("https://github.com/Moriafly/SaltUI") },
                     text = "组件库",
                     sub = "SaltUI",
-                    arrowType = ItemArrowType.Arrow
-                )
-            }
-        }
-        item { ItemSpacer() }
-        item {
-            PressRippleArea {
-                Item(
-                    onClick = { open("https://pd.qq.com/hs/dif60lzrti?b=29&b=29") },
-                    text = "音源",
-                    sub = "glory",
                     arrowType = ItemArrowType.Arrow
                 )
             }

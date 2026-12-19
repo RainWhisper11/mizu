@@ -502,6 +502,7 @@ internal fun ResetDefaultsButton(onClick: () -> Unit) {
 internal fun ConfirmDialog(
     title: String,
     message: String,
+    confirmText: String = "确认",
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -545,7 +546,7 @@ internal fun ConfirmDialog(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "确认",
+                    text = confirmText,
                     color = SaltTheme.colors.highlight,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
