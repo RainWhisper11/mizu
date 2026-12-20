@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Leaderboard
 import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MoreVert
@@ -61,7 +62,7 @@ import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.unit.dp
 
 enum class Glyph {
-    Menu, Search, Play, Pause, More, Note, Chevron,
+    Menu, Search, Play, Pause, More, Note, Lyrics, Chevron,
     SkipPrev, SkipNext, Repeat, Timer, Wave, ListBullet, Broadcast, Down, Translate,
     Back, Close, MoreVert, Plus, Shuffle, Sort, Checklist, Delete, PlaylistAdd, Remove, Check,
     RepeatOne, Download, LibraryAdd, Share, Refresh, Link, Info, InfoCircle, History,
@@ -76,6 +77,7 @@ private fun Glyph.vector(): ImageVector = when (this) {
     Glyph.Pause -> Icons.Rounded.Pause
     Glyph.More -> Icons.Rounded.MoreHoriz
     Glyph.Note -> Icons.Rounded.MusicNote
+    Glyph.Lyrics -> Icons.Rounded.Lyrics
     Glyph.Chevron -> Icons.Rounded.KeyboardArrowRight
     Glyph.Down -> Icons.Rounded.KeyboardArrowDown
     Glyph.SkipPrev -> Icons.Rounded.SkipPrevious

@@ -52,6 +52,7 @@ import com.rainw.saltui.data.InterconnectMode
 import com.rainw.saltui.data.LinkState
 import com.rainw.saltui.data.OutgoingPair
 import com.rainw.saltui.ui.AppOptionDialog
+import com.rainw.saltui.ui.DialogActionButton
 import com.rainw.saltui.ui.Glyph
 import com.rainw.saltui.ui.GlyphIcon
 import com.rainw.saltui.ui.PressRippleArea
@@ -480,14 +481,12 @@ private fun IncomingPairDialog(pair: IncomingPair, manager: InterconnectManager)
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
+                DialogActionButton(
                     text = "取消",
                     color = SaltTheme.colors.subText,
                     fontSize = 15.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { manager.cancelIncomingPair() }
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                    verticalPadding = 6,
+                    onClick = { manager.cancelIncomingPair() }
                 )
             }
         }
@@ -570,28 +569,21 @@ private fun OutgoingPairDialog(pair: OutgoingPair, manager: InterconnectManager)
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
+                DialogActionButton(
                     text = "取消",
                     color = SaltTheme.colors.subText,
                     fontSize = 15.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { manager.cancelOutgoingPair() }
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                    verticalPadding = 6,
+                    onClick = { manager.cancelOutgoingPair() }
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Text(
+                DialogActionButton(
                     text = if (pair.submitting) "验证中..." else "确定",
                     color = if (canSubmit) SaltTheme.colors.highlight else SaltTheme.colors.subText,
                     fontSize = 15.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            enabled = canSubmit
-                        ) { manager.submitPairCode(code) }
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                    enabled = canSubmit,
+                    verticalPadding = 6,
+                    onClick = { manager.submitPairCode(code) }
                 )
             }
         }

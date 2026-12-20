@@ -30,6 +30,7 @@ import androidx.compose.ui.window.Dialog
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.moriafly.salt.ui.UnstableSaltUiApi
+import com.rainw.saltui.ui.DialogActionButton
 
 /** 单行文本输入弹窗：新建歌单、签名等处共用同一套样式 */
 @OptIn(UnstableSaltUiApi::class)
@@ -86,24 +87,18 @@ fun TextInputDialog(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
+                DialogActionButton(
                     text = "取消",
                     color = SaltTheme.colors.subText,
                     fontSize = 15.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onDismiss() }
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                    onClick = onDismiss
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Text(
+                DialogActionButton(
                     text = "确定",
                     color = SaltTheme.colors.highlight,
                     fontSize = 15.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onConfirm(value.trim()) }
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                    onClick = { onConfirm(value.trim()) }
                 )
             }
         }

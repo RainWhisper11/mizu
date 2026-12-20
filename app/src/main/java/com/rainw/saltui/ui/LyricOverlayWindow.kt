@@ -59,6 +59,7 @@ import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.rainw.saltui.data.LyricOverlaySettings
 import com.rainw.saltui.data.LyricOverlayStyle
+import com.rainw.saltui.data.OverlayPermission
 import com.rainw.saltui.data.PlayerController
 import com.rainw.saltui.data.ProgressBarSettings
 import kotlinx.coroutines.delay
@@ -120,8 +121,11 @@ fun LyricOverlayWindow(
 ) {
     val context = LocalContext.current
     val style = settings.style
-    // 权限只在开关打开时检查一次，避免每帧调用
-    val permitted = remember(style.enabled) { Settings.canDrawOverlays(context) }
+    // 权限只在开关打开时检查一次，避免每帧调用；手动信任后跳过系统检测
+    val trusted = OverlayPermission.trusted
+    val permitted = remember(style.enabled, trusted) {
+        trusted || Settings.canDrawOverlays(context)
+    }
     val host = remember { OverlayHost() }
     val handle = remember { OverlayHandle() }
     val density = LocalDensity.current
@@ -415,7 +419,10 @@ fun ProgressBarOverlayWindow(
 ) {
     val context = LocalContext.current
     val style = settings.style
-    val permitted = remember(style.enabled) { Settings.canDrawOverlays(context) }
+    val trusted = OverlayPermission.trusted
+    val permitted = remember(style.enabled, trusted) {
+        trusted || Settings.canDrawOverlays(context)
+    }
     val host = remember { OverlayHost() }
     val handle = remember { OverlayHandle() }
     val density = LocalDensity.current

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -73,6 +74,7 @@ fun ArtistPage(
     var selected by rememberSaveable(artist) { mutableStateOf("local") }
     var states by remember(artist) { mutableStateOf<Map<String, ArtistTab>>(emptyMap()) }
     var sortOpen by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
 
     fun loadMore(source: String, reset: Boolean) {
         val state = if (reset) ArtistTab() else states[source] ?: ArtistTab()
@@ -146,18 +148,23 @@ fun ArtistPage(
                 )
             }
         }
-        SongListToolbar(
-            count = songs.size,
-            onShufflePlay = {
-                val pool = songs.filter { it.key != currentKey }
-                val pick = pool.randomOrNull() ?: songs.randomOrNull()
-                if (pick != null) onPlay(pick, songs)
-            },
-            onSort = { sortOpen = true },
-            selectionMode = false,
-            onToggleSelection = {}
-        )
-        Box(modifier = Modifier.weight(1f)) {
+        AutoHideToolbar(
+            listState = listState,
+            modifier = Modifier.weight(1f),
+            toolbar = {
+                SongListToolbar(
+                    count = songs.size,
+                    onShufflePlay = {
+                        val pool = songs.filter { it.key != currentKey }
+                        val pick = pool.randomOrNull() ?: songs.randomOrNull()
+                        if (pick != null) onPlay(pick, songs)
+                    },
+                    onSort = { sortOpen = true },
+                    selectionMode = false,
+                    onToggleSelection = {}
+                )
+            }
+        ) {
             when {
                 selected != "local" && tab != null && tab.loading && tab.songs.isEmpty() ->
                     ArtistHint("正在获取…")
@@ -166,8 +173,12 @@ fun ArtistPage(
                 songs.isEmpty() ->
                     ArtistHint(if (selected == "local") "本地没有这位歌手的歌曲" else "没有找到这位歌手的歌曲")
                 else -> LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 24.dp)
+                    contentPadding = PaddingValues(
+                        top = SongListToolbarHeight,
+                        bottom = 24.dp
+                    )
                 ) {
                     items(count = songs.size, key = { songs[it].key }) { index ->
                         val song = songs[index]

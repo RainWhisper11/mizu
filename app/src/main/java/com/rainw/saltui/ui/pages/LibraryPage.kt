@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -114,6 +115,7 @@ fun LibraryPage(
     }
     val needsPermission = library.folders.isEmpty() && !granted
     var sortOpen by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
 
     when {
         needsPermission -> {
@@ -167,21 +169,30 @@ fun LibraryPage(
         }
 
         else -> {
-            Column(modifier = Modifier.fillMaxSize()) {
-                SongListToolbar(
-                    count = songs.size,
-                    onShufflePlay = onShufflePlay,
-                    onSort = { sortOpen = true },
-                    selectionMode = selectionMode,
-                    onToggleSelection = {
-                        if (selectionMode) onExitSelection() else onEnterSelection()
-                    },
-                    allSelected = allSelected,
-                    onToggleSelectAll = onToggleSelectAll
-                )
+            AutoHideToolbar(
+                listState = listState,
+                modifier = Modifier.fillMaxSize(),
+                toolbar = {
+                    SongListToolbar(
+                        count = songs.size,
+                        onShufflePlay = onShufflePlay,
+                        onSort = { sortOpen = true },
+                        selectionMode = selectionMode,
+                        onToggleSelection = {
+                            if (selectionMode) onExitSelection() else onEnterSelection()
+                        },
+                        allSelected = allSelected,
+                        onToggleSelectAll = onToggleSelectAll
+                    )
+                }
+            ) {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 12.dp)
+                    contentPadding = PaddingValues(
+                        top = SongListToolbarHeight,
+                        bottom = 12.dp
+                    )
                 ) {
                     items(
                         count = songs.size,

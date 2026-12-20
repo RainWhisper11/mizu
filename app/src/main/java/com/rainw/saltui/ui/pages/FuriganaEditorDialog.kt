@@ -40,6 +40,7 @@ import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.FuriganaEngine
 import com.rainw.saltui.data.FuriganaOverrides
+import com.rainw.saltui.ui.DialogActionButton
 import com.rainw.saltui.data.Lyrics
 import com.rainw.saltui.data.Song
 import kotlinx.coroutines.Dispatchers
@@ -134,35 +135,27 @@ internal fun FuriganaEditorDialog(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                DialogAction(text = "恢复自动", color = SaltTheme.colors.subText) {
-                    onRestore()
-                }
+                DialogActionButton(
+                    text = "恢复自动",
+                    color = SaltTheme.colors.subText,
+                    onClick = onRestore
+                )
                 Spacer(modifier = Modifier.width(4.dp))
-                DialogAction(text = "取消", color = SaltTheme.colors.subText) {
-                    onDismiss()
-                }
+                DialogActionButton(
+                    text = "取消",
+                    color = SaltTheme.colors.subText,
+                    onClick = onDismiss
+                )
                 Spacer(modifier = Modifier.width(4.dp))
-                DialogAction(text = "保存", color = SaltTheme.colors.highlight) {
-                    val current = text
-                    if (!current.isNullOrBlank()) onSave(current)
-                }
+                DialogActionButton(
+                    text = "保存",
+                    color = SaltTheme.colors.highlight,
+                    onClick = {
+                        val current = text
+                        if (!current.isNullOrBlank()) onSave(current)
+                    }
+                )
             }
         }
     }
-}
-
-@Composable
-private fun DialogAction(text: String, color: androidx.compose.ui.graphics.Color, onClick: () -> Unit) {
-    Text(
-        text = text,
-        color = color,
-        fontSize = 14.sp,
-        modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) { onClick() }
-            .padding(horizontal = 12.dp, vertical = 8.dp)
-    )
 }

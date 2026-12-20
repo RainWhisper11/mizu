@@ -1,8 +1,11 @@
 package com.rainw.saltui.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,6 +90,13 @@ fun UpdateDialog(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                val cancelInteraction = remember { MutableInteractionSource() }
+                val cancelPressed by cancelInteraction.collectIsPressedAsState()
+                val cancelPressAlpha by animateFloatAsState(
+                    targetValue = if (cancelPressed) 1f else 0f,
+                    animationSpec = tween(110),
+                    label = "updateCancelPress"
+                )
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -93,8 +104,11 @@ fun UpdateDialog(
                         .clip(RoundedCornerShape(14.dp))
                         // 亮色下 subBackground 和弹窗底色几乎一样，用文字色蒙一层保证分得清
                         .background(SaltTheme.colors.text.copy(alpha = 0.08f))
+                        .background(
+                            SaltTheme.colors.text.copy(alpha = 0.08f * cancelPressAlpha)
+                        )
                         .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
+                            interactionSource = cancelInteraction,
                             indication = null,
                             onClick = onDismiss
                         ),
@@ -106,6 +120,13 @@ fun UpdateDialog(
                         fontWeight = FontWeight.Medium
                     )
                 }
+                val updateInteraction = remember { MutableInteractionSource() }
+                val updatePressed by updateInteraction.collectIsPressedAsState()
+                val updatePressAlpha by animateFloatAsState(
+                    targetValue = if (updatePressed) 1f else 0f,
+                    animationSpec = tween(110),
+                    label = "updateConfirmPress"
+                )
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -119,8 +140,9 @@ fun UpdateDialog(
                                 SaltTheme.colors.highlight
                             }
                         )
+                        .background(Color.White.copy(alpha = 0.18f * updatePressAlpha))
                         .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
+                            interactionSource = updateInteraction,
                             indication = null,
                             enabled = !downloading,
                             onClick = onUpdate

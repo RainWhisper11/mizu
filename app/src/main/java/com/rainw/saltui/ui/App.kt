@@ -53,6 +53,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -68,12 +69,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.moriafly.salt.ui.SaltConfigs
@@ -92,6 +95,7 @@ import com.rainw.saltui.data.InterconnectManager
 import com.rainw.saltui.data.BoundPeer
 import com.rainw.saltui.data.Lyrics
 import com.rainw.saltui.data.OnlineMusic
+import com.rainw.saltui.data.OverlayPermission
 import com.rainw.saltui.data.OnlineSong
 import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.data.MediaFolderStore
@@ -108,6 +112,7 @@ import com.rainw.saltui.data.PlayerController
 import com.rainw.saltui.data.NeteaseShareLink
 import com.rainw.saltui.data.ArtistSongs
 import com.rainw.saltui.data.PlayHistoryStore
+import com.rainw.saltui.data.SidebarKeyStore
 import com.rainw.saltui.data.SignatureStore
 import com.rainw.saltui.data.Song
 import com.rainw.saltui.data.SongShare
@@ -251,6 +256,13 @@ fun App() {
         remember(context) { OnlineMusic.init(context) }
         // 调试浮窗开关：从本地配置读回一次
         remember(context) { DebugFlags.init(context) }
+        // 悬浮窗权限兜底状态（是否已跳转过权限页 / 是否手动信任）
+        remember(context) { OverlayPermission.init(context) }
+        // 自定义侧栏按键：读回本地配置并补齐新版本新增的页面
+        remember(context) {
+            SidebarKeyStore.init(context)
+            SidebarKeyStore.normalize(SaltPage.entries.map { it.name })
+        }
         val library = rememberLibraryState()
         val player = remember(context) { PlayerController(context) }
         val interconnect = remember(context) { InterconnectManager(context, player) }
@@ -380,7 +392,52 @@ fun App() {
         // 是否处于收起过程：用于让底栏区域在收起动画中仍能点击/上扫打断
         var closing by remember { mutableStateOf(false) }
         val scope = rememberCoroutineScope()
-        val entries = remember { SaltPage.entries.map { NavEntry(it.label, it.glyph) } }
+        // 自定义侧栏按键：只保留未隐藏、未收起的普通按键显示在侧栏
+        val sidebarKeyConfig = SidebarKeyStore.config
+        val sidebarPages = remember { SaltPage.entries.associateBy { it.name } }
+        val entries = remember(sidebarKeyConfig) {
+            sidebarKeyConfig.order
+                .filter { it != SidebarKeyStore.MoreId }
+                .mapNotNull { id ->
+                    val page = sidebarPages[id] ?: return@mapNotNull null
+                    if (sidebarKeyConfig.isHidden(id) || sidebarKeyConfig.isCollapsed(id)) {
+                        return@mapNotNull null
+                    }
+                    NavEntry(
+                        label = sidebarKeyConfig.labelOf(id, page.label),
+                        glyph = page.glyph,
+                        id = id
+                    )
+                }
+        }
+        val collapsedEntries = remember(sidebarKeyConfig) {
+            sidebarKeyConfig.order
+                .filter { it != SidebarKeyStore.MoreId }
+                .mapNotNull { id ->
+                    val page = sidebarPages[id] ?: return@mapNotNull null
+                    if (sidebarKeyConfig.isHidden(id) || !sidebarKeyConfig.isCollapsed(id)) {
+                        return@mapNotNull null
+                    }
+                    NavEntry(
+                        label = sidebarKeyConfig.labelOf(id, page.label),
+                        glyph = page.glyph,
+                        id = id
+                    )
+                }
+        }
+        val moreEntry = remember(sidebarKeyConfig, collapsedEntries) {
+            if (collapsedEntries.isEmpty() ||
+                sidebarKeyConfig.isHidden(SidebarKeyStore.MoreId)
+            ) {
+                null
+            } else {
+                NavEntry(
+                    label = sidebarKeyConfig.labelOf(SidebarKeyStore.MoreId, "更多"),
+                    glyph = Glyph.More,
+                    id = SidebarKeyStore.MoreId
+                )
+            }
+        }
 
         val sortSettings = rememberSortSettings()
         val playlists = rememberPlaylistStore()
@@ -755,6 +812,16 @@ fun App() {
             }
             // 覆盖层与底栏的显示/隐藏共用同一个阈值，避免两者错开导致闪烁
             val overlayMounted = progress.value > 0.005f
+            // 状态栏图标颜色跟随应用内深浅色主题；播放浮层展开后背景是深色，图标切回浅色
+            val view = LocalView.current
+            val lightStatusIcons = !isDark && !(overlayMounted && progress.value > 0.8f)
+            SideEffect {
+                val window = (context as? Activity)?.window
+                if (window != null) {
+                    WindowCompat.getInsetsController(window, view)
+                        .isAppearanceLightStatusBars = lightStatusIcons
+                }
+            }
             // 侧栏展开进度：浮层要和页面内容同步右移，否则收起动画中的底栏会错位
             var drawerProgress by remember { mutableStateOf(0f) }
             val drawer = remember { DrawerController() }
@@ -901,6 +968,20 @@ fun App() {
                 }
             }
 
+            // 点击侧栏按键跳转：普通按键和“更多”菜单里的收起项共用
+            val selectSidebarPage: (String) -> Unit = { pageId ->
+                exitSelection()
+                navBackward = false
+                openedPlaylistId = null
+                openedNeteaseSheet = null
+                settingsSubName = null
+                artistName = null
+                matchFailedOpen = false
+                commentOpen = false
+                interconnectRouteName = InterconnectRoute.Home.name
+                pageName = pageId
+            }
+
             SidebarScaffold(
                 title = when {
                     commentOpen -> "评论区"
@@ -911,21 +992,23 @@ fun App() {
                         openedNeteaseSheet?.name ?: ""
                     current == SaltPage.Playlists && openedPlaylist != null -> openedPlaylist.name
                     current == SaltPage.Settings && settingsSubPage != null -> settingsSubPage.title
-                    else -> current.label
+                    else -> sidebarKeyConfig.labelOf(current.name, current.label)
                 },
                 entries = entries,
-                selectedIndex = current.ordinal,
-                onSelect = {
-                    exitSelection()
-                    navBackward = false
-                    openedPlaylistId = null
-                    openedNeteaseSheet = null
-                    settingsSubName = null
-                    artistName = null
-                    matchFailedOpen = false
-                    commentOpen = false
-                    interconnectRouteName = InterconnectRoute.Home.name
-                    pageName = SaltPage.entries[it].name
+                selectedIndex = entries.indexOfFirst { it.id == current.name },
+                onSelect = { index ->
+                    entries.getOrNull(index)?.let { selectSidebarPage(it.id) }
+                },
+                moreEntry = moreEntry,
+                moreEntries = collapsedEntries,
+                onSelectMore = { index ->
+                    collapsedEntries.getOrNull(index)?.let { selectSidebarPage(it.id) }
+                },
+                // 设置键被隐藏后，点“Mizu”标题或底部版本信息仍可进入设置
+                onOpenSettings = if (sidebarKeyConfig.isHidden(SaltPage.Settings.name)) {
+                    { selectSidebarPage(SaltPage.Settings.name) }
+                } else {
+                    null
                 },
                 // 设置子页面 / 艺术家页 / 匹配失败页：顶栏左侧换成返回键
                 onBack = when {
@@ -2159,35 +2242,21 @@ fun App() {
                             horizontalArrangement = Arrangement.End,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
+                            DialogActionButton(
                                 text = "取消",
                                 color = SaltTheme.colors.subText,
-                                fontSize = 14.sp,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable(
-                                        interactionSource = remember { MutableInteractionSource() },
-                                        indication = null
-                                    ) { deleteConfirmOpen = false }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                                onClick = { deleteConfirmOpen = false }
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(
+                            DialogActionButton(
                                 text = "删除",
                                 color = Color(0xFFE5484D),
-                                fontSize = 14.sp,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable(
-                                        interactionSource = remember { MutableInteractionSource() },
-                                        indication = null
-                                    ) {
-                                        deleteConfirmOpen = false
-                                        val targets = selectedSongs
-                                        exitSelection()
-                                        scope.launch { afterDelete(library.deleteSongs(targets)) }
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                                onClick = {
+                                    deleteConfirmOpen = false
+                                    val targets = selectedSongs
+                                    exitSelection()
+                                    scope.launch { afterDelete(library.deleteSongs(targets)) }
+                                }
                             )
                         }
                     }

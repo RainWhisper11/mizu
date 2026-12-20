@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -44,6 +45,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -65,6 +67,12 @@ private const val SHEET_FADE_MS = 180
 /** 面板从屏幕底部外滑入 / 滑出的时长与曲线 */
 private const val SHEET_SLIDE_MS = 320
 private val SheetSlideEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+
+/** 宽屏（横屏 / 平板）下底部菜单的最大宽度，避免整条菜单横向铺满屏幕 */
+private val BottomSheetMaxWidth = 480.dp
+
+/** 宽屏下内容自适应的底部菜单最多占屏幕高度的比例，避免长列表把整屏高度占满 */
+private const val BottomSheetWrapMaxHeightFraction = 0.72f
 
 /** 让选项行能触发整块浮层淡出的回调，由 AppBottomSheetList 提供 */
 private val LocalSheetFadeOut = compositionLocalOf<() -> Unit> { {} }
@@ -128,6 +136,8 @@ fun AppBottomSheet(
         ) {
             Box(
                 modifier = Modifier
+                    // 手机竖屏时仍贴满宽度；横屏 / 平板等宽屏下限制最大宽度并居中
+                    .widthIn(max = BottomSheetMaxWidth)
                     .fillMaxWidth()
                     // 吞掉内容区域的点击，避免点菜单时把浮层关掉
                     .clickable(
@@ -172,6 +182,12 @@ fun AppBottomSheetList(
     )
     // 面板实际高度：滑出时位移一整块面板的高度
     var panelHeight by remember { mutableIntStateOf(0) }
+    val configuration = LocalConfiguration.current
+    // 自适应高度的菜单在横屏等较矮屏幕上同样不能占满整屏
+    val wrapMaxHeight = minOf(
+        520.dp,
+        configuration.screenHeightDp.dp * BottomSheetWrapMaxHeightFraction
+    )
 
     // 选项行选中时也调用它，好让菜单和按压高亮同步淡完
     fun startFadeOut() {
@@ -195,7 +211,7 @@ fun AppBottomSheetList(
                     .fillMaxWidth()
                     .then(
                         if (wrapContent) {
-                            Modifier.heightIn(max = 520.dp)
+                            Modifier.heightIn(max = wrapMaxHeight)
                         } else {
                             Modifier.fillMaxHeight(0.55f)
                         }

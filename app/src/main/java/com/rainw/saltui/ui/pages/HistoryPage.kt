@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,26 +36,36 @@ fun HistoryPage(
     // 点右侧竖三点：打开歌曲操作菜单（第二个参数为当前列表，用作播放队列）
     onShowActions: (Song, List<Song>) -> Unit
 ) {
-    Column(modifier = Modifier.fillMaxSize()) {
-        SongListToolbar(
-            count = songs.size,
-            onShufflePlay = onShufflePlay,
-            onSort = null,
-            selectionMode = selectionMode,
-            onToggleSelection = {
-                if (selectionMode) onExitSelection() else onEnterSelection()
-            },
-            allSelected = allSelected,
-            onToggleSelectAll = onToggleSelectAll
-        )
+    val listState = rememberLazyListState()
+    AutoHideToolbar(
+        listState = listState,
+        modifier = Modifier.fillMaxSize(),
+        toolbar = {
+            SongListToolbar(
+                count = songs.size,
+                onShufflePlay = onShufflePlay,
+                onSort = null,
+                selectionMode = selectionMode,
+                onToggleSelection = {
+                    if (selectionMode) onExitSelection() else onEnterSelection()
+                },
+                allSelected = allSelected,
+                onToggleSelectAll = onToggleSelectAll
+            )
+        }
+    ) {
         if (songs.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(text = "还没有播放记录", color = SaltTheme.colors.subText)
             }
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 12.dp)
+                contentPadding = PaddingValues(
+                    top = SongListToolbarHeight,
+                    bottom = 12.dp
+                )
             ) {
                 items(
                     count = songs.size,

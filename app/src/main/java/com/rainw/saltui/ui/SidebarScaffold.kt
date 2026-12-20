@@ -3,6 +3,8 @@
 package com.rainw.saltui.ui
 
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -12,6 +14,8 @@ import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -33,29 +37,38 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import kotlinx.coroutines.launch
@@ -63,7 +76,9 @@ import kotlin.math.roundToInt
 
 data class NavEntry(
     val label: String,
-    val glyph: Glyph
+    val glyph: Glyph,
+    // 侧栏按键对应的页面 id（SaltPage 枚举名或“更多”键 id）
+    val id: String = ""
 )
 
 private val PanelWidth = 220.dp
@@ -114,6 +129,12 @@ fun SidebarScaffold(
     scrimScale: Float = 1f,
     // 侧栏构建号上方的一行自定义文字
     signature: String = "",
+    // 被收起到“更多”菜单里的按键：moreEntry 为空时不显示“更多”键
+    moreEntry: NavEntry? = null,
+    moreEntries: List<NavEntry> = emptyList(),
+    onSelectMore: (Int) -> Unit = {},
+    // 设置键被隐藏后：点击“Mizu”标题或底部版本信息可进入设置
+    onOpenSettings: (() -> Unit)? = null,
     // 手机模式下是否允许左右拖动拉出侧栏：内置网页等需要横向手势的页面要关掉
     drawerGesturesEnabled: Boolean = true,
     content: @Composable () -> Unit
@@ -124,31 +145,40 @@ fun SidebarScaffold(
             .background(SaltTheme.colors.background)
     ) {
         if (maxWidth >= 600.dp) {
-            Row(modifier = Modifier.fillMaxSize()) {
-                Box(modifier = Modifier.width(PanelWidth).fillMaxHeight()) {
-                    SidebarPanel(
-                        entries = entries,
-                        selectedIndex = selectedIndex,
-                        onSelect = onSelect,
-                        signature = signature,
-                        modifier = Modifier.fillMaxHeight()
-                    )
+            // 底栏单独放在最外层，宽度贯穿整个屏幕（包括侧栏下方），
+            // 与播放页收起动画里全屏宽度的底栏副本保持一致
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                    Box(modifier = Modifier.width(PanelWidth).fillMaxHeight()) {
+                        SidebarPanel(
+                            entries = entries,
+                            selectedIndex = selectedIndex,
+                            onSelect = onSelect,
+                            signature = signature,
+                            moreEntry = moreEntry,
+                            moreEntries = moreEntries,
+                            onSelectMore = onSelectMore,
+                            onOpenSettings = onOpenSettings,
+                            applyNavigationBarPadding = false,
+                            modifier = Modifier.fillMaxHeight()
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                        TopBar(
+                            title = title,
+                            onMenu = null,
+                            onBack = onBack,
+                            onSearch = onSearch,
+                            showSearch = showSearch,
+                            onRefresh = onRefresh,
+                            onExport = onExport,
+                            onMore = onMore,
+                            moreGlyph = moreGlyph
+                        )
+                        Box(modifier = Modifier.weight(1f).clipToBounds()) { content() }
+                    }
                 }
-                Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                    TopBar(
-                        title = title,
-                        onMenu = null,
-                        onBack = onBack,
-                        onSearch = onSearch,
-                        showSearch = showSearch,
-                        onRefresh = onRefresh,
-                        onExport = onExport,
-                        onMore = onMore,
-                        moreGlyph = moreGlyph
-                    )
-                    Box(modifier = Modifier.weight(1f).clipToBounds()) { content() }
-                    miniPlayer()
-                }
+                miniPlayer()
             }
         } else {
             val scope = rememberCoroutineScope()
@@ -211,6 +241,18 @@ fun SidebarScaffold(
                         close()
                     },
                     signature = signature,
+                    moreEntry = moreEntry,
+                    moreEntries = moreEntries,
+                    onSelectMore = { index ->
+                        onSelectMore(index)
+                        close()
+                    },
+                    onOpenSettings = onOpenSettings?.let { open ->
+                        {
+                            open()
+                            close()
+                        }
+                    },
                     modifier = Modifier.fillMaxHeight()
                 )
             }
@@ -379,8 +421,22 @@ private fun SidebarPanel(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     signature: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    moreEntry: NavEntry? = null,
+    moreEntries: List<NavEntry> = emptyList(),
+    onSelectMore: (Int) -> Unit = {},
+    onOpenSettings: (() -> Unit)? = null,
+    // 平板 / 横屏下底栏已经贯穿整屏并处理了导航栏安全区，侧栏底部不再重复避让
+    applyNavigationBarPadding: Boolean = true
 ) {
+    // 入口文字单独用一个交互源，避免开关“隐藏设置”时条件插入 remember 导致槽位变化
+    val headerInteraction = remember { MutableInteractionSource() }
+    val buildInteraction = remember { MutableInteractionSource() }
+    var moreOpen by remember { mutableStateOf(false) }
+    // 菜单关闭时要等淡出动画播完再移除 Popup
+    var moreMounted by remember { mutableStateOf(false) }
+    var moreRowWidth by remember { mutableIntStateOf(0) }
+    var moreRowHeight by remember { mutableIntStateOf(0) }
     Column(
         modifier = modifier
             .fillMaxHeight()
@@ -392,7 +448,23 @@ private fun SidebarPanel(
                 .statusBarsPadding()
                 .padding(start = 22.dp, end = 22.dp, top = 26.dp, bottom = 20.dp)
         ) {
-            Text(text = "Mizu", fontSize = 21.sp, fontWeight = FontWeight.Bold)
+            Text(
+                text = "Mizu",
+                fontSize = 21.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = if (onOpenSettings != null) {
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(
+                            interactionSource = headerInteraction,
+                            indication = null,
+                            onClick = onOpenSettings
+                        )
+                        .padding(vertical = 2.dp)
+                } else {
+                    Modifier
+                }
+            )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = "本地媒体库",
@@ -402,7 +474,9 @@ private fun SidebarPanel(
         }
         Column(
             modifier = Modifier
+                .weight(1f)
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 10.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
@@ -413,11 +487,45 @@ private fun SidebarPanel(
                     onClick = { onSelect(index) }
                 )
             }
+            if (moreEntry != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned {
+                            moreRowWidth = it.size.width
+                            moreRowHeight = it.size.height
+                        }
+                ) {
+                    SidebarRow(
+                        entry = moreEntry,
+                        selected = false,
+                        onClick = {
+                            moreMounted = true
+                            moreOpen = true
+                        }
+                    )
+                    if (moreMounted && moreEntries.isNotEmpty()) {
+                        SidebarMoreMenu(
+                            entries = moreEntries,
+                            rowWidthPx = moreRowWidth,
+                            rowHeightPx = moreRowHeight,
+                            visible = moreOpen,
+                            onDismiss = { moreOpen = false },
+                            onHidden = { moreMounted = false },
+                            onSelect = { index ->
+                                moreOpen = false
+                                onSelectMore(index)
+                            }
+                        )
+                    }
+                }
+            }
         }
-        Spacer(modifier = Modifier.weight(1f))
         Column(
             modifier = Modifier
-                .navigationBarsPadding()
+                .then(
+                    if (applyNavigationBarPadding) Modifier.navigationBarsPadding() else Modifier
+                )
                 .padding(start = 22.dp, end = 22.dp, top = 22.dp, bottom = 18.dp)
         ) {
             if (signature.isNotBlank()) {
@@ -433,8 +541,116 @@ private fun SidebarPanel(
             Text(
                 text = "phase 2 · build 0.4",
                 color = SaltTheme.colors.subText,
-                style = SaltTheme.textStyles.sub
+                style = SaltTheme.textStyles.sub,
+                modifier = if (onOpenSettings != null) {
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(
+                            interactionSource = buildInteraction,
+                            indication = null,
+                            onClick = onOpenSettings
+                        )
+                        .padding(vertical = 2.dp)
+                } else {
+                    Modifier
+                }
             )
+        }
+    }
+}
+
+/** 在“更多”键正下方弹出的小菜单：展示被收起的侧栏按键，带淡入淡出动画 */
+@Composable
+private fun SidebarMoreMenu(
+    entries: List<NavEntry>,
+    rowWidthPx: Int,
+    rowHeightPx: Int,
+    visible: Boolean,
+    onDismiss: () -> Unit,
+    onHidden: () -> Unit,
+    onSelect: (Int) -> Unit
+) {
+    val density = LocalDensity.current
+    val gapPx = with(density) { 6.dp.toPx() }.roundToInt()
+    val shadowPadPx = with(density) { 8.dp.toPx() }.roundToInt()
+    val light = SaltTheme.colors.background.luminance() > 0.5f
+    val fill = if (light) RippleColorLight else Color(0xFF3A3A3C)
+    val slidePx = with(density) { 4.dp.toPx() }
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(visible) {
+        if (visible) {
+            // 干脆利落的入场：短促缩放加少量下移
+            progress.animateTo(1f, tween(160, easing = FastOutSlowInEasing))
+        } else {
+            progress.animateTo(0f, tween(100, easing = FastOutLinearInEasing))
+            onHidden()
+        }
+    }
+    Popup(
+        alignment = Alignment.TopStart,
+        // 外层为阴影预留 8dp；菜单挂在“更多”键正下方，左右对齐
+        offset = IntOffset(
+            -shadowPadPx,
+            rowHeightPx + gapPx - shadowPadPx
+        ),
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true)
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(8.dp)
+                .graphicsLayer {
+                    val p = progress.value
+                    alpha = p
+                    // 从“更多”键底部附近展开：缩放锚点偏向顶部，并带一点向下滑入的位移
+                    transformOrigin = TransformOrigin(0.5f, 0f)
+                    scaleX = 0.90f + 0.10f * p
+                    scaleY = 0.90f + 0.10f * p
+                    translationY = -(1f - p) * slidePx
+                }
+        ) {
+            Column(
+                modifier = Modifier
+                    .width(with(density) { rowWidthPx.toDp() })
+                    .shadow(10.dp, RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(SaltTheme.colors.popup)
+                    .padding(vertical = 6.dp)
+            ) {
+                entries.forEachIndexed { index, entry ->
+                    val interaction = remember(entry.id, index) { MutableInteractionSource() }
+                    val pressed by interaction.collectIsPressedAsState()
+                    val pressAlpha by animateFloatAsState(
+                        targetValue = if (pressed) 1f else 0f,
+                        animationSpec = tween(110),
+                        label = "moreMenuPress"
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(fill.copy(alpha = pressAlpha))
+                            .clickable(
+                                interactionSource = interaction,
+                                indication = null,
+                                onClick = { onSelect(index) }
+                            )
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        GlyphIcon(glyph = entry.glyph, color = SaltTheme.colors.text)
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = entry.label,
+                            color = SaltTheme.colors.text,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
         }
     }
 }

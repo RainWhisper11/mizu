@@ -22,6 +22,7 @@ import com.moriafly.salt.ui.Item
 import com.moriafly.salt.ui.ItemArrowType
 import com.moriafly.salt.ui.ItemSwitcher
 import com.moriafly.salt.ui.UnstableSaltUiApi
+import com.rainw.saltui.data.OverlayPermission
 import com.rainw.saltui.data.ProgressBarSettings
 import com.rainw.saltui.ui.PressRippleArea
 import java.util.Locale
@@ -36,15 +37,17 @@ fun ProgressBarPage(
 ) {
     val context = LocalContext.current
     val style = settings.style
-    var permitted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    val trusted = OverlayPermission.trusted
+    var systemPermitted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    val permitted = trusted || systemPermitted
     var showColorDialog by remember { mutableStateOf(false) }
 
     // 从系统权限页返回后重新检查，已授权则直接打开开关
     val launcher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
-        permitted = Settings.canDrawOverlays(context)
-        if (permitted) settings.update { it.copy(enabled = true) }
+        systemPermitted = Settings.canDrawOverlays(context)
+        if (systemPermitted) settings.update { it.copy(enabled = true) }
     }
 
     val effectiveColor = if (style.colorArgb == 0) themeHighlight else Color(style.colorArgb)
@@ -61,12 +64,15 @@ fun ProgressBarPage(
                         when {
                             !on -> settings.update { it.copy(enabled = false) }
                             permitted -> settings.update { it.copy(enabled = true) }
-                            else -> launcher.launch(
-                                Intent(
-                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                    Uri.parse("package:${context.packageName}")
+                            else -> {
+                                OverlayPermission.markRedirected(context)
+                                launcher.launch(
+                                    Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:${context.packageName}")
+                                    )
                                 )
-                            )
+                            }
                         }
                     },
                     text = "显示顶部进度条"

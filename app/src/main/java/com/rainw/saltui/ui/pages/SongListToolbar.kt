@@ -1,7 +1,15 @@
 package com.rainw.saltui.ui.pages
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -9,9 +17,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -24,6 +38,63 @@ import com.rainw.saltui.ui.AppBottomSheetItem
 import com.rainw.saltui.ui.AppBottomSheetList
 import com.rainw.saltui.ui.Glyph
 import com.rainw.saltui.ui.GlyphIcon
+
+/** 歌曲列表顶部操作栏高度，列表用它预留顶部内边距，收起时内容可直接滑到顶栏区域下方 */
+internal val SongListToolbarHeight = 46.dp
+
+/** 顶栏展开 / 收起的动画时长 */
+private const val ToolbarSlideMs = 180
+
+/**
+ * 随列表滚动自动收起 / 展开的顶栏容器：
+ * 顶栏浮在列表上方，只做平移不改变列表高度，所以收起 / 展开与列表滚动同时进行、互不阻塞。
+ * 向下滚动（列表内容上移）时收起，向上滚动时展开，回到列表顶部时始终展开。
+ */
+@Composable
+internal fun AutoHideToolbar(
+    listState: LazyListState,
+    modifier: Modifier = Modifier,
+    toolbar: @Composable () -> Unit,
+    content: @Composable () -> Unit
+) {
+    var visible by remember { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        var lastIndex = listState.firstVisibleItemIndex
+        var lastOffset = listState.firstVisibleItemScrollOffset
+        snapshotFlow {
+            listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        }.collect { (index, offset) ->
+            val atTop = index == 0 && offset == 0
+            val movedDown = index > lastIndex || (index == lastIndex && offset > lastOffset)
+            val movedUp = index < lastIndex || (index == lastIndex && offset < lastOffset)
+            when {
+                atTop -> visible = true
+                movedDown -> visible = false
+                movedUp -> visible = true
+            }
+            lastIndex = index
+            lastOffset = offset
+        }
+    }
+    Box(modifier = modifier) {
+        content()
+        AnimatedVisibility(
+            visible = visible,
+            modifier = Modifier.align(Alignment.TopStart),
+            enter = slideInVertically(tween(ToolbarSlideMs)) { -it } + fadeIn(tween(ToolbarSlideMs)),
+            exit = slideOutVertically(tween(ToolbarSlideMs)) { -it } + fadeOut(tween(ToolbarSlideMs))
+        ) {
+            // 不透明底色：顶栏展开时盖住滚到下方的列表内容
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SaltTheme.colors.background)
+            ) {
+                toolbar()
+            }
+        }
+    }
+}
 
 /**
  * 歌曲列表顶部操作栏：随机播放 + 总数、排序、可选的多选键。
@@ -45,7 +116,7 @@ internal fun SongListToolbar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(46.dp)
+            .height(SongListToolbarHeight)
             .padding(start = 10.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

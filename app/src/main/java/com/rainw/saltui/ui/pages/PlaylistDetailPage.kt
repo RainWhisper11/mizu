@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,27 +45,37 @@ fun PlaylistDetailPage(
 ) {
     var sortOpen by remember { mutableStateOf(false) }
     val sorted = remember(songs, sortSettings.mode) { sortSongs(songs, sortSettings.mode) }
+    val listState = rememberLazyListState()
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        SongListToolbar(
-            count = sorted.size,
-            onShufflePlay = onShufflePlay,
-            onSort = { sortOpen = true },
-            selectionMode = selectionMode,
-            onToggleSelection = {
-                if (selectionMode) onExitSelection() else onEnterSelection()
-            },
-            allSelected = allSelected,
-            onToggleSelectAll = onToggleSelectAll
-        )
+    AutoHideToolbar(
+        listState = listState,
+        modifier = Modifier.fillMaxSize(),
+        toolbar = {
+            SongListToolbar(
+                count = sorted.size,
+                onShufflePlay = onShufflePlay,
+                onSort = { sortOpen = true },
+                selectionMode = selectionMode,
+                onToggleSelection = {
+                    if (selectionMode) onExitSelection() else onEnterSelection()
+                },
+                allSelected = allSelected,
+                onToggleSelectAll = onToggleSelectAll
+            )
+        }
+    ) {
         if (sorted.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(text = "歌单里还没有歌曲", color = SaltTheme.colors.subText)
             }
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 12.dp)
+                contentPadding = PaddingValues(
+                    top = SongListToolbarHeight,
+                    bottom = 12.dp
+                )
             ) {
                 items(
                     count = sorted.size,

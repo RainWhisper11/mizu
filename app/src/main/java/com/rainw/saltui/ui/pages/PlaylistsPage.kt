@@ -56,6 +56,7 @@ import com.rainw.saltui.data.PlaylistStore
 import com.rainw.saltui.data.Song
 import com.rainw.saltui.ui.AlbumArtImage
 import com.rainw.saltui.ui.AppOptionDialog
+import com.rainw.saltui.ui.DialogActionButton
 import com.rainw.saltui.ui.Glyph
 import com.rainw.saltui.ui.GlyphIcon
 import com.rainw.saltui.ui.PressRipple
@@ -800,35 +801,21 @@ internal fun CreatePlaylistDialog(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
+                DialogActionButton(
                     text = "取消",
                     color = SaltTheme.colors.subText,
-                    fontSize = 14.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) { onDismiss() }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                    onClick = onDismiss
                 )
                 Spacer(modifier = Modifier.width(4.dp))
-                Text(
+                DialogActionButton(
                     text = "创建",
                     color = if (name.isBlank()) {
                         SaltTheme.colors.subText.copy(alpha = 0.4f)
                     } else {
                         SaltTheme.colors.highlight
                     },
-                    fontSize = 14.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            enabled = name.isNotBlank()
-                        ) { onCreate(name.trim()) }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                    enabled = name.isNotBlank(),
+                    onClick = { onCreate(name.trim()) }
                 )
             }
         }
@@ -1022,36 +1009,22 @@ internal fun NeteaseImportDialog(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
+                DialogActionButton(
                     text = "取消",
                     color = SaltTheme.colors.subText,
-                    fontSize = 14.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            enabled = !busy
-                        ) { onDismiss() }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                    enabled = !busy,
+                    onClick = onDismiss
                 )
                 Spacer(modifier = Modifier.width(4.dp))
-                Text(
+                DialogActionButton(
                     text = if (busy) "处理中…" else "获取歌单",
                     color = if (busy) {
                         SaltTheme.colors.subText.copy(alpha = 0.4f)
                     } else {
                         SaltTheme.colors.highlight
                     },
-                    fontSize = 14.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            enabled = !busy
-                        ) { load() }
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                    enabled = !busy,
+                    onClick = { load() }
                 )
             }
         }

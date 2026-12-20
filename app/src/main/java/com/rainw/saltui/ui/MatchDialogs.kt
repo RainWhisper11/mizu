@@ -102,33 +102,17 @@ fun MatchResultDialog(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
+                DialogActionButton(
                     text = "确定",
                     color = SaltTheme.colors.subText,
-                    fontSize = 14.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onDismiss
-                        )
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                    onClick = onDismiss
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Text(
+                DialogActionButton(
                     text = "查看",
                     color = SaltTheme.colors.highlight,
-                    fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onView
-                        )
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                    onClick = onView
                 )
             }
         }

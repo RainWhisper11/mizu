@@ -19,14 +19,23 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -138,6 +147,7 @@ fun PlayerOverlay(
 ) {
     val song = controller.current ?: return
     val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
     val backdropArt = rememberAlbumArt(song, 160)
 
     // 播放队列：位于播放页下方的一页，和底栏展开/收起同一套手势（1:1 跟手）
@@ -179,6 +189,26 @@ fun PlayerOverlay(
     ) {
         val screenWidth = constraints.maxWidth.toFloat()
         val screenHeight = constraints.maxHeight.toFloat()
+        // 最小宽度 >= 600dp 判定为平板，避免把手机横屏（宽度同样超过 600dp）误判成平板
+        val layoutMode = when {
+            configuration.smallestScreenWidthDp >= 600 -> PlayerLayoutMode.Tablet
+            constraints.maxWidth > constraints.maxHeight -> PlayerLayoutMode.PhoneLandscape
+            else -> PlayerLayoutMode.PhonePortrait
+        }
+        val landscapePhone = layoutMode == PlayerLayoutMode.PhoneLandscape
+        // 手机横屏左右安全区：播放页整行会按这个内边距避让，队列页也要对齐扣除后的右侧区域
+        val layoutDirection = LocalLayoutDirection.current
+        val safeLeftPx = if (landscapePhone) {
+            WindowInsets.safeDrawing.getLeft(density, layoutDirection).toFloat()
+        } else {
+            0f
+        }
+        val safeRightPx = if (landscapePhone) {
+            WindowInsets.safeDrawing.getRight(density, layoutDirection).toFloat()
+        } else {
+            0f
+        }
+        val landscapeContentWidth = (screenWidth - safeLeftPx - safeRightPx).coerceAtLeast(1f)
 
         // 队列页手势：1:1 跟手，松手时按速度或已滑动的距离决定完成还是回退
         // 拖动期间累积进度（-1 表示尚未开始拖动），避免同一帧里的多次位移互相覆盖
@@ -235,8 +265,9 @@ fun PlayerOverlay(
         }
 
         // 歌词页的歌词列表占满宽度，会先把竖向手势吃掉；
-        // 左右留白单独挂一层拖动：上滑开队列、下滑收起播放器（和封面页一致）
-        val lyricSideDragModifier = if (canDrag) {
+        // 左右留白单独挂一层拖动：上滑开队列、下滑收起播放器（和封面页一致）。
+        // 手机横屏下同一份 modifier 只挂在右侧控件区，封面不响应队列手势。
+        val sideDragModifier = if (canDrag) {
             Modifier.draggable(
                 state = verticalDragState,
                 orientation = Orientation.Vertical,
@@ -309,13 +340,14 @@ fun PlayerOverlay(
                 .fillMaxSize()
                 .graphicsLayer {
                     alpha = contentAlpha
-                    // 队列页在播放页下方：上滑时播放页整体上移出屏，队列从底部跟进
-                    translationY = surfaceTop - queueProgress.value * screenHeight
+                    // 队列页在播放页下方：上滑时播放页整体上移出屏，队列从底部跟进；
+                    // 手机横屏只有右侧控件区移动（在 PlayerScreen 内处理），封面保持不动
+                    translationY = if (landscapePhone) surfaceTop else surfaceTop - queueProgress.value * screenHeight
                 }
                 .clip(RoundedCornerShape(cornerDp * cornerFactor))
                 // 手势挂在这一层：随面板移动，收起面板上方露出媒体库的区域不再拦截触摸
                 .then(
-                    if (canDrag) {
+                    if (canDrag && !landscapePhone) {
                         Modifier
                             .draggable(
                                 state = verticalDragState,
@@ -346,7 +378,11 @@ fun PlayerOverlay(
                 onOpenLyricStyle = onOpenLyricStyle,
                 onArtistClick = onArtistClick,
                 onOpenComments = onOpenComments,
-                lyricDragModifier = lyricSideDragModifier,                modifier = Modifier.fillMaxSize()
+                lyricDragModifier = if (landscapePhone) Modifier else sideDragModifier,
+                layoutMode = layoutMode,
+                queueProgress = { queueProgress.value },
+                paneDragModifier = if (landscapePhone) sideDragModifier else Modifier,
+                modifier = Modifier.fillMaxSize()
             )
         }
 
@@ -395,8 +431,33 @@ fun PlayerOverlay(
             )
         }
 
-        // 播放队列：播放器下方的独立页面，上滑时跟随手指 1:1 从底部推入
+        // 播放队列：播放器下方的独立页面，上滑时跟随手指 1:1 从底部推入；
+        // 手机横屏下队列只占右侧控件区，左侧专辑封面保持可见
         if (queueVisible) {
+            val queueModifier = if (landscapePhone) {
+                Modifier
+                    .fillMaxHeight()
+                    .width(with(density) { (landscapeContentWidth * PlayerLandscapePaneWeight).toDp() })
+                    .offset {
+                        IntOffset(
+                            (safeLeftPx + landscapeContentWidth * PlayerLandscapeCoverWeight).roundToInt(),
+                            ((1f - queueProgress.value) * screenHeight).roundToInt()
+                        )
+                    }
+                    // 横向安全区已经在外部对齐掉了，避免 QueuePage 内部的导航栏留白重复缩进
+                    .consumeWindowInsets(
+                        WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
+                    )
+            } else {
+                Modifier
+                    .fillMaxSize()
+                    .offset {
+                        IntOffset(
+                            0,
+                            ((1f - queueProgress.value) * screenHeight).roundToInt()
+                        )
+                    }
+            }
             QueuePage(
                 controller = controller,
                 onDragStarted = {
@@ -406,14 +467,7 @@ fun PlayerOverlay(
                 },
                 onVerticalDrag = queueDrag,
                 onDragEnd = queueSettle,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .offset {
-                        IntOffset(
-                            0,
-                            ((1f - queueProgress.value) * screenHeight).roundToInt()
-                        )
-                    }
+                modifier = queueModifier
             )
         }
     }

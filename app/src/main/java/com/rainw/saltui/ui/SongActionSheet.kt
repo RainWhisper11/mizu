@@ -117,18 +117,10 @@ fun ShareSongDialog(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End
             ) {
-                Text(
+                DialogActionButton(
                     text = "取消",
                     color = SaltTheme.colors.subText,
-                    fontSize = 14.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onDismiss
-                        )
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                    onClick = onDismiss
                 )
             }
         }

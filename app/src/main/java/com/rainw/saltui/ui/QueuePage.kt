@@ -472,15 +472,11 @@ fun QueuePage(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
                 ) {
-                    Text(
+                    DialogActionButton(
                         text = "知道了",
                         color = SaltTheme.colors.highlight,
-                        fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { loginHint = false }
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                        onClick = { loginHint = false }
                     )
                 }
             }
@@ -514,15 +510,11 @@ fun QueuePage(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
                 ) {
-                    Text(
+                    DialogActionButton(
                         text = "知道了",
                         color = SaltTheme.colors.highlight,
-                        fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { showHeartbeatInfo = false }
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                        onClick = { showHeartbeatInfo = false }
                     )
                 }
             }

@@ -60,6 +60,8 @@ import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.LyricOverlaySettings
 import com.rainw.saltui.data.LyricOverlayStyle
+import com.rainw.saltui.data.OverlayPermission
+import com.rainw.saltui.ui.DialogActionButton
 import com.rainw.saltui.ui.Glyph
 import com.rainw.saltui.ui.GlyphButton
 import com.rainw.saltui.ui.PressRippleArea
@@ -76,7 +78,10 @@ fun LyricOverlayPage(
 ) {
     val context = LocalContext.current
     val style = settings.style
-    var permitted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    // 系统权限检测 + 小米等机型的手动信任兜底
+    val trusted = OverlayPermission.trusted
+    var systemPermitted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    val permitted = trusted || systemPermitted
     var showColorDialog by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
 
@@ -84,8 +89,8 @@ fun LyricOverlayPage(
     val launcher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
-        permitted = Settings.canDrawOverlays(context)
-        if (permitted) settings.update { it.copy(enabled = true) }
+        systemPermitted = Settings.canDrawOverlays(context)
+        if (systemPermitted) settings.update { it.copy(enabled = true) }
     }
 
     val effectiveColor = if (style.colorArgb == 0) themeHighlight else Color(style.colorArgb)
@@ -104,12 +109,15 @@ fun LyricOverlayPage(
                             when {
                                 !on -> settings.update { it.copy(enabled = false) }
                                 permitted -> settings.update { it.copy(enabled = true) }
-                                else -> launcher.launch(
-                                    Intent(
-                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                        Uri.parse("package:${context.packageName}")
+                                else -> {
+                                    OverlayPermission.markRedirected(context)
+                                    launcher.launch(
+                                        Intent(
+                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                            Uri.parse("package:${context.packageName}")
+                                        )
                                     )
-                                )
+                                }
                             }
                         },
                         text = "显示悬浮窗歌词"
@@ -480,36 +488,31 @@ internal fun OverlayColorDialog(
             Spacer(modifier = Modifier.height(8.dp))
             Row(modifier = Modifier.fillMaxWidth()) {
                 if (onResetDefault != null) {
-                    Text(
+                    DialogActionButton(
                         text = "恢复默认",
                         color = SaltTheme.colors.subText,
                         fontSize = 15.sp,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { onResetDefault() }
-                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                        horizontalPadding = 14,
+                        onClick = onResetDefault
                     )
                 }
                 Spacer(modifier = Modifier.weight(1f))
-                Text(
+                DialogActionButton(
                     text = "取消",
                     color = SaltTheme.colors.subText,
                     fontSize = 15.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = onDismiss)
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                    horizontalPadding = 14,
+                    onClick = onDismiss
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Text(
+                DialogActionButton(
                     text = "确定",
                     color = if (canConfirm) SaltTheme.colors.highlight else SaltTheme.colors.subText,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(enabled = canConfirm) { onConfirm(preview) }
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                    enabled = canConfirm,
+                    horizontalPadding = 14,
+                    onClick = { onConfirm(preview) }
                 )
             }
         }

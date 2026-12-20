@@ -1,5 +1,6 @@
 package com.rainw.saltui.ui.pages
 
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
@@ -53,9 +54,11 @@ import com.rainw.saltui.data.LibraryState
 import com.rainw.saltui.data.LyricOverlaySettings
 import com.rainw.saltui.data.MediaFolderStore
 import com.rainw.saltui.data.OnlinePrefs
+import com.rainw.saltui.data.OverlayPermission
 import com.rainw.saltui.data.ProgressBarSettings
 import com.rainw.saltui.data.UpdateManager
 import com.rainw.saltui.ui.AppOptionDialog
+import com.rainw.saltui.ui.DialogActionButton
 import com.rainw.saltui.ui.PressRippleArea
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -66,6 +69,7 @@ enum class SettingsSub(val title: String) {
     Overlay("悬浮窗歌词"),
     ProgressBar("顶部进度条"),
     LyricStyle("歌词样式"),
+    SidebarKeys("自定义侧栏按键"),
     Debug("功能调试")
 }
 
@@ -113,6 +117,11 @@ fun SettingsPage(
 
         SettingsSub.LyricStyle -> {
             LyricStylePage()
+            return
+        }
+
+        SettingsSub.SidebarKeys -> {
+            SidebarKeysPage()
             return
         }
 
@@ -319,6 +328,28 @@ fun SettingsPage(
                 )
             }
         }
+        // 部分小米机型权限已开但系统检测仍为未授权：跳转过一次设置页后提供手动确认入口
+        if (OverlayPermission.redirected &&
+            !OverlayPermission.trusted &&
+            !Settings.canDrawOverlays(context)
+        ) {
+            item {
+                Text(
+                    text = "我已打开权限",
+                    color = SaltTheme.colors.highlight,
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            OverlayPermission.trust(context)
+                        }
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+            }
+        }
         item { ItemSpacer() }
         item { SectionTitle(text = "歌词") }
         item {
@@ -357,6 +388,15 @@ fun SettingsPage(
         }
         item { ItemSpacer() }
         item { SectionTitle(text = "外观") }
+        item {
+            RippleItem {
+                Item(
+                    onClick = { onOpenSubPage(SettingsSub.SidebarKeys) },
+                    text = "自定义侧栏按键",
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
+        }
         item {
             RippleItem {
                 ItemSwitcher(
@@ -531,33 +571,17 @@ internal fun ConfirmDialog(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
+                DialogActionButton(
                     text = "取消",
                     color = SaltTheme.colors.subText,
-                    fontSize = 14.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onDismiss
-                        )
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                    onClick = onDismiss
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Text(
+                DialogActionButton(
                     text = confirmText,
                     color = SaltTheme.colors.highlight,
-                    fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onConfirm
-                        )
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                    onClick = onConfirm
                 )
             }
         }
