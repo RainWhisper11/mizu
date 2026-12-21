@@ -47,6 +47,10 @@ android {
         jniLibs {
             useLegacyPackaging = true
         }
+        // dex 也压缩进 APK，把体积降到 100 MB 以内
+        dex {
+            useLegacyPackaging = true
+        }
         resources {
             // kuromoji-core / kuromoji-ipadic 各自带了一份相同的 META-INF 说明文件
             excludes += setOf(
