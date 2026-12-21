@@ -27,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -76,14 +77,18 @@ fun UpdateDialog(
                 )
             }
             Spacer(modifier = Modifier.height(10.dp))
+            // 更新日志视口：16.5 行高，内容超出需要滚动时底部刚好露出半行作为提示
+            val logLineHeight = 21.sp
+            val logMaxHeight = with(LocalDensity.current) { (logLineHeight * 16.5f).toDp() }
             Text(
                 text = info.body.ifBlank { "本次更新没有填写说明" },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 260.dp)
+                    .heightIn(max = logMaxHeight)
                     .verticalScroll(rememberScrollState()),
                 color = SaltTheme.colors.subText,
-                fontSize = 14.sp
+                fontSize = 14.sp,
+                lineHeight = logLineHeight
             )
             Spacer(modifier = Modifier.height(18.dp))
             Row(

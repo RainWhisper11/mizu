@@ -13,12 +13,12 @@ data class HistoryEntry(
     val online: Song?
 )
 
-/** 最近播放：最多保留 100 首，重复歌曲提到最前 */
+/** 最近播放：最多保留 300 首，重复歌曲提到最前 */
 object PlayHistoryStore {
 
     private const val PREF = "play_history"
     private const val KEY_DATA = "data"
-    private const val LIMIT = 100
+    private const val LIMIT = 300
 
     var entries by mutableStateOf<List<HistoryEntry>>(emptyList())
         private set

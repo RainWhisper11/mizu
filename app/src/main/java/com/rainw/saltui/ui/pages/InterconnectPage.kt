@@ -2,6 +2,12 @@
 
 package com.rainw.saltui.ui.pages
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
+import android.widget.Toast
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,10 +26,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,35 +43,50 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.moriafly.salt.ui.Item
 import com.moriafly.salt.ui.ItemArrowType
 import com.moriafly.salt.ui.ItemSpacer
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.BoundPeer
+import com.rainw.saltui.data.DEFAULT_REMOTE_RELAY_NODES
 import com.rainw.saltui.data.IncomingPair
 import com.rainw.saltui.data.InterconnectManager
 import com.rainw.saltui.data.InterconnectMode
 import com.rainw.saltui.data.LinkState
 import com.rainw.saltui.data.OutgoingPair
+import com.rainw.saltui.data.PlayerController
+import com.rainw.saltui.data.RemoteConnectLink
+import com.rainw.saltui.data.Song
 import com.rainw.saltui.ui.AppOptionDialog
 import com.rainw.saltui.ui.DialogActionButton
 import com.rainw.saltui.ui.Glyph
 import com.rainw.saltui.ui.GlyphIcon
 import com.rainw.saltui.ui.PressRippleArea
+import com.rainw.saltui.ui.QrScannerDialog
 
-/** 互联页内部的层级：首页 / 搜索设备 / 等待被发现 / 免密设备列表 */
+/** 互联页内部的层级：首页 / 搜索设备 / 等待被发现 / 远程连接 / 免密设备列表 / 网易云一起听 */
 enum class InterconnectRoute(val title: String) {
     Home("互联"),
     Search("连接设备"),
     Waiting("等待被发现"),
-    Trusted("免密设备")
+    Remote("远程连接"),
+    Trusted("免密设备"),
+    Together("加入网易云一起听")
 }
 
 @Composable
@@ -70,13 +94,22 @@ fun InterconnectPage(
     manager: InterconnectManager,
     route: InterconnectRoute,
     peer: BoundPeer?,
-    onRouteChange: (InterconnectRoute) -> Unit
+    onRouteChange: (InterconnectRoute) -> Unit,
+    player: PlayerController,
+    librarySongs: List<Song>,
+    onOpenNeteaseLogin: () -> Unit
 ) {
     when {
+        route == InterconnectRoute.Together -> NeteaseTogetherView(
+            player = player,
+            librarySongs = librarySongs,
+            onOpenNeteaseLogin = onOpenNeteaseLogin
+        )
         route == InterconnectRoute.Trusted -> TrustedDevicesView(manager)
-        peer != null -> BoundInterconnectView(manager, peer)
+        peer != null -> BoundInterconnectView(manager, peer, onRouteChange)
         route == InterconnectRoute.Search -> SearchInterconnectView(manager)
         route == InterconnectRoute.Waiting -> WaitingInterconnectView(manager)
+        route == InterconnectRoute.Remote -> RemoteInterconnectView(manager)
         else -> HomeInterconnectView(onRouteChange)
     }
 
@@ -86,9 +119,15 @@ fun InterconnectPage(
     manager.outgoingPair?.let { pair ->
         OutgoingPairDialog(pair = pair, manager = manager)
     }
+    if (manager.remoteScanning) {
+        QrScannerDialog(
+            onDismiss = { manager.stopRemoteScan() },
+            onResult = { text -> manager.handleRemoteScanResult(text) }
+        )
+    }
 }
 
-/** 未绑定时的互联首页：四个入口，后两项为灰色占位 */
+/** 未绑定时的互联首页：四个入口，最后一项为灰色占位 */
 @Composable
 private fun HomeInterconnectView(onRouteChange: (InterconnectRoute) -> Unit) {
     LazyColumn(
@@ -114,33 +153,22 @@ private fun HomeInterconnectView(onRouteChange: (InterconnectRoute) -> Unit) {
             }
         }
         item {
-            Box(modifier = Modifier.alpha(0.35f)) {
+            RippleItem {
                 Item(
-                    onClick = {},
+                    onClick = { onRouteChange(InterconnectRoute.Remote) },
                     text = "远程与其他设备上的 Mizu 连接",
                     arrowType = ItemArrowType.Arrow
                 )
             }
         }
         item {
-            Box(modifier = Modifier.alpha(0.35f)) {
+            RippleItem {
                 Item(
-                    onClick = {},
-                    text = "与网易云一起听",
+                    onClick = { onRouteChange(InterconnectRoute.Together) },
+                    text = "加入网易云一起听",
                     arrowType = ItemArrowType.Arrow
                 )
             }
-        }
-        item {
-            Text(
-                text = "后两个选项正在施工中，Windows 版本的 Mizu 与互联也有计划推出",
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .padding(top = 14.dp, bottom = 6.dp),
-                color = SaltTheme.colors.subText.copy(alpha = 0.75f),
-                fontSize = 12.sp
-            )
         }
     }
 }
@@ -264,7 +292,11 @@ private fun TrustedDevicesView(manager: InterconnectManager) {
 
 /** 绑定后的互联设置页 */
 @Composable
-private fun BoundInterconnectView(manager: InterconnectManager, peer: BoundPeer) {
+private fun BoundInterconnectView(
+    manager: InterconnectManager,
+    peer: BoundPeer,
+    onRouteChange: (InterconnectRoute) -> Unit
+) {
     var modeDialogOpen by remember { mutableStateOf(false) }
     var outputDialogOpen by remember { mutableStateOf(false) }
 
@@ -276,6 +308,7 @@ private fun BoundInterconnectView(manager: InterconnectManager, peer: BoundPeer)
             ConnectedDeviceRow(
                 peerName = peer.name,
                 linkState = manager.linkState,
+                latencyMs = manager.linkLatencyMs,
                 onUnbind = { manager.unbind() }
             )
         }
@@ -324,6 +357,16 @@ private fun BoundInterconnectView(manager: InterconnectManager, peer: BoundPeer)
                 )
             }
         }
+        item { ItemSpacer() }
+        item {
+            RippleItem {
+                Item(
+                    onClick = { onRouteChange(InterconnectRoute.Together) },
+                    text = "加入网易云一起听",
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
+        }
     }
 
     if (modeDialogOpen) {
@@ -362,10 +405,11 @@ private fun BoundInterconnectView(manager: InterconnectManager, peer: BoundPeer)
 private fun ConnectedDeviceRow(
     peerName: String,
     linkState: LinkState,
+    latencyMs: Int?,
     onUnbind: () -> Unit
 ) {
     val status = when (linkState) {
-        LinkState.Connected -> "已连接"
+        LinkState.Connected -> latencyMs?.let { "已连接 · 延迟 ${it} ms" } ?: "已连接 · 正在测速..."
         LinkState.Connecting -> "正在连接..."
         LinkState.Disconnected -> "未连接"
     }
@@ -389,7 +433,7 @@ private fun ConnectedDeviceRow(
             )
         }
         Text(
-            text = "解除连接",
+            text = "断开连接",
             color = SaltTheme.colors.highlight,
             fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
@@ -584,6 +628,304 @@ private fun OutgoingPairDialog(pair: OutgoingPair, manager: InterconnectManager)
                     enabled = canSubmit,
                     verticalPadding = 6,
                     onClick = { manager.submitPairCode(code) }
+                )
+            }
+        }
+    }
+}
+
+/** 远程连接页：本机生成连接码共享，或粘贴对方连接码连接 */
+@Composable
+private fun RemoteInterconnectView(manager: InterconnectManager) {
+    var codeInput by remember { mutableStateOf(manager.remoteCodePrefill.orEmpty()) }
+    var nodesDialogOpen by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val busy = manager.remoteBusy
+    val hosting = manager.remoteHosting
+    val code = manager.remoteHostCode
+
+    // 扫码或二维码深链预填：只填充输入框，不自动点击连接
+    val prefillCode = manager.remoteCodePrefill
+    LaunchedEffect(prefillCode) {
+        if (prefillCode != null) {
+            codeInput = prefillCode
+            manager.consumeRemoteCodePrefill()
+        }
+    }
+
+    if (hosting && code != null) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(top = 16.dp, bottom = 20.dp)
+        ) {
+            Text(
+                text = "本机已开启远程共享",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "在另一台设备的「互联 → 远程连接 → 加入房间」中粘贴下面的连接码即可加入。",
+                color = SaltTheme.colors.subText,
+                fontSize = 13.sp,
+                lineHeight = 19.sp
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(SaltTheme.colors.background)
+                    .padding(14.dp)
+            ) {
+                Text(
+                    text = code,
+                    color = SaltTheme.colors.text,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                DialogActionButton(
+                    text = "复制连接码",
+                    color = SaltTheme.colors.highlight,
+                    onClick = {
+                        val clipboard = context.getSystemService(ClipboardManager::class.java)
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("Mizu 连接码", code))
+                        Toast.makeText(context, "已复制连接码", Toast.LENGTH_SHORT).show()
+                    }
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                DialogActionButton(
+                    text = "停止共享",
+                    color = SaltTheme.colors.subText,
+                    onClick = { manager.stopRemoteHosting() }
+                )
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+            Text(
+                text = "连接码包含入网密钥，请只发给信任的人。",
+                color = SaltTheme.colors.subText.copy(alpha = 0.75f),
+                fontSize = 12.sp
+            )
+        }
+    } else {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp)
+        ) {
+            item {
+                if (busy) {
+                    Box(modifier = Modifier.alpha(0.45f)) {
+                        Item(
+                            onClick = {},
+                            text = "创建房间",
+                            sub = "正在启动远程中继...",
+                            arrowType = ItemArrowType.Arrow
+                        )
+                    }
+                } else {
+                    RippleItem {
+                        Item(
+                            onClick = { manager.startRemoteHosting() },
+                            text = "创建房间",
+                            arrowType = ItemArrowType.Arrow
+                        )
+                    }
+                }
+            }
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(top = 12.dp)
+                ) {
+                    Text(
+                        text = "加入房间",
+                        color = SaltTheme.colors.subText,
+                        fontSize = 13.sp
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SaltTheme.colors.subBackground)
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        if (codeInput.isEmpty()) {
+                            Text(
+                                text = "在此输入连接码",
+                                color = SaltTheme.colors.subText.copy(alpha = 0.75f),
+                                fontSize = 14.sp
+                            )
+                        }
+                        BasicTextField(
+                            value = codeInput,
+                            onValueChange = {
+                                codeInput = it.filterNot(Char::isWhitespace)
+                            },
+                            textStyle = TextStyle(
+                                color = SaltTheme.colors.text,
+                                fontSize = 13.sp
+                            ),
+                            cursorBrush = SolidColor(SaltTheme.colors.highlight),
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    val error = manager.remoteError
+                    if (!error.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = error,
+                            color = Color(0xFFE5484D),
+                            fontSize = 12.sp
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        DialogActionButton(
+                            text = if (busy) "正在连接..." else "连接",
+                            color = if (codeInput.isNotBlank() && !busy) {
+                                SaltTheme.colors.highlight
+                            } else {
+                                SaltTheme.colors.subText
+                            },
+                            fontSize = 15.sp,
+                            enabled = codeInput.isNotBlank() && !busy,
+                            verticalPadding = 6,
+                            onClick = { manager.connectRemote(codeInput) }
+                        )
+                    }
+                }
+            }
+            item { ItemSpacer() }
+            item {
+                RippleItem {
+                    Item(
+                        onClick = { nodesDialogOpen = true },
+                        text = "中继节点",
+                        sub = if (manager.remoteRelayNodes == DEFAULT_REMOTE_RELAY_NODES) {
+                            "默认使用 EasyTier 公共共享节点"
+                        } else {
+                            "已自定义 ${manager.remoteRelayNodes.size} 个节点"
+                        },
+                        arrowType = ItemArrowType.Arrow
+                    )
+                }
+            }
+        }
+    }
+
+    if (nodesDialogOpen) {
+        RelayNodesDialog(manager = manager, onDismiss = { nodesDialogOpen = false })
+    }
+}
+
+/** 中继节点编辑弹窗：每行一个 EasyTier 节点地址 */
+@Composable
+private fun RelayNodesDialog(manager: InterconnectManager, onDismiss: () -> Unit) {
+    var text by remember { mutableStateOf(manager.remoteRelayNodes.joinToString("\n")) }
+    var error by remember { mutableStateOf<String?>(null) }
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(SaltTheme.colors.popup)
+                .padding(20.dp)
+        ) {
+            Text(
+                text = "中继节点",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "每行一个 EasyTier 节点地址，例如 tcp://host:11010。两台设备需使用相同节点才能连上。",
+                color = SaltTheme.colors.subText,
+                fontSize = 12.sp,
+                lineHeight = 18.sp
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(150.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SaltTheme.colors.background)
+                    .padding(10.dp)
+            ) {
+                BasicTextField(
+                    value = text,
+                    onValueChange = {
+                        text = it
+                        error = null
+                    },
+                    textStyle = TextStyle(
+                        color = SaltTheme.colors.text,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp
+                    ),
+                    cursorBrush = SolidColor(SaltTheme.colors.highlight),
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            val relayError = error
+            if (!relayError.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = relayError,
+                    color = Color(0xFFE5484D),
+                    fontSize = 12.sp
+                )
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                DialogActionButton(
+                    text = "恢复默认",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 14.sp,
+                    verticalPadding = 6,
+                    onClick = {
+                        text = DEFAULT_REMOTE_RELAY_NODES.joinToString("\n")
+                        error = null
+                    }
+                )
+                Spacer(modifier = Modifier.weight(1f))
+                DialogActionButton(
+                    text = "取消",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 15.sp,
+                    verticalPadding = 6,
+                    onClick = onDismiss
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                DialogActionButton(
+                    text = "保存",
+                    color = SaltTheme.colors.highlight,
+                    fontSize = 15.sp,
+                    verticalPadding = 6,
+                    onClick = {
+                        val err = manager.setRemoteRelayNodes(text)
+                        if (err != null) error = err else onDismiss()
+                    }
                 )
             }
         }

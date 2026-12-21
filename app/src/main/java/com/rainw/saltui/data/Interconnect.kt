@@ -1,4 +1,4 @@
-﻿package com.rainw.saltui.data
+package com.rainw.saltui.data
 
 import android.content.ContentUris
 import android.content.Context
@@ -6,8 +6,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Log
 import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -105,6 +107,7 @@ private const val MAX_CACHE_COUNT = 20
 private const val MAX_CACHE_BYTES = 1024L * 1024L * 1024L
 private const val CHUNK_SIZE = 64 * 1024
 private const val CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+private const val TAG = "MizuInterconnect"
 
 /**
  * 供封面读取等 UI 层访问互联缓存文件：
@@ -255,6 +258,10 @@ class InterconnectManager(context: Context, player: PlayerController) {
     var linkState by mutableStateOf(LinkState.Disconnected)
         private set
 
+    /** 当前互联连接的应用层往返延迟（毫秒） */
+    var linkLatencyMs by mutableStateOf<Int?>(null)
+        private set
+
     var searchDevices by mutableStateOf<List<DiscoveredDevice>>(emptyList())
         private set
 
@@ -271,6 +278,38 @@ class InterconnectManager(context: Context, player: PlayerController) {
         private set
 
     var trustIncomingPair by mutableStateOf(false)
+        private set
+
+    /** 远程共享：已生成连接码，等待其他设备连接 */
+    var remoteHosting by mutableStateOf(false)
+        private set
+
+    /** 本机作为远程被连接方生成的连接码 */
+    var remoteHostCode by mutableStateOf<String?>(null)
+        private set
+
+    /** 远程中继启动或连接中 */
+    var remoteBusy by mutableStateOf(false)
+        private set
+
+    /** 远程连接错误提示 */
+    var remoteError by mutableStateOf<String?>(null)
+        private set
+
+    /** 当前使用的中继节点（默认 EasyTier 公共共享节点） */
+    var remoteRelayNodes by mutableStateOf(DEFAULT_REMOTE_RELAY_NODES)
+        private set
+
+    /** 扫码页是否打开 */
+    var remoteScanning by mutableStateOf(false)
+        private set
+
+    /** 待填入连接码输入框的连接码（扫码或二维码深链触发） */
+    var remoteCodePrefill by mutableStateOf<String?>(null)
+        private set
+
+    /** 一起听无法开始播放时的提示弹窗文案 */
+    var syncBlockedDialog by mutableStateOf<String?>(null)
         private set
 
     private var player: PlayerController = player
@@ -298,6 +337,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
     private var lastRemoteRevision = -1L
     private var trackedCurrentKey: String? = null
     private var localReadyKey: String? = null
+    private var localReadySongKey: String? = null
     private var peerReadyKey: String? = null
 
     private var pairJob: Job? = null
@@ -309,6 +349,23 @@ class InterconnectManager(context: Context, player: PlayerController) {
     private var searchSocket: DatagramSocket? = null
     private var reconnectJob: Job? = null
     private var positionTickerJob: Job? = null
+    private var pingJob: Job? = null
+    @Volatile
+    private var pingSeq = 0L
+    @Volatile
+    private var pendingPingSeq = -1L
+    @Volatile
+    private var pendingPingSentAt = 0L
+    @Volatile
+    private var pendingPingAt = 0L
+
+    // 远程连接（EasyTier 无 TUN 实例）
+    private val remoteTunnel = RemoteTunnel()
+    private var remoteStartJob: Job? = null
+    private var remoteTunnelProfile: RemoteNetworkProfile? = null
+    private var pairingRemote = false
+    private var boundRemote = false
+    private var remotePendingConnect = false
 
     private val fileServeMutex = Mutex()
     private val transferSeq = AtomicInteger(1)
@@ -326,10 +383,12 @@ class InterconnectManager(context: Context, player: PlayerController) {
         loadCacheIndex()
         InterconnectFileCache.resolver = { key -> cacheFile(key) }
         loadTrustedDevices()
+        loadRelayNodes()
         loadBinding()
         bindPlayer()
         startServer()
         startPositionTicker()
+        if (boundRemote) startRestoredRemoteTunnel()
         if (boundPeer?.isClient == true) startReconnectLoop()
     }
 
@@ -373,6 +432,11 @@ class InterconnectManager(context: Context, player: PlayerController) {
             deviceId, peer.deviceId -> savedOutput
             else -> deviceId
         }
+        val remote = loadRemoteProfileFromPrefs()
+        if (remote != null) {
+            boundRemote = true
+            remoteTunnelProfile = remote
+        }
     }
 
     private fun persistBinding() {
@@ -408,6 +472,234 @@ class InterconnectManager(context: Context, player: PlayerController) {
             .remove("mode")
             .remove("output_device")
             .apply()
+    }
+
+    // ---------------- 远程连接 ----------------
+
+    private fun loadRelayNodes() {
+        val raw = prefs.getString("remote_relay_nodes", null)?.takeIf { it.isNotBlank() }
+        val parsed = raw?.let {
+            runCatching { JSONArray(it) }.getOrNull()?.let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    arr.optString(i).trim().takeIf(::isValidRelayNode)
+                }
+            }
+        }.orEmpty()
+        remoteRelayNodes = parsed.distinct().ifEmpty { DEFAULT_REMOTE_RELAY_NODES }
+    }
+
+    fun setRemoteRelayNodes(raw: String): String? {
+        val nodes = normalizeRelayNodes(raw)
+        if (nodes.isEmpty()) return "至少填写一个中继节点"
+        val invalid = nodes.firstOrNull { !isValidRelayNode(it) }
+        if (invalid != null) return "节点格式无效：$invalid"
+        remoteRelayNodes = nodes
+        prefs.edit().putString("remote_relay_nodes", JSONArray(nodes).toString()).apply()
+        remoteError = null
+        return null
+    }
+
+    private fun loadRemoteProfileFromPrefs(): RemoteNetworkProfile? {
+        if (!prefs.getBoolean("peer_remote", false)) return null
+        val name = prefs.getString("remote_network_name", null)?.takeIf { it.isNotBlank() } ?: return null
+        val secret = prefs.getString("remote_network_secret", null)?.takeIf { it.isNotBlank() } ?: return null
+        val hostIp = prefs.getString("remote_host_ip", null)?.takeIf { it.isNotBlank() } ?: return null
+        val port = prefs.getInt("remote_server_port", 45873)
+        val nodesRaw = prefs.getString("remote_relay_nodes_cache", null)
+        val nodes = nodesRaw?.let {
+            runCatching { JSONArray(it) }.getOrNull()?.let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    arr.optString(i).trim().takeIf(::isValidRelayNode)
+                }
+            }
+        }.orEmpty().ifEmpty { remoteRelayNodes }
+        val migratedNodes = if (nodes == LEGACY_DEFAULT_REMOTE_RELAY_NODES) {
+            DEFAULT_REMOTE_RELAY_NODES
+        } else {
+            nodes
+        }
+        return RemoteNetworkProfile(name, secret, hostIp, port, migratedNodes)
+    }
+
+    private fun persistRemoteBinding(profile: RemoteNetworkProfile) {
+        prefs.edit()
+            .putBoolean("peer_remote", true)
+            .putString("remote_network_name", profile.networkName)
+            .putString("remote_network_secret", profile.networkSecret)
+            .putString("remote_host_ip", profile.hostVirtualIp)
+            .putInt("remote_server_port", profile.serverPort)
+            .putString(
+                "remote_relay_nodes_cache",
+                JSONArray(profile.relayNodes).toString()
+            )
+            .apply()
+    }
+
+    private fun clearRemoteBindingPrefs() {
+        prefs.edit()
+            .remove("peer_remote")
+            .remove("remote_network_name")
+            .remove("remote_network_secret")
+            .remove("remote_host_ip")
+            .remove("remote_server_port")
+            .remove("remote_relay_nodes_cache")
+            .apply()
+    }
+
+    private fun startRestoredRemoteTunnel() {
+        val peer = boundPeer ?: return
+        val profile = remoteTunnelProfile ?: return
+        remoteStartJob = ioScope.launch {
+            val result = remoteTunnel.start(profile, isHost = !peer.isClient)
+            if (result.isFailure) {
+                val message = "远程中继启动失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
+                onMain { remoteError = message }
+            }
+        }
+    }
+
+    /** 作为被连接方生成连接码：启动无 TUN 的 EasyTier 实例并进入可配对状态 */
+    fun startRemoteHosting() {
+        if (boundPeer != null || remoteBusy || remoteHosting) return
+        remoteError = null
+        remoteBusy = true
+        remoteStartJob?.cancel()
+        remoteStartJob = ioScope.launch {
+            val profile = RemoteNetworkProfile(
+                networkName = randomHex(12),
+                networkSecret = randomHex(24),
+                hostVirtualIp = "10.144.144.1",
+                serverPort = 45873,
+                relayNodes = remoteRelayNodes
+            )
+            val result = remoteTunnel.start(profile, isHost = true)
+            val actualIp = result.getOrNull()
+            onMain {
+                remoteBusy = false
+                if (actualIp != null) {
+                    val effective = profile.copy(hostVirtualIp = actualIp)
+                    remoteTunnelProfile = effective
+                    remoteHosting = true
+                    remoteHostCode = RemoteCodec.encode(effective)
+                } else {
+                    val message = "启动远程共享失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
+                    remoteError = message
+                    toast(message)
+                }
+            }
+        }
+    }
+
+    fun stopRemoteHosting() {
+        if (!remoteHosting && !remoteBusy) return
+        remoteStartJob?.cancel()
+        remoteHosting = false
+        remoteHostCode = null
+        remoteBusy = false
+        if (boundPeer == null) remoteTunnelProfile = null
+        ioScope.launch { remoteTunnel.stop() }
+    }
+
+    /** 作为连接方粘贴连接码：启动中继并复用现有验证码配对流程 */
+    fun connectRemote(rawCode: String) {
+        if (boundPeer != null || remoteBusy || remoteHosting || pairingRemote || remotePendingConnect || outgoingPair != null) return
+        val profile = RemoteCodec.decode(rawCode) ?: run {
+            remoteError = "连接码无效，请检查是否复制完整"
+            toast(remoteError.orEmpty())
+            return
+        }
+        remoteError = null
+        remoteBusy = true
+        remotePendingConnect = true
+        remoteStartJob?.cancel()
+        remoteStartJob = ioScope.launch {
+            val result = remoteTunnel.start(profile, isHost = false)
+            if (result.isFailure) {
+                val message = "连接失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
+                remotePendingConnect = false
+                remoteTunnelProfile = null
+                onMain {
+                    remoteBusy = false
+                    remoteError = message
+                    toast(message)
+                }
+                return@launch
+            }
+            delay(1200)
+            onMain { remoteBusy = false }
+            remoteTunnelProfile = profile
+            requestPair(
+                DiscoveredDevice(
+                    deviceId = "remote:${profile.networkName}",
+                    name = "远程设备",
+                    host = "127.0.0.1",
+                    port = REMOTE_FORWARD_PORT
+                ),
+                remote = true
+            )
+        }
+    }
+
+    /** 离开远程页时取消尚未完成的中继连接尝试；已绑定或正在共享不受影响 */
+    fun cancelPendingRemoteConnect() {
+        if (!remotePendingConnect || pairingRemote) return
+        remoteStartJob?.cancel()
+        remotePendingConnect = false
+        remoteTunnelProfile = null
+        onMain { remoteBusy = false }
+        ioScope.launch { remoteTunnel.stop() }
+    }
+
+    /** 预填连接码（来自二维码深链），只填充不自动发起连接 */
+    fun prefillRemoteCode(code: String) {
+        val trimmed = code.trim()
+        if (RemoteCodec.decode(trimmed) == null) return
+        remoteCodePrefill = trimmed
+        remoteError = null
+    }
+
+    fun consumeRemoteCodePrefill(): String? {
+        val code = remoteCodePrefill
+        remoteCodePrefill = null
+        return code
+    }
+
+    fun startRemoteScan() {
+        if (remoteHosting) {
+            toast("请先停止共享")
+            return
+        }
+        if (remoteBusy || pairingRemote) return
+        remoteScanning = true
+    }
+
+    fun stopRemoteScan() {
+        remoteScanning = false
+    }
+
+    /** 处理扫码结果：识别成功则填充连接码并关闭扫码页，无效结果返回 false 继续扫 */
+    fun handleRemoteScanResult(rawText: String): Boolean {
+        val code = RemoteConnectLink.extractCode(rawText) ?: return false
+        remoteCodePrefill = code
+        remoteError = null
+        remoteScanning = false
+        toast("已填入连接码")
+        return true
+    }
+
+    private fun cleanupRemoteConnect() {
+        pairingRemote = false
+        remotePendingConnect = false
+        remoteTunnelProfile = null
+        onMain { remoteBusy = false }
+        ioScope.launch { remoteTunnel.stop() }
+    }
+
+    private fun randomHex(length: Int): String {
+        val chars = "0123456789abcdef"
+        return buildString(length) {
+            repeat(length) { append(chars[rng.nextInt(chars.length)]) }
+        }
     }
 
     private fun loadTrustedDevices() {
@@ -455,6 +747,16 @@ class InterconnectManager(context: Context, player: PlayerController) {
         saveTrustedDevices()
     }
 
+    private fun dbg(message: String) {
+        Log.d(TAG, message)
+        InterconnectDebug.log(appContext, message)
+    }
+
+    private fun dbgWarn(message: String) {
+        Log.w(TAG, message)
+        InterconnectDebug.log(appContext, "WARN $message")
+    }
+
     private fun bindPlayer() {
         player.stateChangeListener = {
             protectedKey = player.current?.key
@@ -467,6 +769,9 @@ class InterconnectManager(context: Context, player: PlayerController) {
         }
         player.sourceReadyListener = { song -> onLocalSourceReady(song) }
         player.syncStartGate = { song -> shouldDeferTogetherStart(song) }
+        player.syncStartBlockedListener = { syncBlockedDialog = togetherBlockedMessage() }
+        player.playSongResolver = { song -> resolvePlayableSongForRemote(song) }
+        player.queueSongMapper = { song -> mapSongForRemoteQueue(song) }
         player.commandInterceptor = { cmd ->
             val conn = activeSession
             if (mode == InterconnectMode.Flow &&
@@ -492,31 +797,111 @@ class InterconnectManager(context: Context, player: PlayerController) {
             mode == InterconnectMode.Together
     }
 
+    private fun isRemoteSyncMode(): Boolean =
+        boundRemote && mode != InterconnectMode.Independent
+
+    /** 远程同步队列里的歌曲：已绑定网络链接的本地歌曲改为在线源，未绑定或对端本地歌曲剔除 */
+    private fun mapSongForRemoteQueue(song: Song): Song? {
+        if (!isRemoteSyncMode()) return song
+        if (song.onlineId != null) return song
+        if (song.ownerId != null) return null
+        return OnlineMatchStore.get(appContext, song.key)?.toSong()
+    }
+
+    /** 远程同步时用户点歌：绑定了网络链接的本地歌曲改用在线源，未绑定则拦截并提示 */
+    private fun resolvePlayableSongForRemote(song: Song): Song? {
+        if (!isRemoteSyncMode()) return song
+        if (song.onlineId != null) return song
+        if (song.ownerId != null) return null
+        val matched = OnlineMatchStore.get(appContext, song.key)
+        if (matched != null) return matched.toSong()
+        syncBlockedDialog = "远程连接不支持同步本地歌曲。可在菜单中给它绑定网络链接来同步"
+        return null
+    }
+
     private fun trackCurrentKey(key: String?) {
         if (key != trackedCurrentKey) {
             trackedCurrentKey = key
             localReadyKey = null
+            localReadySongKey = null
             peerReadyKey = null
         }
     }
 
+    private fun togetherBlockedMessage(): String {
+        val peerName = boundPeer?.name?.trim().orEmpty().ifBlank { "对方设备" }
+        val song = player.current
+        val key = song?.let { syncKey(it) }
+        val localReady = key != null && localReadyKey == key
+        val peerReady = key != null && peerReadyKey == key
+        return when {
+            !localReady -> "当前设备未完成加载，无法开始播放"
+            !peerReady -> "${peerName}未完成加载，无法开始播放"
+            else -> "当前设备/对方设备未完成加载，无法开始播放"
+        }
+    }
+
+    fun dismissSyncBlockedDialog() {
+        syncBlockedDialog = null
+    }
+
+    private fun syncKey(song: Song): String {
+        if (song.onlineId != null) return song.key
+        val owner = song.ownerId ?: deviceId
+        val prefix = "local:$owner:"
+        return if (song.ownerId != null && song.key.startsWith(prefix)) {
+            song.key
+        } else {
+            prefix + song.key
+        }
+    }
+
     private fun onLocalSourceReady(song: Song) {
-        localReadyKey = song.key
+        val key = syncKey(song)
+        localReadyKey = key
+        localReadySongKey = song.key
+        dbg("本机源就绪 key=$key raw=${song.key} together=${togetherSyncActive()}")
         if (!togetherSyncActive()) return
         val conn = activeSession ?: return
         ioScope.launch {
             runCatching {
                 conn.sendJson(JSONObject().apply {
                     put("type", "source_ready")
-                    put("key", song.key)
+                    put("key", key)
                 })
+            }.onFailure {
+                dbgWarn("发送 source_ready 失败: ${it.message}")
+                handleConnWriteFailure(conn, "发送 source_ready 失败: ${it.message}")
+            }
+        }
+    }
+
+    private fun sendSourceReadyIfReady() {
+        if (!togetherSyncActive()) return
+        val song = player.current ?: return
+        val key = syncKey(song)
+        if (localReadyKey != key) return
+        val conn = activeSession ?: return
+        ioScope.launch {
+            runCatching {
+                conn.sendJson(JSONObject().apply {
+                    put("type", "source_ready")
+                    put("key", key)
+                })
+            }.onFailure {
+                dbgWarn("发送 source_ready 失败: ${it.message}")
             }
         }
     }
 
     private fun shouldDeferTogetherStart(song: Song): Boolean {
         if (!togetherSyncActive()) return false
-        return peerReadyKey != song.key
+        val key = syncKey(song)
+        val localReady = localReadyKey == key
+        val peerReady = peerReadyKey == key
+        val defer = !(localReady && peerReady)
+        dbg("syncStartGate key=$key localReady=$localReadyKey peerReady=$peerReadyKey defer=$defer")
+        return defer
     }
 
     private fun syncActive(): Boolean {
@@ -667,8 +1052,9 @@ class InterconnectManager(context: Context, player: PlayerController) {
         }
     }
 
-    fun requestPair(device: DiscoveredDevice) {
+    fun requestPair(device: DiscoveredDevice, remote: Boolean = false) {
         if (boundPeer != null || outgoingPair != null) return
+        pairingRemote = remote
         val secret = UUID.randomUUID().toString()
         onMain { outgoingPair = OutgoingPair(device, ready = false) }
         pairJob?.cancel()
@@ -682,6 +1068,10 @@ class InterconnectManager(context: Context, player: PlayerController) {
             } catch (t: Throwable) {
                 onMain {
                     if (outgoingPair?.device?.deviceId == device.deviceId) outgoingPair = null
+                }
+                if (remote) {
+                    remoteError = "无法连接对方设备"
+                    cleanupRemoteConnect()
                 }
                 if (isActive) toast("无法连接对方设备")
                 return@launch
@@ -719,19 +1109,35 @@ class InterconnectManager(context: Context, player: PlayerController) {
                             if (msg.optBoolean("ok", false)) {
                                 val host = socket.inetAddress?.hostAddress ?: device.host
                                 val peerName = msg.optString("name").ifBlank { device.name }
+                                val peerId = msg.optString("deviceId").ifBlank { device.deviceId }
                                 onMain {
                                     outgoingPair = null
                                     if (pairConnection === conn) pairConnection = null
                                     boundPeer = BoundPeer(
-                                        deviceId = device.deviceId,
+                                        deviceId = peerId,
                                         name = peerName,
                                         host = host,
                                         port = device.port,
                                         isClient = true,
                                         secret = secret
                                     )
-                                    mode = InterconnectMode.Independent
-                                    outputDeviceId = deviceId
+                                    if (remote) {
+                                        val profile = remoteTunnelProfile
+                                        if (profile != null) {
+                                            boundRemote = true
+                                            persistRemoteBinding(profile)
+                                        }
+                                        pairingRemote = false
+                                        remotePendingConnect = false
+                                        remoteError = null
+                                        mode = InterconnectMode.Together
+                                    } else {
+                                        boundRemote = false
+                                        pairingRemote = false
+                                        remotePendingConnect = false
+                                        mode = InterconnectMode.Flow
+                                    }
+                                    outputDeviceId = if (remote) deviceId else peerId
                                     persistBinding()
                                     toast("已与「$peerName」互联")
                                 }
@@ -764,9 +1170,15 @@ class InterconnectManager(context: Context, player: PlayerController) {
                 if (!verified) {
                     runCatching { conn.close() }
                     if (pairConnection === conn) pairConnection = null
+                    val wasRemote = pairingRemote
                     onMain {
                         if (outgoingPair?.device?.deviceId == device.deviceId) outgoingPair = null
                     }
+                    if (wasRemote) {
+                        if (endedReason != null) remoteError = endedReason
+                        cleanupRemoteConnect()
+                    }
+                    pairingRemote = false
                     if (isActive && endedReason != null) toast(endedReason)
                 }
             }
@@ -815,11 +1227,13 @@ class InterconnectManager(context: Context, player: PlayerController) {
     }
 
     fun cancelOutgoingPair() {
+        val wasRemote = pairingRemote
         onMain { outgoingPair = null }
         pairJob?.cancel()
         pairJob = null
         val conn = pairConnection
         pairConnection = null
+        if (wasRemote) cleanupRemoteConnect()
         if (conn != null) {
             ioScope.launch {
                 runCatching { conn.sendJson(JSONObject().put("type", "pair_cancel")) }
@@ -854,7 +1268,6 @@ class InterconnectManager(context: Context, player: PlayerController) {
         if (mode == newMode) return
         val oldMode = mode
         mode = newMode
-        localReadyKey = null
         peerReadyKey = null
         if (newMode == InterconnectMode.Flow && oldMode != InterconnectMode.Flow) {
             outputDeviceId = deviceId
@@ -881,9 +1294,12 @@ class InterconnectManager(context: Context, player: PlayerController) {
                     }
                     if (snapshot != null) msg.put("snapshot", encodeSnapshot(snapshot))
                     conn.sendJson(msg)
+                }.onFailure {
+                    handleConnWriteFailure(conn, "发送 mode_changed 失败: ${it.message}")
                 }
             }
         }
+        if (newMode == InterconnectMode.Together) sendSourceReadyIfReady()
     }
 
     fun setOutputDevice(targetId: String) {
@@ -926,10 +1342,28 @@ class InterconnectManager(context: Context, player: PlayerController) {
     private fun resetBoundState(closeConnection: Connection?) {
         activeSession = null
         linkState = LinkState.Disconnected
+        linkLatencyMs = null
+        pingJob?.cancel()
+        pingJob = null
+        pendingPingSeq = -1L
         boundPeer = null
         mode = InterconnectMode.Independent
         outputDeviceId = deviceId
         clearBindingPrefs()
+        clearRemoteBindingPrefs()
+        boundRemote = false
+        remoteTunnelProfile = null
+        pairingRemote = false
+        remotePendingConnect = false
+        remoteStartJob?.cancel()
+        remoteStartJob = null
+        ioScope.launch { remoteTunnel.stop() }
+        onMain {
+            remoteHosting = false
+            remoteHostCode = null
+            remoteBusy = false
+            remoteError = null
+        }
         reconnectJob?.cancel()
         reconnectJob = null
         pairJob?.cancel()
@@ -978,6 +1412,13 @@ class InterconnectManager(context: Context, player: PlayerController) {
         incomingPairConnection?.close()
         reconnectJob?.cancel()
         positionTickerJob?.cancel()
+        pingJob?.cancel()
+        pingJob = null
+        linkLatencyMs = null
+        pendingPingSeq = -1L
+        remoteStartJob?.cancel()
+        remoteStartJob = null
+        runCatching { remoteTunnel.stopNow() }
         serverJob?.cancel()
         runCatching { serverSocket?.close() }
         activeSession?.close()
@@ -989,6 +1430,9 @@ class InterconnectManager(context: Context, player: PlayerController) {
         player.commandInterceptor = null
         player.remoteSongResolver = null
         player.autoAdvanceAllowed = null
+        player.syncStartBlockedListener = null
+        player.playSongResolver = null
+        player.queueSongMapper = null
         player.setPlaybackSilent(false)
         InterconnectFileCache.resolver = null
         ioScope.cancel()
@@ -1064,8 +1508,29 @@ class InterconnectManager(context: Context, player: PlayerController) {
         attachSession(conn, clientSide = false)
     }
 
+    private fun handleRemoteHostBound(socket: Socket): Boolean {
+        val isRemote = remoteHosting && socket.inetAddress?.isLoopbackAddress == true
+        if (isRemote) {
+            remoteTunnelProfile?.let { persistRemoteBinding(it) }
+            boundRemote = true
+            remoteError = null
+        } else {
+            boundRemote = false
+            clearRemoteBindingPrefs()
+            if (remoteHosting) {
+                remoteTunnelProfile = null
+                ioScope.launch { remoteTunnel.stop() }
+            }
+        }
+        if (remoteHosting) {
+            remoteHosting = false
+            remoteHostCode = null
+        }
+        return isRemote
+    }
+
     private suspend fun handlePairAsServer(conn: Connection, socket: Socket, obj: JSONObject) {
-        if (!discoverable || boundPeer != null) {
+        if ((!discoverable && !remoteHosting) || boundPeer != null) {
             runCatching {
                 conn.sendJson(JSONObject().apply {
                     put("type", "pair_result")
@@ -1084,6 +1549,37 @@ class InterconnectManager(context: Context, player: PlayerController) {
             conn.close()
             return
         }
+        // 远程连接：双方都经过同一 EasyTier 中继隧道，直接完成配对，不再输入 6 位验证码
+        val isRemotePair = remoteHosting && socket.inetAddress?.isLoopbackAddress == true
+        if (isRemotePair) {
+            val host = socket.inetAddress?.hostAddress.orEmpty()
+            withContext(Dispatchers.Main.immediate) {
+                boundPeer = BoundPeer(
+                    deviceId = reqDeviceId,
+                    name = reqName,
+                    host = host,
+                    port = reqPort,
+                    isClient = false,
+                    secret = secret
+                )
+                mode = InterconnectMode.Together
+                outputDeviceId = deviceId
+                handleRemoteHostBound(socket)
+                persistBinding()
+                toast("已与「$reqName」互联")
+            }
+            runCatching {
+                conn.sendJson(JSONObject().apply {
+                    put("type", "pair_result")
+                    put("ok", true)
+                    put("deviceId", deviceId)
+                    put("name", deviceName)
+                })
+            }
+            socket.soTimeout = 0
+            attachSession(conn, clientSide = false)
+            return
+        }
         // 已允许免密连接的设备：不弹验证码，直接完成配对
         if (trustedDevices.any { it.deviceId == reqDeviceId }) {
             val host = socket.inetAddress?.hostAddress.orEmpty()
@@ -1096,9 +1592,10 @@ class InterconnectManager(context: Context, player: PlayerController) {
                     isClient = false,
                     secret = secret
                 )
-                mode = InterconnectMode.Independent
                 outputDeviceId = deviceId
                 addTrustedDevice(reqDeviceId, reqName)
+                val remote = handleRemoteHostBound(socket)
+                mode = if (remote) InterconnectMode.Together else InterconnectMode.Flow
                 persistBinding()
                 toast("已与「$reqName」互联")
             }
@@ -1146,9 +1643,10 @@ class InterconnectManager(context: Context, player: PlayerController) {
                                     isClient = false,
                                     secret = secret
                                 )
-                                mode = InterconnectMode.Independent
                                 outputDeviceId = deviceId
                                 if (remember) addTrustedDevice(reqDeviceId, reqName)
+                                val remote = handleRemoteHostBound(socket)
+                                mode = if (remote) InterconnectMode.Together else InterconnectMode.Flow
                                 persistBinding()
                                 toast("已与「$reqName」互联")
                             }
@@ -1211,6 +1709,8 @@ class InterconnectManager(context: Context, player: PlayerController) {
             if (old != null && old !== conn) old.close()
             activeSession = conn
             linkState = LinkState.Connected
+            linkLatencyMs = null
+            pendingPingSeq = -1L
             if (pairConnection === conn) pairConnection = null
             if (incomingPairConnection === conn) incomingPairConnection = null
             incomingPair = null
@@ -1230,6 +1730,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
             if (send) player.currentSnapshot().copy(revision = ++outgoingRevision) else null
         }
         ioScope.launch { readActiveLoop(conn) }
+        startPingLoop(conn)
         if (snapshotToSend != null) {
             runCatching { conn.sendJson(encodeSnapshot(snapshotToSend)) }
             schedulePrefetch(snapshotToSend)
@@ -1263,15 +1764,9 @@ class InterconnectManager(context: Context, player: PlayerController) {
 
     private fun onConnectionLost(conn: Connection) {
         if (activeSession !== conn) return
-        activeSession = null
-        linkState = LinkState.Disconnected
-        localReadyKey = null
-        peerReadyKey = null
-        player.setPlaybackSilent(false)
-        failAllPendingFiles()
-        clearIncomingTransfers()
-        val peer = boundPeer
-        if (peer != null && peer.isClient) startReconnectLoop()
+        // 意外断开与对方主动断开行为一致：自动解除绑定并清理远程中继
+        resetBoundState(closeConnection = null)
+        toast("连接已断开")
     }
 
     private fun startReconnectLoop() {
@@ -1401,7 +1896,10 @@ class InterconnectManager(context: Context, player: PlayerController) {
         when (msg.optString("type")) {
             "sync_state" -> {
                 val snapshot = decodeSnapshot(msg)
-                if (snapshot.revision <= lastRemoteRevision) return
+                if (snapshot.revision <= lastRemoteRevision) {
+                    dbg("忽略旧 sync_state rev=${snapshot.revision} last=$lastRemoteRevision")
+                    return
+                }
                 var applied = false
                 withContext(Dispatchers.Main.immediate) {
                     if (activeSession === conn && mode != InterconnectMode.Independent) {
@@ -1410,8 +1908,11 @@ class InterconnectManager(context: Context, player: PlayerController) {
                             trackCurrentKey(snapshot.current?.key)
                             applied = true
                             protectedKey = snapshot.current?.key
+                            dbg("应用 sync_state rev=${snapshot.revision} key=${snapshot.current?.key} playing=${snapshot.isPlaying} mode=$mode")
                             player.applyRemoteSnapshot(snapshot)
                         }
+                    } else {
+                        dbg("未应用 sync_state mode=$mode active=${activeSession === conn}")
                     }
                 }
                 if (applied) schedulePrefetch(snapshot)
@@ -1423,8 +1924,9 @@ class InterconnectManager(context: Context, player: PlayerController) {
                 withContext(Dispatchers.Main.immediate) {
                     if (activeSession === conn && mode == InterconnectMode.Together) {
                         peerReadyKey = key
+                        dbg("收到 source_ready key=$key localReady=$localReadyKey")
                         if (localReadyKey == key) {
-                            player.allowDeferredStart(key)
+                            localReadySongKey?.let { player.allowDeferredStart(it) }
                         }
                     }
                 }
@@ -1446,8 +1948,37 @@ class InterconnectManager(context: Context, player: PlayerController) {
                 val key = msg.optString("key")
                 val pos = msg.optLong("positionMs")
                 withContext(Dispatchers.Main.immediate) {
-                    if (activeSession === conn) {
-                        player.applyRemotePosition(key, pos)
+                    val current = player.current
+                    if (activeSession === conn && current != null && syncKey(current) == key) {
+                        player.applyRemotePosition(current.key, pos)
+                    }
+                }
+            }
+
+            "ping" -> {
+                val seq = msg.optLong("seq", -1L)
+                val sentAt = msg.optLong("t", 0L)
+                ioScope.launch {
+                    runCatching {
+                        conn.sendJson(JSONObject().apply {
+                            put("type", "pong")
+                            put("seq", seq)
+                            put("t", sentAt)
+                        })
+                    }.onFailure { handleConnWriteFailure(conn, "发送 pong 失败: ${it.message}") }
+                }
+            }
+
+            "pong" -> {
+                val seq = msg.optLong("seq", -1L)
+                val sentAt = msg.optLong("t", 0L)
+                if (seq == pendingPingSeq && sentAt == pendingPingSentAt) {
+                    val rtt = (SystemClock.elapsedRealtime() - sentAt)
+                        .coerceIn(0L, 9999L)
+                        .toInt()
+                    pendingPingSeq = -1L
+                    withContext(Dispatchers.Main.immediate) {
+                        if (activeSession === conn) linkLatencyMs = rtt
                     }
                 }
             }
@@ -1465,6 +1996,8 @@ class InterconnectManager(context: Context, player: PlayerController) {
                         if (newMode != InterconnectMode.Together) {
                             localReadyKey = null
                             peerReadyKey = null
+                        } else {
+                            peerReadyKey = null
                         }
                         outputDeviceId = resolveOutputDevice(newOutput)
                         persistMode()
@@ -1479,6 +2012,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
                     }
                 }
                 if (appliedSnapshot != null) schedulePrefetch(appliedSnapshot!!)
+                sendSourceReadyIfReady()
             }
 
             "output_changed" -> {
@@ -1514,6 +2048,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
             "file_request" -> {
                 val key = msg.optString("key")
                 if (key.isBlank()) return
+                dbg("收到 file_request key=$key")
                 ioScope.launch {
                     fileServeMutex.withLock { serveFile(conn, key) }
                 }
@@ -1543,8 +2078,56 @@ class InterconnectManager(context: Context, player: PlayerController) {
     private fun sendSnapshotAsync(snapshot: PlaybackSnapshot) {
         val conn = activeSession ?: return
         val stamped = snapshot.copy(revision = ++outgoingRevision)
+        dbg("发送 sync_state rev=${stamped.revision} key=${stamped.current?.key} playing=${stamped.isPlaying} mode=$mode")
         ioScope.launch {
             runCatching { conn.sendJson(encodeSnapshot(stamped)) }
+                .onFailure {
+                    dbgWarn("发送 sync_state 失败: ${it.message}")
+                    handleConnWriteFailure(conn, "发送 sync_state 失败: ${it.message}")
+                }
+        }
+    }
+
+    private fun handleConnWriteFailure(conn: Connection, reason: String) {
+        dbgWarn("连接异常(${boundPeer?.name.orEmpty()}): $reason")
+        onMain {
+            if (activeSession === conn) {
+                onConnectionLost(conn)
+                conn.close()
+            }
+        }
+    }
+
+    private fun startPingLoop(conn: Connection) {
+        pingJob?.cancel()
+        pingJob = null
+        pendingPingSeq = -1L
+        pingJob = ioScope.launch {
+            while (isActive) {
+                if (activeSession !== conn) break
+                val now = SystemClock.elapsedRealtime()
+                if (pendingPingSeq < 0) {
+                    val seq = ++pingSeq
+                    val t = SystemClock.elapsedRealtime()
+                    pendingPingSeq = seq
+                    pendingPingSentAt = t
+                    pendingPingAt = t
+                    runCatching {
+                        conn.sendJson(JSONObject().apply {
+                            put("type", "ping")
+                            put("seq", seq)
+                            put("t", t)
+                        })
+                    }.onFailure {
+                        handleConnWriteFailure(conn, "发送 ping 失败: ${it.message}")
+                        break
+                    }
+                } else if (now - pendingPingAt > 8000L) {
+                    handleConnWriteFailure(conn, "连接心跳超时")
+                    break
+                }
+                delay(1000L)
+            }
         }
     }
 
@@ -1555,7 +2138,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
     private fun startPositionTicker() {
         positionTickerJob = ioScope.launch {
             while (isActive) {
-                delay(3000)
+                delay(1500)
                 val tick: PositionTick? = withContext(Dispatchers.Main.immediate) {
                     val conn = activeSession ?: return@withContext null
                     val peer = boundPeer ?: return@withContext null
@@ -1571,7 +2154,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
                     val snap = player.currentSnapshot()
                     val cur = snap.current ?: return@withContext null
                     if (!snap.isPlaying) return@withContext null
-                    PositionTick(conn, cur.key, snap.positionMs)
+                    PositionTick(conn, syncKey(cur), snap.positionMs)
                 }
                 if (tick != null) {
                     runCatching {
@@ -1699,10 +2282,21 @@ class InterconnectManager(context: Context, player: PlayerController) {
 
     private fun encodeSnapshot(snap: PlaybackSnapshot): JSONObject {
         val arr = JSONArray()
-        snap.queue.forEach { arr.put(encodeSong(it)) }
+        val remoteSync = isRemoteSyncMode()
+        val current = if (remoteSync) {
+            snap.current?.let { mapSongForRemoteQueue(it) }
+        } else {
+            snap.current
+        }
+        val queue = if (remoteSync) {
+            snap.queue.mapNotNull { mapSongForRemoteQueue(it) }
+        } else {
+            snap.queue
+        }
+        queue.forEach { arr.put(encodeSong(it)) }
         return JSONObject().apply {
             put("type", "sync_state")
-            put("current", snap.current?.let { encodeSong(it) } ?: JSONObject.NULL)
+            put("current", current?.let { encodeSong(it) } ?: JSONObject.NULL)
             put("queue", arr)
             put("isPlaying", snap.isPlaying)
             put("positionMs", snap.positionMs)
@@ -1732,6 +2326,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
     }
 
     private fun encodeCommand(cmd: PlaybackCommand): JSONObject {
+        val remoteSync = isRemoteSyncMode()
         val o = JSONObject().apply {
             put("type", "playback_command")
             put("action", cmd.action)
@@ -1739,10 +2334,12 @@ class InterconnectManager(context: Context, player: PlayerController) {
             put("to", cmd.to)
             put("positionMs", cmd.positionMs)
         }
-        cmd.song?.let { o.put("song", encodeSong(it)) }
-        if (cmd.songs.isNotEmpty()) {
+        val song = if (remoteSync) cmd.song?.let { mapSongForRemoteQueue(it) } else cmd.song
+        val songs = if (remoteSync) cmd.songs.mapNotNull { mapSongForRemoteQueue(it) } else cmd.songs
+        song?.let { o.put("song", encodeSong(it)) }
+        if (songs.isNotEmpty()) {
             val arr = JSONArray()
-            cmd.songs.forEach { arr.put(encodeSong(it)) }
+            songs.forEach { arr.put(encodeSong(it)) }
             o.put("songs", arr)
         }
         return o
@@ -1769,6 +2366,8 @@ class InterconnectManager(context: Context, player: PlayerController) {
     // ---------------- 本地文件传输 ----------------
 
     private suspend fun resolveRemoteSong(song: Song): Song? {
+        // 远程连接禁止通过公益中继传输本地歌曲文件
+        if (boundRemote) return null
         val key = song.key
         val cached = cacheFile(key)
         if (cached != null) {
@@ -1800,17 +2399,23 @@ class InterconnectManager(context: Context, player: PlayerController) {
                 put("type", "file_request")
                 put("key", key)
             })
+        }.onFailure {
+            dbgWarn("发送 file_request 失败: ${it.message} key=$key")
+            handleConnWriteFailure(conn, "发送 file_request 失败: ${it.message}")
         }.isSuccess
         if (!sent) {
             completePending(key, false)
             return false
         }
+        dbg("请求传输本地文件 key=$key")
         val result = withTimeoutOrNull(180_000L) { pending.deferred.await() } ?: false
+        dbg("文件传输结果 key=$key ok=$result")
         if (!result) completePending(key, false)
         return result
     }
 
     private fun schedulePrefetch(snap: PlaybackSnapshot) {
+        if (boundRemote) return
         val upcoming = upcomingRemoteSongs(snap)
         if (upcoming.isEmpty()) return
         ioScope.launch {
@@ -1847,12 +2452,19 @@ class InterconnectManager(context: Context, player: PlayerController) {
     }
 
     private suspend fun serveFile(conn: Connection, key: String) {
+        if (boundRemote) {
+            dbgWarn("远程连接拒绝发送本地文件 key=$key")
+            sendFileError(conn, key)
+            return
+        }
         val uri = keyToLocalUri(key)
         if (uri == null) {
+            dbgWarn("serveFile 无法解析本地 uri key=$key")
             sendFileError(conn, key)
             return
         }
         abortedServeKeys.remove(key)
+        dbg("serveFile 开始 key=$key uri=$uri")
         var input: java.io.InputStream? = null
         try {
             var size = -1L
@@ -1984,6 +2596,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
         }
         val key = transfer.key
         if (transfer.received <= 0L || transfer.tempFile.length() != transfer.received) {
+            dbgWarn("文件接收校验失败 key=$key received=${transfer.received} temp=${transfer.tempFile.length()}")
             runCatching { transfer.tempFile.delete() }
             completePending(key, false)
             return
@@ -2008,7 +2621,10 @@ class InterconnectManager(context: Context, player: PlayerController) {
                 true
             }
         }
-        if (ok) onMain { InterconnectFileCache.notifyFileAvailable() }
+        if (ok) {
+            dbg("文件接收完成 key=$key size=${transfer.received}")
+            onMain { InterconnectFileCache.notifyFileAvailable() }
+        }
         completePending(key, ok)
     }
 

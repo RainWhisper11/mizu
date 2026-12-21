@@ -8,6 +8,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.math.BigInteger
+import java.security.MessageDigest
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -93,7 +94,7 @@ object NeteaseHeartbeat {
         }
 
     /** 批量取歌曲详情：心动模式里只有 id 的条目靠它补元数据 */
-    private fun songDetails(ids: List<Long>, cookie: String): Map<Long, JSONObject> {
+    internal fun songDetails(ids: List<Long>, cookie: String): Map<Long, JSONObject> {
         val c = JSONArray()
         for (id in ids.take(500)) c.put(JSONObject().put("id", id))
         val json = runCatching {
@@ -269,6 +270,90 @@ object NeteaseHeartbeat {
         return request("https://music.163.com$path", "POST", body, cookie)
     }
 
+    /**
+     * eapi 加密请求：一起听等接口只接受 eapi。
+     * 加密内容里要带上设备 header，请求发到 interface.music.163.com/eapi/...，
+     * 返回体是 AES-ECB 加密后的十六进制串，需要再解密成 JSON。
+     */
+    internal fun eapi(path: String, data: JSONObject, cookie: String): JSONObject {
+        val apiPath = if (path.startsWith("/api/")) path else "/api$path"
+        val payload = JSONObject(data.toString())
+        val cookieMap = parseCookie(cookie)
+        val now = System.currentTimeMillis()
+        val header = JSONObject()
+            .put("osver", "17,1,2")
+            .put("appver", "8.9.70")
+            .put("versioncode", "140")
+            .put("buildver", (now / 1000L).toString())
+            .put("resolution", "1920x1080")
+            .put("__csrf", csrfFrom(cookie))
+            .put("os", "ios")
+            .put("channel", "")
+            .put("requestId", "${now}_${(1000..9999).random()}")
+        cookieMap["MUSIC_U"]?.let { header.put("MUSIC_U", it) }
+        cookieMap["MUSIC_A"]?.let { header.put("MUSIC_A", it) }
+        payload.put("header", header)
+
+        val text = payload.toString()
+        val digest = md5Hex("nobody${apiPath}use${text}md5forencrypt")
+        val plain = "$apiPath-36cd479b6b5-$text-36cd479b6b5-$digest"
+        val params = aesEcbHexEncrypt(plain, "e82ckenh8dichen8")
+        val body = "params=" + URLEncoder.encode(params, "UTF-8")
+        val endpoint = "https://interface.music.163.com/eapi" + apiPath.removePrefix("/api")
+        val headerCookie = buildString {
+            for (key in header.keys()) {
+                val value = header.optString(key)
+                if (value.isNotBlank()) {
+                    if (isNotEmpty()) append("; ")
+                    append(key).append('=').append(value)
+                }
+            }
+        }
+        val response = requestText(endpoint, "POST", body, headerCookie.ifBlank { cookie })
+        val jsonText = runCatching {
+            decryptEapi(response)
+        }.getOrElse { response }
+        return runCatching { JSONObject(jsonText) }
+            .getOrElse { throw IOException("网易云返回内容异常") }
+    }
+
+    private fun parseCookie(cookie: String): Map<String, String> =
+        cookie.split(';')
+            .mapNotNull { part ->
+                val trimmed = part.trim()
+                val eq = trimmed.indexOf('=')
+                if (eq <= 0) null else trimmed.substring(0, eq).trim() to trimmed.substring(eq + 1).trim()
+            }
+            .toMap()
+
+    private fun md5Hex(text: String): String =
+        MessageDigest.getInstance("MD5")
+            .digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { (it.toInt() and 0xFF).toString(16).padStart(2, '0') }
+
+    private fun aesEcbHexEncrypt(text: String, key: String): String {
+        val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
+        cipher.init(
+            Cipher.ENCRYPT_MODE,
+            SecretKeySpec(key.toByteArray(Charsets.UTF_8), "AES")
+        )
+        return cipher.doFinal(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { (it.toInt() and 0xFF).toString(16).padStart(2, '0').uppercase() }
+    }
+
+    private fun decryptEapi(response: String): String {
+        val hex = response.trim()
+        val bytes = ByteArray(hex.length / 2) { i ->
+            hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            SecretKeySpec("e82ckenh8dichen8".toByteArray(Charsets.UTF_8), "AES")
+        )
+        return String(cipher.doFinal(bytes), Charsets.UTF_8)
+    }
+
     /** 从登录 cookie 里取 __csrf */
     private fun csrfFrom(cookie: String): String =
         cookie.split(';')
@@ -307,6 +392,17 @@ object NeteaseHeartbeat {
         body: String?,
         cookie: String
     ): JSONObject {
+        val text = requestText(url, method, body, cookie)
+        return runCatching { JSONObject(text) }
+            .getOrElse { throw IOException("网易云返回内容异常") }
+    }
+
+    private fun requestText(
+        url: String,
+        method: String,
+        body: String?,
+        cookie: String
+    ): String {
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 10_000
@@ -328,9 +424,7 @@ object NeteaseHeartbeat {
             } else {
                 connection.inputStream
             }
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            return runCatching { JSONObject(text) }
-                .getOrElse { throw IOException("网易云返回内容异常") }
+            return stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
         } finally {
             connection.disconnect()
         }

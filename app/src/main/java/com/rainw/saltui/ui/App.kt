@@ -108,6 +108,7 @@ import com.rainw.saltui.data.OnlineDownloader
 import com.rainw.saltui.data.OnlineMatcher
 import com.rainw.saltui.data.OnlineMatchStore
 import com.rainw.saltui.data.OnlineShareLink
+import com.rainw.saltui.data.RemoteConnectLink
 import com.rainw.saltui.data.PlayerController
 import com.rainw.saltui.data.NeteaseShareLink
 import com.rainw.saltui.data.ArtistSongs
@@ -370,6 +371,9 @@ fun App() {
                     interconnect.cancelOutgoingPair()
                 }
             }
+            if (!onPage || interconnectRoute != InterconnectRoute.Remote) {
+                interconnect.cancelPendingRemoteConnect()
+            }
         }
         // 绑定成功后回到互联首页（展示已绑定设置页）
         LaunchedEffect(interconnect.boundPeer) {
@@ -443,6 +447,21 @@ fun App() {
         val playlists = rememberPlaylistStore()
         // 整页切换方向：false 为前进（新页面从右往左滑入），true 为返回（从左往右）
         var navBackward by remember { mutableStateOf(false) }
+        // 扫描远程连接二维码后打开本应用：跳到远程连接页并预填连接码，不自动发起连接
+        val pendingRemoteCode = RemoteConnectLink.pendingCode
+        LaunchedEffect(pendingRemoteCode) {
+            if (pendingRemoteCode == null) return@LaunchedEffect
+            val code = RemoteConnectLink.consumePending() ?: return@LaunchedEffect
+            if (interconnect.boundPeer == null) {
+                navBackward = false
+                interconnectRouteName = InterconnectRoute.Remote.name
+                pageName = SaltPage.Interconnect.name
+                interconnect.prefillRemoteCode(code)
+                Toast.makeText(context, "已填入连接码", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "请先解除当前互联", Toast.LENGTH_SHORT).show()
+            }
+        }
         // 打开的歌单（歌单页内部二级页面）：空表示停留在歌单列表
         var openedPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
         // 艺术家页：当前查看的歌手名；多人合作时先弹选择弹窗
@@ -496,7 +515,7 @@ fun App() {
                 }
             }
         }
-        // 播放记录：最近 100 首，随播放实时更新
+        // 播放记录：最近 300 首，随播放实时更新
         remember(context) { PlayHistoryStore.ensureLoaded(context) }
         val historySongs = remember(PlayHistoryStore.entries, library.songs) {
             PlayHistoryStore.resolve(library.songs)
@@ -1092,7 +1111,7 @@ fun App() {
                         { commentMenuOpen = true }
                     }
                     current == SaltPage.Interconnect &&
-                        interconnectRoute != InterconnectRoute.Trusted -> {
+                        interconnectRoute == InterconnectRoute.Home -> {
                         {
                             navBackward = false
                             interconnectRouteName = InterconnectRoute.Trusted.name
@@ -1100,8 +1119,10 @@ fun App() {
                     }
                     else -> null
                 },
-                // 互联页右上角菜单改为设备图标，评论区仍用三点
-                moreGlyph = if (!commentOpen && current == SaltPage.Interconnect) {
+                // 互联页最表层右上角菜单改为设备图标，其余用三点
+                moreGlyph = if (!commentOpen && current == SaltPage.Interconnect &&
+                    interconnectRoute == InterconnectRoute.Home
+                ) {
                     Glyph.Devices
                 } else {
                     Glyph.MoreVert
@@ -1605,6 +1626,14 @@ fun App() {
                             onRouteChange = {
                                 navBackward = false
                                 interconnectRouteName = it.name
+                            },
+                            player = player,
+                            librarySongs = library.songs,
+                            onOpenNeteaseLogin = {
+                                navBackward = false
+                                interconnectRouteName = InterconnectRoute.Home.name
+                                settingsSubName = SettingsSub.Netease.name
+                                pageName = SaltPage.Settings.name
                             }
                         )
                         SaltPage.Settings -> SettingsPage(
@@ -2723,6 +2752,15 @@ fun App() {
             }
 
             // 系统悬浮窗歌词：展开播放页或暂停时淡出
+            // 一起听模式下有一方未加载完成时点击播放的提示
+            interconnect.syncBlockedDialog?.let { message ->
+                MessageDialog(
+                    title = "无法开始播放",
+                    message = message,
+                    onDismiss = { interconnect.dismissSyncBlockedDialog() }
+                )
+            }
+
             LyricOverlayWindow(
                 controller = player,
                 settings = overlaySettings,

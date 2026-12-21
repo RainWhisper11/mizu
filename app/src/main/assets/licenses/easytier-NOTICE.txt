@@ -1,0 +1,3 @@
+本应用内置的 libeasytier_android_jni.so 来自 EasyTier（https://github.com/EasyTier/EasyTier），
+按 GNU Lesser General Public License v3.0（LGPL-3.0）授权使用。
+完整许可文本见同目录 easytier-LGPL-3.0.txt。

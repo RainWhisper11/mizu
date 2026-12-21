@@ -15,8 +15,13 @@ android {
         applicationId = "com.rainw.rainwy"
         minSdk = 29
         targetSdk = 36
-        versionCode = 22
-        versionName = "0.4.4"
+        versionCode = 23
+        versionName = "0.4.5"
+
+        ndk {
+            // 远程互联内置的 EasyTier 原生库只有 arm64 版本
+            abiFilters += "arm64-v8a"
+        }
     }
 
     compileOptions {
@@ -38,6 +43,10 @@ android {
     }
 
     packaging {
+        // 原生库采用传统压缩打包，减小下载体积
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             // kuromoji-core / kuromoji-ipadic 各自带了一份相同的 META-INF 说明文件
             excludes += setOf(
@@ -67,4 +76,12 @@ dependencies {
     implementation(compose.foundation)
     implementation(compose.animation)
     implementation(compose.ui)
+    // 远程连接二维码生成
+    implementation("com.google.zxing:core:3.5.3")
+    // 扫码页相机预览与二维码识别（ML Kit 内置模型，离线可用）
+    implementation("androidx.camera:camera-core:1.4.2")
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    implementation("androidx.camera:camera-view:1.4.2")
+    implementation("com.google.mlkit:barcode-scanning:17.3.0")
 }

@@ -7,6 +7,7 @@ import android.media.MediaPlayer
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -69,6 +70,25 @@ class PlayerController(private val context: Context) {
 
     /** 一起听同步下源准备好后是否需要等待对方也准备好（返回 true 表示延迟起播） */
     var syncStartGate: ((Song) -> Boolean)? = null
+
+    /** 一方未准备好时用户点击播放的提示回调 */
+    var syncStartBlockedListener: ((Song) -> Unit)? = null
+
+    /** 远程同步播放前对当前歌曲的改写/拦截：返回替代歌曲；返回 null 表示已拦截 */
+    var playSongResolver: ((Song) -> Song?)? = null
+
+    /** 远程同步时对队列歌曲的改写：返回替代歌曲；返回 null 表示从同步队列中剔除 */
+    var queueSongMapper: ((Song) -> Song?)? = null
+
+    private fun resolvePlaySong(song: Song): Song? {
+        val resolver = playSongResolver ?: return song
+        return resolver(song)
+    }
+
+    private fun mapQueueSong(song: Song): Song? {
+        val mapper = queueSongMapper ?: return song
+        return mapper(song)
+    }
 
     /** 本地歌曲不在本机时，由互联层取出缓存文件或从对端临时传输 */
     var remoteSongResolver: (suspend (Song) -> Song?)? = null
@@ -269,24 +289,34 @@ class PlayerController(private val context: Context) {
     }
 
     fun play(song: Song, list: List<Song>) {
-        if (intercept(PlaybackCommand("play", song = song, songs = list))) return
+        val playable = resolvePlaySong(song) ?: return
+        val rawSource = if (list.isEmpty()) listOf(playable) else list.mapNotNull { item ->
+            if (item.key == song.key) playable else mapQueueSong(item)
+        }.ifEmpty { listOf(playable) }
+        if (intercept(PlaybackCommand("play", song = playable, songs = rawSource))) return
         // 手动开始播放新的内容：退出心动模式的自动续拉
         heartbeatMode = false
-        val source = if (list.isEmpty()) listOf(song) else list
+        val source = rawSource
         // 随机模式下新队列也要立即打乱，并记下原始顺序
         if (playMode == PlayMode.Shuffle) {
             baseQueue = source
-            queue = listOf(song) + source.filter { it.key != song.key }.shuffled()
+            queue = listOf(playable) + source.filter { it.key != playable.key }.shuffled()
         } else {
             baseQueue = null
             queue = source
         }
         val playing = current
-        if (playing != null && playing.key == song.key) {
-            if (!isPlaying) resume()
+        if (playing != null && playing.key == playable.key) {
+            if (!isPlaying) {
+                if (syncStartGate?.invoke(playable) == true) {
+                    syncStartBlockedListener?.invoke(playable)
+                    return
+                }
+                resume()
+            }
             return
         }
-        start(song)
+        start(playable)
         notifyChanged()
     }
 
@@ -297,7 +327,8 @@ class PlayerController(private val context: Context) {
             if (songs.isNotEmpty()) play(songs.first(), songs)
             return
         }
-        val rest = songs.filter { it.key != playing.key }
+        val mapped = songs.mapNotNull { mapQueueSong(it) }
+        val rest = mapped.filter { it.key != playing.key }
         if (rest.isEmpty()) return
         if (playMode == PlayMode.Shuffle) {
             baseQueue = listOf(playing) + rest
@@ -310,8 +341,23 @@ class PlayerController(private val context: Context) {
 
     fun toggle() {
         if (intercept(PlaybackCommand("toggle"))) return
+        val cur = current
+        if (!isPlaying && cur != null && syncStartGate?.invoke(cur) == true) {
+            syncStartBlockedListener?.invoke(cur)
+            return
+        }
         if (player == null) return
         if (isPlaying) pause() else resume()
+    }
+
+    /** 外部同步（如网易云一起听）使用：直接暂停，不经过互联指令拦截 */
+    fun pauseForSync() {
+        if (current != null) pause()
+    }
+
+    /** 外部同步（如网易云一起听）使用：直接继续播放，不经过互联指令拦截 */
+    fun resumeForSync() {
+        if (current != null) resume()
     }
 
     private fun pause() {
@@ -378,7 +424,8 @@ class PlayerController(private val context: Context) {
         val index = queue.indexOfFirst { it.key == song.key }
         if (index < 0) return
         // 队列顺序本身就是最终播放顺序（随机模式已在切换时打乱）
-        val next = queue[(index + 1) % queue.size]
+        val nextRaw = queue[(index + 1) % queue.size]
+        val next = resolvePlaySong(nextRaw) ?: return
         start(next)
         notifyChanged()
         maybeRefillHeartbeat()
@@ -418,19 +465,27 @@ class PlayerController(private val context: Context) {
         if (queue.isEmpty()) return
         val index = queue.indexOfFirst { it.key == song.key }
         if (index < 0) return
-        val prev = queue[(index - 1 + queue.size) % queue.size]
+        val prevRaw = queue[(index - 1 + queue.size) % queue.size]
+        val prev = resolvePlaySong(prevRaw) ?: return
         start(prev)
         notifyChanged()
     }
 
     /** 从播放队列里点歌：保持当前队列顺序，直接切歌 */
     fun playFromQueue(song: Song) {
-        if (intercept(PlaybackCommand("playFromQueue", song = song))) return
-        if (song.key == current?.key) {
-            if (!isPlaying) resume()
+        val playable = resolvePlaySong(song) ?: return
+        if (intercept(PlaybackCommand("playFromQueue", song = playable))) return
+        if (playable.key == current?.key) {
+            if (!isPlaying) {
+                if (syncStartGate?.invoke(playable) == true) {
+                    syncStartBlockedListener?.invoke(playable)
+                    return
+                }
+                resume()
+            }
             return
         }
-        start(song)
+        start(playable)
         notifyChanged()
     }
 
@@ -439,22 +494,23 @@ class PlayerController(private val context: Context) {
      * 随机模式下同步维护原始顺序，切回循环模式时顺序依然合理。
      */
     fun playNext(song: Song) {
-        if (intercept(PlaybackCommand("playNext", song = song))) return
+        val target = mapQueueSong(song) ?: return
+        if (intercept(PlaybackCommand("playNext", song = target))) return
         val playing = current
         if (playing == null) {
             // 还没有在播放的歌曲：直接开始播放这首歌
-            play(song, queue.ifEmpty { listOf(song) })
+            play(target, queue.ifEmpty { listOf(target) })
             return
         }
-        val rest = queue.filter { it.key != song.key && it.key != playing.key }
-        queue = listOf(playing, song) + rest
+        val rest = queue.filter { it.key != target.key && it.key != playing.key }
+        queue = listOf(playing, target) + rest
         baseQueue = baseQueue?.let { base ->
             val anchor = base.indexOfFirst { it.key == playing.key }
-            val without = base.filter { it.key != song.key }
+            val without = base.filter { it.key != target.key }
             if (anchor >= 0) {
-                without.toMutableList().apply { add(anchor + 1, song) }
+                without.toMutableList().apply { add(anchor + 1, target) }
             } else {
-                without + song
+                without + target
             }
         }
         notifyChanged()
@@ -471,15 +527,16 @@ class PlayerController(private val context: Context) {
 
     /** 把歌曲追加到播放队列末尾；已在队列里则移动到末尾 */
     fun enqueue(song: Song) {
-        if (intercept(PlaybackCommand("enqueue", song = song))) return
+        val target = mapQueueSong(song) ?: return
+        if (intercept(PlaybackCommand("enqueue", song = target))) return
         val playing = current
         if (playing == null) {
             // 还没有在播放的歌曲：直接开始播放这首歌
-            play(song, listOf(song))
+            play(target, listOf(target))
             return
         }
-        queue = queue.filter { it.key != song.key } + song
-        baseQueue = baseQueue?.let { base -> base.filter { it.key != song.key } + song }
+        queue = queue.filter { it.key != target.key } + target
+        baseQueue = baseQueue?.let { base -> base.filter { it.key != target.key } + target }
         notifyChanged()
     }
 
@@ -662,6 +719,8 @@ class PlayerController(private val context: Context) {
             if (resolved == null) {
                 loading = false
                 error = "无法获取歌曲文件"
+                Log.w("MizuPlayer", "startRemoteLocal 无法获取歌曲文件 key=${song.key}")
+                InterconnectDebug.log(context, "startRemoteLocal 无法获取歌曲文件 key=${song.key}")
                 publishMedia()
                 return@launch
             }
@@ -693,6 +752,8 @@ class PlayerController(private val context: Context) {
         val raw = song.remoteJson
         if (raw.isNullOrBlank()) {
             error = "缺少在线歌曲信息"
+            Log.w("MizuPlayer", "startOnline 缺少在线歌曲信息 key=${song.key}")
+            InterconnectDebug.log(context, "startOnline 缺少在线歌曲信息 key=${song.key}")
             return
         }
         loading = true
@@ -721,9 +782,13 @@ class PlayerController(private val context: Context) {
             if (url.isNullOrBlank()) {
                 loading = false
                 error = "无法获取播放地址"
+                Log.w("MizuPlayer", "startOnline 无法获取播放地址 key=${song.key} onlineId=${song.onlineId}")
+                InterconnectDebug.log(context, "startOnline 无法获取播放地址 key=${song.key} onlineId=${song.onlineId}")
                 publishMedia()
                 return@launch
             }
+            Log.d("MizuPlayer", "startOnline 解析成功 key=${song.key}")
+            InterconnectDebug.log(context, "startOnline 解析成功 key=${song.key}")
             preparePlayer(song, autoPlay, startAtMs) { mp -> mp.setDataSource(url) }
         }
     }
@@ -805,8 +870,8 @@ class PlayerController(private val context: Context) {
                         loading = false
                         val total = preparedPlayer.duration.toLong()
                         if (total > 0) durationMs = total
-                        if (startAtMs > 0L) {
-                            runCatching { preparedPlayer.seekTo(startAtMs.toInt()) }
+                        if (positionMs > 0L) {
+                            runCatching { preparedPlayer.seekTo(positionMs.toInt()) }
                         }
                         wantStart = autoPlayWhenPrepared || pendingResume
                         if (wantStart) {
@@ -876,9 +941,11 @@ class PlayerController(private val context: Context) {
                         nextInternal()
                     }
                 }
-                mp.setOnErrorListener { _, _, _ ->
+                mp.setOnErrorListener { _, what, extra ->
                     isPlaying = false
                     loading = false
+                    Log.w("MizuPlayer", "MediaPlayer 错误 key=${song.key} what=$what extra=$extra")
+                    InterconnectDebug.log(context, "MediaPlayer 错误 key=${song.key} what=$what extra=$extra")
                     publishMedia()
                     true
                 }
@@ -955,11 +1022,32 @@ class PlayerController(private val context: Context) {
                 // 同一首：保留本机当前对象（可能已经解析了本地文件或在线地址）
                 queue = snap.queue.map { if (it.key == localCurrent.key) localCurrent else it }
                 val hasPlayer = synchronized(lock) { player != null }
+                val targetPos = snap.positionMs.coerceAtLeast(0L)
                 if (snap.isPlaying) {
-                    if (hasPlayer) {
-                        if (!isPlaying) resume()
+                    if (!isPlaying) {
+                        // 先把进度对齐到对端位置，再放行播放，避免从头开始
+                        if (abs(positionMs - targetPos) > 300L ||
+                            synchronized(lock) { !prepared }
+                        ) {
+                            seekInternal(targetPos)
+                        }
+                        if (hasPlayer) {
+                            resume()
+                        } else {
+                            synchronized(lock) { pendingResume = true }
+                        }
                     } else {
-                        synchronized(lock) { pendingResume = true }
+                        val currentPos = synchronized(lock) {
+                            val mp = player
+                            if (mp != null && prepared) {
+                                runCatching { mp.currentPosition.toLong() }.getOrDefault(positionMs)
+                            } else {
+                                positionMs
+                            }
+                        }
+                        if (abs(currentPos - targetPos) > 1200L) {
+                            seekInternal(targetPos)
+                        }
                     }
                 } else {
                     deferredStartKey = null
@@ -969,22 +1057,7 @@ class PlayerController(private val context: Context) {
                     } else {
                         synchronized(lock) { autoPlayWhenPrepared = false; pendingResume = false }
                     }
-                }
-                val targetPos = snap.positionMs.coerceAtLeast(0L)
-                if (!snap.isPlaying) {
                     seekInternal(targetPos)
-                } else {
-                    val currentPos = synchronized(lock) {
-                        val mp = player
-                        if (mp != null && prepared) {
-                            runCatching { mp.currentPosition.toLong() }.getOrDefault(positionMs)
-                        } else {
-                            positionMs
-                        }
-                    }
-                    if (abs(currentPos - targetPos) > 1200L) {
-                        seekInternal(targetPos)
-                    }
                 }
             }
         } finally {
@@ -1028,7 +1101,7 @@ class PlayerController(private val context: Context) {
                 positionMs
             }
         }
-        if (abs(now - target) <= 1200L) return
+        if (abs(now - target) <= 800L) return
         applyingRemote = true
         try {
             positionMs = target

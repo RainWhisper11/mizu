@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.rainw.saltui.data.NeteaseShareLink
+import com.rainw.saltui.data.RemoteConnectLink
 import com.rainw.saltui.ui.App
 import com.rainw.saltui.ui.ImeState
 
@@ -46,10 +47,11 @@ class MainActivity : ComponentActivity() {
         handleShareIntent(intent)
     }
 
-    /** 网易云的分享链接交给 NeteaseShareLink 处理，其他链接不接管 */
+    /** 网易云分享链接交给 NeteaseShareLink，远程连接二维码交给 RemoteConnectLink */
     private fun handleShareIntent(intent: Intent?) {
         if (intent?.action != Intent.ACTION_VIEW) return
         val uri = intent.data ?: return
+        RemoteConnectLink.handleUri(uri)
         if (NeteaseShareLink.isSupported(uri)) NeteaseShareLink.pending = uri
     }
 

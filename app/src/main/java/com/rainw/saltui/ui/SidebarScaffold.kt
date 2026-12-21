@@ -53,7 +53,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
@@ -572,7 +571,6 @@ private fun SidebarMoreMenu(
 ) {
     val density = LocalDensity.current
     val gapPx = with(density) { 6.dp.toPx() }.roundToInt()
-    val shadowPadPx = with(density) { 8.dp.toPx() }.roundToInt()
     val light = SaltTheme.colors.background.luminance() > 0.5f
     val fill = if (light) RippleColorLight else Color(0xFF3A3A3C)
     val slidePx = with(density) { 4.dp.toPx() }
@@ -588,17 +586,13 @@ private fun SidebarMoreMenu(
     }
     Popup(
         alignment = Alignment.TopStart,
-        // 外层为阴影预留 8dp；菜单挂在“更多”键正下方，左右对齐
-        offset = IntOffset(
-            -shadowPadPx,
-            rowHeightPx + gapPx - shadowPadPx
-        ),
+        // 菜单挂在“更多”键正下方，左右对齐
+        offset = IntOffset(0, rowHeightPx + gapPx),
         onDismissRequest = onDismiss,
         properties = PopupProperties(focusable = true)
     ) {
         Box(
             modifier = Modifier
-                .padding(8.dp)
                 .graphicsLayer {
                     val p = progress.value
                     alpha = p
@@ -612,7 +606,6 @@ private fun SidebarMoreMenu(
             Column(
                 modifier = Modifier
                     .width(with(density) { rowWidthPx.toDp() })
-                    .shadow(10.dp, RoundedCornerShape(14.dp))
                     .clip(RoundedCornerShape(14.dp))
                     .background(SaltTheme.colors.popup)
                     .padding(vertical = 6.dp)

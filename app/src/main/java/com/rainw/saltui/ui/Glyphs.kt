@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlaylistAdd
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Refresh
@@ -67,7 +68,7 @@ enum class Glyph {
     Back, Close, MoreVert, Plus, Shuffle, Sort, Checklist, Delete, PlaylistAdd, Remove, Check,
     RepeatOne, Download, LibraryAdd, Share, Refresh, Link, Info, InfoCircle, History,
     Heart, HeartBorder, Edit, Copy, SelectAll, Deselect, Comment, Wifi, Chart,
-    TimerOutline, LibraryMusic, Settings, Devices
+    TimerOutline, LibraryMusic, Settings, Devices, Scan
 }
 
 private fun Glyph.vector(): ImageVector = when (this) {
@@ -121,6 +122,7 @@ private fun Glyph.vector(): ImageVector = when (this) {
     Glyph.LibraryMusic -> Icons.Outlined.LibraryMusic
     Glyph.Settings -> Icons.Outlined.Settings
     Glyph.Devices -> Icons.Outlined.Devices
+    Glyph.Scan -> Icons.Rounded.QrCodeScanner
 }
 
 @Composable
