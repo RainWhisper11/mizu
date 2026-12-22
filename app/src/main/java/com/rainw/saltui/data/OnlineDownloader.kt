@@ -37,7 +37,7 @@ object OnlineDownloader {
         context: Context,
         song: Song,
         target: MediaFolderStore.DownloadTarget
-    ) {
+    ): Uri {
         val raw = song.remoteJson
         // 优先 320kbps：插件的 high 档就是「320k mp3 优先，逐级降级」
         val url = withContext(Dispatchers.IO) {
@@ -128,6 +128,7 @@ object OnlineDownloader {
         }
 
         notifyDone(context, notificationId, song.title)
+        return document ?: throw IOException("下载文件不存在")
     }
 
     /** 通知系统扫描单个文件，等扫描结束再返回（最多等 8 秒） */

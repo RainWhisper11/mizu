@@ -68,10 +68,9 @@ import com.rainw.saltui.data.IncomingPair
 import com.rainw.saltui.data.InterconnectManager
 import com.rainw.saltui.data.InterconnectMode
 import com.rainw.saltui.data.LinkState
+import com.rainw.saltui.data.NeteaseTogetherSession
 import com.rainw.saltui.data.OutgoingPair
-import com.rainw.saltui.data.PlayerController
 import com.rainw.saltui.data.RemoteConnectLink
-import com.rainw.saltui.data.Song
 import com.rainw.saltui.ui.AppOptionDialog
 import com.rainw.saltui.ui.DialogActionButton
 import com.rainw.saltui.ui.Glyph
@@ -95,14 +94,12 @@ fun InterconnectPage(
     route: InterconnectRoute,
     peer: BoundPeer?,
     onRouteChange: (InterconnectRoute) -> Unit,
-    player: PlayerController,
-    librarySongs: List<Song>,
+    togetherSession: NeteaseTogetherSession,
     onOpenNeteaseLogin: () -> Unit
 ) {
     when {
         route == InterconnectRoute.Together -> NeteaseTogetherView(
-            player = player,
-            librarySongs = librarySongs,
+            session = togetherSession,
             onOpenNeteaseLogin = onOpenNeteaseLogin
         )
         route == InterconnectRoute.Trusted -> TrustedDevicesView(manager)

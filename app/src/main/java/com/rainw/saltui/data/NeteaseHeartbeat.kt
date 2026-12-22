@@ -64,6 +64,7 @@ object NeteaseHeartbeat {
             val code = json.optInt("code", 0)
             if (code != 200) {
                 if (code == 301 || code == -462) {
+                    NeteaseAccountStore.markExpired()
                     throw IOException("网易云登录状态已失效，请重新登录")
                 }
                 throw IOException("心动模式加载失败（code=$code）")
@@ -113,8 +114,18 @@ object NeteaseHeartbeat {
     /** 账号 id：登录态下用 nuser 接口拿 */
     internal fun accountId(cookie: String): Long {
         val json = postWeapi("/weapi/nuser/account/get", JSONObject(), cookie)
+        val code = json.optInt("code", 0)
+        if (code == 301 || code == -462) {
+            NeteaseAccountStore.markExpired()
+            throw IOException("网易云登录状态已失效，请重新登录")
+        }
         json.optJSONObject("account")?.optLong("id", 0L)?.takeIf { it > 0 }?.let { return it }
         json.optJSONObject("profile")?.optLong("userId", 0L)?.takeIf { it > 0 }?.let { return it }
+        // 接口正常返回 200 但 account / profile 均为 null：Cookie 里的登录态已过期
+        if (json.optJSONObject("account") == null && json.optJSONObject("profile") == null) {
+            NeteaseAccountStore.markExpired()
+            throw IOException("网易云登录状态已失效，请重新登录")
+        }
         throw IOException("读取网易云账号信息失败")
     }
 

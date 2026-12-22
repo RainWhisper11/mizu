@@ -64,6 +64,58 @@ object OnlineMatchStore {
         version++
     }
 
+    /** 批量写入绑定关系，只落盘一次；用于一次导入很多首歌时避免反复写文件 */
+    @Synchronized
+    fun putAll(context: Context, entries: List<Pair<String, OnlineSong>>) {
+        if (entries.isEmpty()) return
+        val array = read(context)
+        val merged = LinkedHashMap<String, JSONObject>()
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            val key = item.optString("key")
+            if (key.isNotBlank()) merged[key] = item
+        }
+        var changed = false
+        for ((key, online) in entries) {
+            if (key.isBlank()) continue
+            merged[key] = entry(key, online)
+            changed = true
+        }
+        if (!changed) return
+        val next = JSONArray()
+        for (item in merged.values) next.put(item)
+        write(context, next)
+        version++
+    }
+
+    /** 在线歌曲对应的来源绑定条目；缺少在线 id 或原始数据时返回 null */
+    fun onlineSongOf(song: Song): OnlineSong? {
+        val onlineId = song.onlineId?.takeIf { it.isNotBlank() } ?: return null
+        val raw = song.remoteJson?.takeIf { it.isNotBlank() } ?: return null
+        val source = runCatching { JSONObject(raw).optString("source") }
+            .getOrDefault("")
+            .ifBlank { onlineId.substringBefore('|') }
+        return OnlineSong(
+            id = onlineId,
+            title = song.title,
+            artist = song.artist,
+            album = song.album,
+            durationSec = (song.durationMs / 1000L).toInt().coerceAtLeast(0),
+            artworkUrl = song.artworkUrl.orEmpty(),
+            source = source,
+            rawJson = raw
+        )
+    }
+
+    /** 把联网歌曲本身登记为来源绑定（用于从网易云导入等在线条目） */
+    fun rememberSources(context: Context, songs: List<Song>) {
+        val entries = songs.mapNotNull { song ->
+            val online = onlineSongOf(song) ?: return@mapNotNull null
+            song.key to online
+        }
+        putAll(context, entries)
+    }
+
     @Synchronized
     fun remove(context: Context, localKey: String) {
         val array = read(context)

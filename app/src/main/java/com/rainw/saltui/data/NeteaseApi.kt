@@ -49,7 +49,10 @@ object NeteaseApi {
     private fun checkCode(json: JSONObject, what: String) {
         when (val code = json.optInt("code", 0)) {
             200 -> Unit
-            301, -462 -> throw IOException("网易云登录状态已失效，请重新登录")
+            301, -462 -> {
+                NeteaseAccountStore.markExpired()
+                throw IOException("网易云登录状态已失效，请重新登录")
+            }
             502 -> throw IOException("操作太频繁，稍后再试")
             else -> throw IOException("${what}失败（code=$code）")
         }
@@ -363,6 +366,11 @@ object NeteasePlaylists {
         if (direct != null) return direct
         if (!song.onlineId.isNullOrBlank()) return null
         val matched = OnlineMatchStore.get(context, song.key) ?: return null
+        return wyIdOfMatched(matched)
+    }
+
+    /** 从一条绑定记录里取网易云歌曲 id；不是网易云来源时返回 null */
+    fun wyIdOfMatched(matched: OnlineSong): Long? {
         val isWy = matched.id.startsWith("wy|") ||
             matched.source == "wy" ||
             matched.rawJson.contains("\"source\":\"wy\"")

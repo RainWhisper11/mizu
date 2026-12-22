@@ -255,6 +255,7 @@ object NeteaseTogether {
         val code = json.optInt("code", 0)
         if (code != 200) {
             if (code == 301 || code == -462 || code == 302) {
+                NeteaseAccountStore.markExpired()
                 throw IOException("网易云登录状态已失效，请重新登录")
             }
             val message = json.optString("message").ifBlank { json.optString("msg") }

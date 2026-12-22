@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -40,44 +39,27 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.NeteaseAccountStore
-import com.rainw.saltui.data.NeteaseHeartbeat
-import com.rainw.saltui.data.NeteasePlaylists
 import com.rainw.saltui.data.NeteaseTogether
-import com.rainw.saltui.data.PlayerController
+import com.rainw.saltui.data.NeteaseTogetherSession
 import com.rainw.saltui.data.Song
-import com.rainw.saltui.data.TogetherCommand
 import com.rainw.saltui.data.TogetherMember
+import com.rainw.saltui.data.TogetherPlayback
 import com.rainw.saltui.data.TogetherRoom
 import com.rainw.saltui.ui.DialogActionButton
 import com.rainw.saltui.ui.rememberUrlImage
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.IOException
-import kotlin.math.abs
-
-private fun songWyId(song: Song?): Long? =
-    song?.onlineId
-        ?.takeIf { it.startsWith("wy|") }
-        ?.substringAfter('|')
-        ?.toLongOrNull()
 
 /**
  * 与网易云一起听：只支持加入已有房间（创建房间需要主机端能力，暂未开放）。
- * 加入后轮询房间状态与播放指令，跟随房间切歌 / 播放 / 暂停；
- * 本机点歌时只允许网易云歌曲或已绑定网易云链接的本地歌曲。
+ * 房间队列与播放状态由 [NeteaseTogetherSession] 持续同步到原生播放器；
+ * 本机在播放器里的切歌 / 上一曲 / 下一曲 / 播放暂停 / 拖动进度都会同步回房间。
  */
 @Composable
 fun NeteaseTogetherView(
-    player: PlayerController,
-    librarySongs: List<Song>,
+    session: NeteaseTogetherSession,
     onOpenNeteaseLogin: () -> Unit
 ) {
     val context = LocalContext.current
@@ -114,30 +96,10 @@ fun NeteaseTogetherView(
     var inviteText by remember { mutableStateOf("") }
     var joining by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var room by remember { mutableStateOf<TogetherRoom?>(null) }
-    var playback by remember { mutableStateOf(com.rainw.saltui.data.TogetherPlayback(emptyList(), null)) }
-    var songCache by remember { mutableStateOf<Map<Long, Song>>(emptyMap()) }
-    var selfUid by remember { mutableStateOf(0L) }
-    var roomMessage by remember { mutableStateOf<String?>(null) }
-    var pickerOpen by remember { mutableStateOf(false) }
-    var notice by remember { mutableStateOf<String?>(null) }
-    var clientSeq by remember { mutableStateOf(0L) }
-    var playlistVersion by remember { mutableStateOf(0L) }
 
     // 进入页面时检查是否已经在房间里；刚点过退出的房间不自动接回
     LaunchedEffect(loggedIn) {
-        if (!loggedIn) return@LaunchedEffect
-        val cookie = NeteaseAccountStore.cookie(context)
-        if (cookie.isBlank()) return@LaunchedEffect
-        val status = runCatching {
-            withContext(Dispatchers.IO) { NeteaseTogether.status(context) }
-        }.getOrNull() ?: return@LaunchedEffect
-        if (status.inRoom && status.room != null && status.room.roomId != NeteaseTogether.leftRoom()) {
-            room = status.room
-            selfUid = runCatching {
-                withContext(Dispatchers.IO) { NeteaseHeartbeat.accountId(cookie) }
-            }.getOrDefault(0L)
-        }
+        if (loggedIn) session.refreshStatus()
     }
 
     fun joinRoom() {
@@ -150,206 +112,35 @@ fun NeteaseTogetherView(
         joining = true
         error = null
         scope.launch {
-            val result = runCatching {
-                withContext(Dispatchers.IO) {
-                    val cookie = NeteaseTogether.requireCookie(context)
-                    val check = NeteaseTogether.checkRoom(context, invite.roomId)
-                    if (!check.joinable) {
-                        throw IOException(check.message.ifBlank { "房间已失效或无法加入" })
-                    }
-                    val joined = NeteaseTogether.acceptInvitation(context, invite.roomId, invite.inviterId)
-                    val uid = runCatching { NeteaseHeartbeat.accountId(cookie) }.getOrDefault(0L)
-                    joined to uid
-                }
-            }
+            val result = runCatching { session.join(invite.roomId, invite.inviterId) }
             joining = false
-            result.onSuccess { (joined, uid) ->
-                selfUid = uid
-                room = joined
-                roomMessage = null
-                playback = com.rainw.saltui.data.TogetherPlayback(emptyList(), null)
-                songCache = emptyMap()
-                Toast.makeText(context, "已加入一起听", Toast.LENGTH_SHORT).show()
-            }.onFailure {
-                error = it.message ?: "加入失败"
-            }
+            result
+                .onSuccess {
+                    Toast.makeText(context, "已加入一起听", Toast.LENGTH_SHORT).show()
+                }
+                .onFailure {
+                    error = it.message ?: "加入失败"
+                }
         }
     }
 
     fun leaveRoom() {
-        val current = room ?: return
-        val host = selfUid != 0L && current.creatorId == selfUid
         scope.launch {
-            if (host) {
-                runCatching {
-                    withContext(Dispatchers.IO) { NeteaseTogether.endRoom(context, current.roomId) }
-                }.onSuccess {
-                    Toast.makeText(context, "已结束一起听", Toast.LENGTH_SHORT).show()
-                }.onFailure {
-                    Toast.makeText(context, it.message ?: "结束一起听失败", Toast.LENGTH_SHORT).show()
+            runCatching { session.leaveRoom() }
+                .onSuccess { message ->
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                 }
-            } else {
-                NeteaseTogether.markLeftRoom(current.roomId)
-                Toast.makeText(context, "已退出一起听同步", Toast.LENGTH_SHORT).show()
-            }
-            room = null
-            playback = com.rainw.saltui.data.TogetherPlayback(emptyList(), null)
-            songCache = emptyMap()
-            roomMessage = null
-        }
-    }
-
-    fun switchToRoomSong(wyId: Long, song: Song?) {
-        val roomId = room?.roomId ?: return
-        val currentIds = playback.songIds
-        val nextVersion = playlistVersion + 1
-        playlistVersion = nextVersion
-        val seqGoto = clientSeq + 1
-        val seqPlay = seqGoto + 1
-        clientSeq = seqPlay
-        val former = songWyId(player.current) ?: -1L
-        scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    val cookie = NeteaseTogether.requireCookie(context)
-                    if (wyId !in currentIds) {
-                        val newIds = currentIds + wyId
-                        runCatching {
-                            NeteaseTogether.reportPlaylist(
-                                context, roomId, selfUid, nextVersion, newIds, newIds.indexOf(wyId)
-                            )
-                        }
-                    }
-                    val goto = NeteaseTogether.reportCommand(
-                        context, roomId, "GOTO", wyId, 0L, true, former, seqGoto
-                    )
-                    val play = NeteaseTogether.reportCommand(
-                        context, roomId, "PLAY", wyId, 0L, true, -1L, seqPlay
-                    )
-                    if (!goto && !play) throw IOException("网易云没有接受切歌指令")
-                }
-                val target = song ?: NeteaseTogether.songsByIds(context, listOf(wyId)).firstOrNull()
-                if (target != null) {
-                    player.play(target, listOf(target))
-                    Toast.makeText(context, "已切歌：${target.title}", Toast.LENGTH_SHORT).show()
-                }
-            }.onFailure {
-                Toast.makeText(context, it.message ?: "切歌失败", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    fun pickSong(song: Song) {
-        val wyId = NeteasePlaylists.wyIdOf(context, song)
-        if (wyId == null) {
-            notice = "一起听仅支持网易云歌曲，本地歌曲请先绑定网易云链接后再切歌。"
-            return
-        }
-        switchToRoomSong(wyId, song)
-    }
-
-    fun toggleRoomPlayback() {
-        val roomId = room?.roomId ?: return
-        val targetId = playback.command?.targetSongId ?: songWyId(player.current)
-        if (targetId == null) {
-            notice = "房间里还没有正在播放的歌曲"
-            return
-        }
-        val nextPlaying = !player.isPlaying
-        val progress = player.positionMs.coerceAtLeast(0L)
-        val seq = clientSeq + 1
-        clientSeq = seq
-        scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    val ok = NeteaseTogether.reportCommand(
+                .onFailure {
+                    Toast.makeText(
                         context,
-                        roomId,
-                        if (nextPlaying) "PLAY" else "PAUSE",
-                        targetId,
-                        progress,
-                        nextPlaying,
-                        -1L,
-                        seq
-                    )
-                    if (!ok) throw IOException("网易云没有接受播放指令")
+                        it.message ?: "退出一起听失败",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
-                if (nextPlaying) player.resumeForSync() else player.pauseForSync()
-            }.onFailure {
-                Toast.makeText(context, it.message ?: "操作失败", Toast.LENGTH_SHORT).show()
-            }
         }
     }
 
-    // 房间轮询：同步成员 / 队列 / 当前播放指令，并定时发送心跳
-    val activeRoomId = room?.roomId
-    LaunchedEffect(activeRoomId) {
-        val roomId = activeRoomId ?: return@LaunchedEffect
-        var tick = 0
-        var lastSeq = 0L
-        var lastHeartbeatAt = 0L
-        var failures = 0
-        while (isActive) {
-            val cookie = NeteaseAccountStore.cookie(context)
-            if (cookie.isBlank()) break
-            try {
-                if (tick % 4 == 0) {
-                    val status = withContext(Dispatchers.IO) { NeteaseTogether.status(context) }
-                    if (!status.inRoom) {
-                        Toast.makeText(context, "一起听房间已结束", Toast.LENGTH_SHORT).show()
-                        room = null
-                        return@LaunchedEffect
-                    }
-                    status.room?.let { room = it }
-                }
-                val pb = withContext(Dispatchers.IO) { NeteaseTogether.playback(context, roomId) }
-                playback = pb
-                val needed = (pb.songIds + listOfNotNull(pb.command?.targetSongId))
-                    .distinct()
-                    .filter { it !in songCache }
-                if (needed.isNotEmpty()) {
-                    val fetched = withContext(Dispatchers.IO) {
-                        runCatching { NeteaseTogether.songsByIds(context, needed) }.getOrDefault(emptyList())
-                    }
-                    if (fetched.isNotEmpty()) {
-                        songCache = songCache + fetched
-                            .mapNotNull { song -> songWyId(song)?.let { it to song } }
-                            .toMap()
-                    }
-                }
-                val command = pb.command
-                if (command != null && command.serverSeq > lastSeq) {
-                    lastSeq = command.serverSeq
-                    followRoomCommand(player, command, songCache, context)
-                }
-                val now = System.currentTimeMillis()
-                if (now - lastHeartbeatAt >= 15_000L) {
-                    lastHeartbeatAt = now
-                    val songId = command?.targetSongId ?: songWyId(player.current) ?: 0L
-                    val status = if (player.isPlaying) "PLAY" else "PAUSE"
-                    withContext(Dispatchers.IO) {
-                        runCatching {
-                            NeteaseTogether.heartbeat(context, roomId, songId, status == "PLAY", player.positionMs)
-                        }
-                    }
-                }
-                roomMessage = null
-                failures = 0
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                failures++
-                if (failures >= 5) {
-                    roomMessage = "一起听同步中断：${e.message ?: "网络异常"}"
-                    break
-                }
-            }
-            tick++
-            delay(3_000L)
-        }
-    }
-
-    val activeRoom = room
+    val activeRoom = session.room
     if (activeRoom == null) {
         JoinTogetherView(
             inviteText = inviteText,
@@ -364,36 +155,14 @@ fun NeteaseTogetherView(
     } else {
         RoomTogetherView(
             room = activeRoom,
-            playback = playback,
-            songCache = songCache,
-            currentSong = (playback.command?.targetSongId ?: songWyId(player.current))
-                ?.let { songCache[it] ?: player.current?.takeIf { song -> songWyId(song) == it } },
-            currentId = playback.command?.targetSongId ?: songWyId(player.current),
-            playing = player.isPlaying,
-            message = roomMessage,
-            onTogglePlay = { toggleRoomPlayback() },
-            onPickSong = { pickerOpen = true },
-            onSelectRoomSong = { id, song -> switchToRoomSong(id, song) },
+            playback = session.playback,
+            songs = session.resolvedSongs,
+            currentSong = session.currentSong,
+            currentId = session.currentId,
+            playing = session.playing,
+            message = session.message,
+            onSelectRoomSong = { id -> session.selectRoomSong(id) },
             onLeave = { leaveRoom() }
-        )
-    }
-
-    if (pickerOpen) {
-        SongPickerDialog(
-            songs = (librarySongs + player.queue).distinctBy { it.key },
-            onDismiss = { pickerOpen = false },
-            onPick = { song ->
-                pickerOpen = false
-                pickSong(song)
-            }
-        )
-    }
-
-    notice?.let { message ->
-        NoticeDialog(
-            title = "无法切歌",
-            message = message,
-            onDismiss = { notice = null }
         )
     }
 }
@@ -489,19 +258,17 @@ private fun JoinTogetherView(
     }
 }
 
-/** 一起听房间页：成员、当前歌曲、播放列表与点歌 */
+/** 一起听房间页：成员、当前歌曲与房间播放列表 */
 @Composable
 private fun RoomTogetherView(
     room: TogetherRoom,
-    playback: com.rainw.saltui.data.TogetherPlayback,
-    songCache: Map<Long, Song>,
+    playback: TogetherPlayback,
+    songs: Map<Long, Song>,
     currentSong: Song?,
     currentId: Long?,
     playing: Boolean,
     message: String?,
-    onTogglePlay: () -> Unit,
-    onPickSong: () -> Unit,
-    onSelectRoomSong: (Long, Song?) -> Unit,
+    onSelectRoomSong: (Long) -> Unit,
     onLeave: () -> Unit
 ) {
     LazyColumn(
@@ -574,21 +341,6 @@ private fun RoomTogetherView(
                     }
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        DialogActionButton(
-                            text = if (playing) "暂停" else "播放",
-                            color = SaltTheme.colors.highlight,
-                            fontSize = 14.sp,
-                            verticalPadding = 4,
-                            onClick = onTogglePlay
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        DialogActionButton(
-                            text = "点歌 / 切歌",
-                            color = SaltTheme.colors.highlight,
-                            fontSize = 14.sp,
-                            verticalPadding = 4,
-                            onClick = onPickSong
-                        )
                         Spacer(modifier = Modifier.weight(1f))
                         DialogActionButton(
                             text = "退出",
@@ -620,12 +372,12 @@ private fun RoomTogetherView(
             }
         } else {
             items(playback.songIds) { id ->
-                val song = songCache[id]
+                val song = songs[id]
                 val isCurrent = currentId == id
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable(enabled = !isCurrent) { onSelectRoomSong(id, song) }
+                        .clickable(enabled = !isCurrent) { onSelectRoomSong(id) }
                         .padding(horizontal = 16.dp, vertical = 10.dp)
                 ) {
                     Text(
@@ -688,154 +440,5 @@ private fun TogetherMemberItem(member: TogetherMember) {
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
-    }
-}
-
-/** 点歌弹窗：列出媒体库与当前播放队列里的歌，选择后再校验是否网易云歌曲 */
-@Composable
-private fun SongPickerDialog(
-    songs: List<Song>,
-    onDismiss: () -> Unit,
-    onPick: (Song) -> Unit
-) {
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(20.dp))
-                .background(SaltTheme.colors.popup)
-                .padding(16.dp)
-        ) {
-            Text(
-                text = "选择要切换的歌曲",
-                fontSize = 17.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "仅支持网易云歌曲或已绑定网易云链接的本地歌曲",
-                color = SaltTheme.colors.subText,
-                fontSize = 12.sp
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            if (songs.isEmpty()) {
-                Text(
-                    text = "媒体库和播放队列里还没有歌曲",
-                    color = SaltTheme.colors.subText,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(vertical = 18.dp)
-                )
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 420.dp)
-                ) {
-                    items(songs, key = { it.key }) { song ->
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onPick(song) }
-                                .padding(vertical = 9.dp)
-                        ) {
-                            Text(
-                                text = song.title,
-                                color = SaltTheme.colors.text,
-                                fontSize = 14.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = song.artist,
-                                color = SaltTheme.colors.subText,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
-            ) {
-                DialogActionButton(
-                    text = "取消",
-                    color = SaltTheme.colors.subText,
-                    fontSize = 15.sp,
-                    verticalPadding = 6,
-                    onClick = onDismiss
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun NoticeDialog(
-    title: String,
-    message: String,
-    onDismiss: () -> Unit
-) {
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(20.dp))
-                .background(SaltTheme.colors.popup)
-                .padding(20.dp)
-        ) {
-            Text(text = title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(modifier = Modifier.height(10.dp))
-            Text(text = message, color = SaltTheme.colors.subText, fontSize = 13.sp, lineHeight = 19.sp)
-            Spacer(modifier = Modifier.height(16.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
-            ) {
-                DialogActionButton(
-                    text = "知道了",
-                    color = SaltTheme.colors.highlight,
-                    fontSize = 15.sp,
-                    verticalPadding = 6,
-                    onClick = onDismiss
-                )
-            }
-        }
-    }
-}
-
-/** 跟随房间播放指令：切歌 / 播放 / 暂停 / 校正进度 */
-private suspend fun followRoomCommand(
-    player: PlayerController,
-    command: TogetherCommand,
-    songCache: Map<Long, Song>,
-    context: android.content.Context
-) {
-    val target = command.targetSongId
-    val currentId = songWyId(player.current)
-    if (target != null && target > 0L && target != currentId) {
-        val song = songCache[target] ?: runCatching {
-            NeteaseTogether.songsByIds(context, listOf(target)).firstOrNull()
-        }.getOrNull() ?: return
-        player.play(song, listOf(song))
-        if (command.progressMs > 0L) player.seekTo(command.progressMs)
-        if (command.playing == false) player.pauseForSync()
-        return
-    }
-    if (target == null || target == currentId) {
-        when (command.playing) {
-            true -> {
-                if (!player.isPlaying) player.resumeForSync()
-                if (command.progressMs > 0L && abs(player.positionMs - command.progressMs) > 10_000L) {
-                    player.seekTo(command.progressMs)
-                }
-            }
-            false -> player.pauseForSync()
-            null -> Unit
-        }
     }
 }

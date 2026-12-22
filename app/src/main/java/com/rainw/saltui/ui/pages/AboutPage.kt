@@ -42,7 +42,7 @@ fun AboutPage() {
             PressRippleArea {
                 Item(
                     onClick = { open("https://space.bilibili.com/1204994206") },
-                    text = "开发者",
+                    text = "作者",
                     sub = "望霂",
                     arrowType = ItemArrowType.Arrow
                 )
@@ -74,9 +74,9 @@ fun AboutPage() {
         item {
             PressRippleArea {
                 Item(
-                    onClick = { open("https://github.com/Moriafly/SaltPlayerSource") },
-                    text = "抄袭目标",
-                    sub = "Salt Player",
+                    onClick = { open("https://github.com/Moriafly/SaltUI") },
+                    text = "组件库",
+                    sub = "SaltUI",
                     arrowType = ItemArrowType.Arrow
                 )
             }
@@ -85,9 +85,9 @@ fun AboutPage() {
         item {
             PressRippleArea {
                 Item(
-                    onClick = { open("https://github.com/Moriafly/SaltUI") },
-                    text = "组件库",
-                    sub = "SaltUI",
+                    onClick = { open("https://github.com/Moriafly/SaltPlayerSource") },
+                    text = "抄袭目标",
+                    sub = "Salt Player",
                     arrowType = ItemArrowType.Arrow
                 )
             }

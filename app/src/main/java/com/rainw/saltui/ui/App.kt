@@ -1,6 +1,7 @@
 package com.rainw.saltui.ui
 
 import android.app.Activity
+import android.content.ContentUris
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -104,6 +105,7 @@ import com.rainw.saltui.data.NeteaseApi
 import com.rainw.saltui.data.NeteaseHeartbeat
 import com.rainw.saltui.data.NeteasePlaylists
 import com.rainw.saltui.data.NeteaseSheet
+import com.rainw.saltui.data.NeteaseTogetherSession
 import com.rainw.saltui.data.OnlineDownloader
 import com.rainw.saltui.data.OnlineMatcher
 import com.rainw.saltui.data.OnlineMatchStore
@@ -149,6 +151,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 enum class SaltPage(val label: String, val glyph: Glyph) {
     Library("媒体库", Glyph.Note),
@@ -217,6 +220,32 @@ private data class SongActionTarget(
     val neteaseSheetId: Long? = null
 )
 
+/** 下载完成后在刷新过的媒体库里找到刚生成的本地歌曲，用于恢复来源绑定 */
+private fun findDownloadedLocalSong(
+    localSongs: List<Song>,
+    source: Song,
+    createdUri: Uri,
+    target: MediaFolderStore.DownloadTarget
+): Song? {
+    val local = localSongs.filter { it.onlineId == null && it.ownerId == null }
+    if (target.tree == null) {
+        val mediaId = runCatching { ContentUris.parseId(createdUri) }.getOrNull()
+        if (mediaId != null && mediaId > 0L) {
+            local.firstOrNull { it.id == mediaId && it.uri.isEmpty() }?.let { return it }
+        }
+    } else {
+        val path = MediaFolderStore.filePathOf(createdUri)
+        if (!path.isNullOrBlank()) {
+            val expected = Uri.fromFile(File(path)).toString()
+            local.firstOrNull { it.uri == expected }?.let { return it }
+        }
+    }
+    // 兜底按内嵌标签写入的标题与歌手匹配，取最新的一首
+    return local
+        .filter { it.title == source.title && it.artist == source.artist }
+        .maxByOrNull { it.addedAtMs }
+}
+
 /** 这首歌有没有会被自动标注假名的歌词行：有译文且原文含汉字 */
 private fun hasFuriganaLines(lyrics: Lyrics?): Boolean =
     lyrics != null && lyrics.lines.any {
@@ -267,6 +296,9 @@ fun App() {
         val library = rememberLibraryState()
         val player = remember(context) { PlayerController(context) }
         val interconnect = remember(context) { InterconnectManager(context, player) }
+        val togetherSession = remember(context) {
+            NeteaseTogetherSession(context, player) { library.songs }
+        }
         val overlaySettings = rememberLyricOverlaySettings()
         val progressSettings = rememberProgressBarSettings()
         val update = rememberUpdateManager()
@@ -274,6 +306,22 @@ fun App() {
         var signature by rememberSaveable { mutableStateOf(SignatureStore.get(context)) }
         // 网易云账号 Cookie：网页登录成功后写入，目前只做登录入口
         var neteaseCookie by rememberSaveable { mutableStateOf(NeteaseAccountStore.cookie(context)) }
+        // 退出网易云登录：手动退出与接口发现登录失效共用同一套清理
+        val logoutNetease: (Boolean) -> Unit = { expired ->
+            NeteaseAccountStore.clear(context)
+            NeteaseAccountStore.consumeExpired()
+            // 同步清掉 WebView 里残留的登录 Cookie，否则下次进登录页会立刻自动登录
+            CookieManager.getInstance().removeAllCookies(null)
+            CookieManager.getInstance().flush()
+            // 网络歌单缓存也一并清掉，避免切账号后看到上一个账号的歌单
+            NeteasePlaylists.clear(context)
+            neteaseCookie = ""
+            Toast.makeText(
+                context,
+                if (expired) "网易云登录状态已失效，请重新登录" else "已退出网易云账号",
+                if (expired) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+            ).show()
+        }
         // 心动模式续拉：用队列最后一首继续向网易云要推荐
         DisposableEffect(player) {
             player.heartbeatRefill = { NeteaseHeartbeat.fetch(context, player.queue.lastOrNull()) }
@@ -282,8 +330,9 @@ fun App() {
 
         // 列表项「+」：把歌曲设为下一首播放并给出提示
         val playNextWithToast: (Song) -> Unit = { song ->
-            player.playNext(song)
-            Toast.makeText(context, "已设置为下一首播放", Toast.LENGTH_SHORT).show()
+            if (player.playNext(song)) {
+                Toast.makeText(context, "已设置为下一首播放", Toast.LENGTH_SHORT).show()
+            }
         }
 
         // 是否在前台：退到后台时即使播放页展开，悬浮窗也要显示出来
@@ -308,6 +357,23 @@ fun App() {
         }
         DisposableEffect(interconnect) {
             onDispose { interconnect.release() }
+        }
+        DisposableEffect(togetherSession) {
+            onDispose { togetherSession.release() }
+        }
+        // 登录网易云后尝试接回仍在一听房间里的会话，离开一起听页也能继续同步
+        LaunchedEffect(neteaseCookie) {
+            if (neteaseCookie.isNotBlank()) togetherSession.refreshStatus()
+        }
+        // 网易云接口返回登录失效时，自动退出登录并把设置页状态切回未登录
+        LaunchedEffect(NeteaseAccountStore.authExpired) {
+            if (NeteaseAccountStore.authExpired) {
+                if (neteaseCookie.isNotBlank()) {
+                    logoutNetease(true)
+                } else {
+                    NeteaseAccountStore.consumeExpired()
+                }
+            }
         }
 
         // 位置轮询放在后台线程，不依赖界面帧调度，退到后台也能继续推进
@@ -679,7 +745,8 @@ fun App() {
                 result
                     .onSuccess { (_, songs) ->
                         val converted = songs.map { it.toSong() }
-                        // 歌单里的歌一定在媒体库里：同步进来的也补进媒体库
+                        // 歌单里的歌一定在媒体库里：同步进来的也补进媒体库，并记下来源绑定
+                        OnlineMatchStore.rememberSources(context, converted)
                         converted.forEach { library.addOnlineSong(it) }
                         playlists.replaceOnlineSongs(playlistId, converted)
                         Toast.makeText(
@@ -701,12 +768,23 @@ fun App() {
             scope.launch {
                 val outcome = runCatching { OnlineDownloader.download(context, song, target) }
                 outcome
-                    .onSuccess {
+                    .onSuccess { createdUri ->
+                        // 下载前记下来源（歌单里的在线条目移除后原对象还在）
+                        val sourceOnline = OnlineMatchStore.onlineSongOf(song)
                         // 已经下载成本地文件：媒体库里同一首的联网条目要移除，避免出现两条
                         library.removeOnlineSong(song.key)
+                        library.reload()
+                        // 自动把新下载的本地歌曲绑定回原来的网络来源
+                        if (sourceOnline != null) {
+                            val downloaded = findDownloadedLocalSong(
+                                library.localSongs, song, createdUri, target
+                            )
+                            if (downloaded != null) {
+                                OnlineMatchStore.put(context, downloaded.key, sourceOnline)
+                            }
+                        }
                         Toast.makeText(context, "已下载到 ${target.label}", Toast.LENGTH_SHORT)
                             .show()
-                        library.reload()
                     }
                     .onFailure {
                         Toast.makeText(
@@ -1543,8 +1621,9 @@ fun App() {
                                             OnlinePrefs.setDefaultOnlineSearch(context, true)
                                         }
                                     },
-                                    // 从网易云导入的歌单歌曲自动加入媒体库
+                                    // 从网易云导入的歌单歌曲自动加入媒体库，并绑定来源网络链接
                                     onAddOnlineToLibrary = { songs ->
+                                        OnlineMatchStore.rememberSources(context, songs)
                                         songs.forEach { library.addOnlineSong(it) }
                                     },
                                     // 右侧菜单里的「绑定网络歌单」：打开外层的选择弹窗
@@ -1627,8 +1706,7 @@ fun App() {
                                 navBackward = false
                                 interconnectRouteName = it.name
                             },
-                            player = player,
-                            librarySongs = library.songs,
+                            togetherSession = togetherSession,
                             onOpenNeteaseLogin = {
                                 navBackward = false
                                 interconnectRouteName = InterconnectRoute.Home.name
@@ -1674,16 +1752,7 @@ fun App() {
                                 settingsSubName = null
                                 Toast.makeText(context, "网易云已登录", Toast.LENGTH_SHORT).show()
                             },
-                            onNeteaseLogout = {
-                                NeteaseAccountStore.clear(context)
-                                // 同步清掉 WebView 里残留的登录 Cookie，否则下次进登录页会立刻自动登录
-                                CookieManager.getInstance().removeAllCookies(null)
-                                CookieManager.getInstance().flush()
-                                // 网络歌单缓存也一并清掉，避免切账号后看到上一个账号的歌单
-                                NeteasePlaylists.clear(context)
-                                neteaseCookie = ""
-                                Toast.makeText(context, "已退出网易云账号", Toast.LENGTH_SHORT).show()
-                            }
+                            onNeteaseLogout = { logoutNetease(false) }
                         )
 
                         SaltPage.About -> AboutPage()
@@ -2074,9 +2143,12 @@ fun App() {
                                                     playlist.id,
                                                     addingSongs.filter { it.onlineId != null }
                                                 )
-                                                // 歌单里的歌一定在媒体库里：联网歌曲顺带补进媒体库
+                                                // 歌单里的歌一定在媒体库里：联网歌曲顺带补进媒体库并记下来源绑定
                                                 addingSongs.filter { it.onlineId != null }
-                                                    .forEach { library.addOnlineSong(it) }
+                                                    .forEach {
+                                                        OnlineMatchStore.rememberSources(context, listOf(it))
+                                                        library.addOnlineSong(it)
+                                                    }
                                                 Toast.makeText(
                                                     context,
                                                     "已添加到「${playlist.name}」",
@@ -2424,8 +2496,9 @@ fun App() {
                     if (target.source != ActionSource.BottomBar) {
                         add(
                             SongAction(Glyph.SkipNext, "设为下一首播放") {
-                                player.playNext(song)
-                                Toast.makeText(context, "已设置为下一首播放", Toast.LENGTH_SHORT).show()
+                                if (player.playNext(song)) {
+                                    Toast.makeText(context, "已设置为下一首播放", Toast.LENGTH_SHORT).show()
+                                }
                                 actionTarget = null
                             }
                         )
@@ -2504,6 +2577,7 @@ fun App() {
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 } else {
+                                    OnlineMatchStore.rememberSources(context, listOf(song))
                                     library.addOnlineSong(song)
                                     Toast.makeText(context, "已添加到媒体库", Toast.LENGTH_SHORT)
                                         .show()

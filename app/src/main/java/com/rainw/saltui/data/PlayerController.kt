@@ -62,8 +62,14 @@ class PlayerController(private val context: Context) {
     /** 互联控制指令拦截：返回 true 表示已转发给另一台设备，本机不执行 */
     var commandInterceptor: ((PlaybackCommand) -> Boolean)? = null
 
+    /** 网易云一起听同步：本机用户操作拦截（返回 true 表示由一起听接管，本机不执行） */
+    var togetherCommandInterceptor: ((PlaybackCommand) -> Boolean)? = null
+
     /** 本机播放状态 / 队列 / 播放模式变化时回调（应用远端快照时不会触发） */
     var stateChangeListener: (() -> Unit)? = null
+
+    /** 网易云一起听同步：本机播放状态 / 队列 / 播放模式变化时回调 */
+    var togetherStateListener: (() -> Unit)? = null
 
     /** 当前歌曲的本地源（本地文件 / 网络地址）准备完成时回调，用于一起听就绪握手 */
     var sourceReadyListener: ((Song) -> Unit)? = null
@@ -102,6 +108,7 @@ class PlayerController(private val context: Context) {
 
     private var applyingRemote = false
     private var applyingRemoteCommand = false
+    private var applyingTogether = false
     private var currentStartSilent = false
     private var autoPlayWhenPrepared = false
     private var deferredStartKey: String? = null
@@ -212,15 +219,18 @@ class PlayerController(private val context: Context) {
     // 进入随机模式前的原始队列顺序，切回循环模式时恢复
     private var baseQueue: List<Song>? = null
 
-    /** 通知互联层本机播放状态有变化；应用远端状态时不触发，避免回声 */
+    /** 通知互联层 / 一起听本机播放状态有变化；应用远端状态时不触发，避免回声 */
     private fun notifyChanged() {
-        if (!applyingRemote) stateChangeListener?.invoke()
+        if (applyingRemote) return
+        stateChangeListener?.invoke()
+        if (!applyingTogether) togetherStateListener?.invoke()
     }
 
-    /** 播放控制指令拦截：流转模式下非输出设备的操作转给对端，本机不执行 */
+    /** 播放控制指令拦截：流转模式下非输出设备的操作转给对端，一起听模式下按房间规则接管 */
     private fun intercept(cmd: PlaybackCommand): Boolean {
-        if (applyingRemote || applyingRemoteCommand) return false
-        return commandInterceptor?.invoke(cmd) == true
+        if (applyingRemote || applyingRemoteCommand || applyingTogether) return false
+        if (commandInterceptor?.invoke(cmd) == true) return true
+        return togetherCommandInterceptor?.invoke(cmd) == true
     }
 
     /** 由互联层设置当前是否是流转输出设备（静音但不停止，保持进度与状态同步） */
@@ -493,14 +503,14 @@ class PlayerController(private val context: Context) {
      * 把歌曲设为下一首播放：若已在队列中则移动到当前歌曲之后，否则插入到其后。
      * 随机模式下同步维护原始顺序，切回循环模式时顺序依然合理。
      */
-    fun playNext(song: Song) {
-        val target = mapQueueSong(song) ?: return
-        if (intercept(PlaybackCommand("playNext", song = target))) return
+    fun playNext(song: Song): Boolean {
+        val target = mapQueueSong(song) ?: return false
+        if (intercept(PlaybackCommand("playNext", song = target))) return false
         val playing = current
         if (playing == null) {
             // 还没有在播放的歌曲：直接开始播放这首歌
             play(target, queue.ifEmpty { listOf(target) })
-            return
+            return true
         }
         val rest = queue.filter { it.key != target.key && it.key != playing.key }
         queue = listOf(playing, target) + rest
@@ -514,6 +524,7 @@ class PlayerController(private val context: Context) {
             }
         }
         notifyChanged()
+        return true
     }
 
     fun removeFromQueue(song: Song) {
@@ -650,11 +661,11 @@ class PlayerController(private val context: Context) {
     }
 
     private fun start(song: Song, autoPlay: Boolean = true, startAtMs: Long = 0L) {
-        currentStartSilent = applyingRemote
+        currentStartSilent = applyingRemote || applyingTogether
         releasePlayer()
         current = song
         // 记录最近播放（媒体库的播放记录页）；对端同步来的播放不写入本机历史
-        if (!applyingRemote && song.ownerId == null) {
+        if (!applyingRemote && !applyingTogether && song.ownerId == null) {
             PlayHistoryStore.record(context, song)
         }
         positionMs = startAtMs.coerceAtLeast(0L)
@@ -1062,6 +1073,74 @@ class PlayerController(private val context: Context) {
             }
         } finally {
             applyingRemote = false
+        }
+    }
+
+    /**
+     * 网易云一起听：应用房间队列与播放状态。
+     * 队列按房间顺序原样保存（随机模式下也不重新打乱），currentSong 为空时只更新队列。
+     * 应用过程不触发一起听状态回调，避免把远端指令又上报回房间。
+     */
+    fun applyTogetherPlayback(
+        songs: List<Song>,
+        currentSong: Song?,
+        playing: Boolean,
+        targetPositionMs: Long = 0L
+    ) {
+        applyingTogether = true
+        try {
+            val targetPos = targetPositionMs.coerceAtLeast(0L)
+            baseQueue = if (playMode == PlayMode.Shuffle) songs else null
+            if (currentSong == null) {
+                queue = songs
+                return
+            }
+            val localCurrent = current
+            if (localCurrent == null || localCurrent.key != currentSong.key) {
+                queue = songs.ifEmpty { listOf(currentSong) }
+                start(currentSong, autoPlay = playing, startAtMs = targetPos)
+                return
+            }
+            // 同一首：保留本机当前对象，只更新队列顺序与播放状态
+            val merged = songs.map { if (it.key == localCurrent.key) localCurrent else it }
+            queue = merged.ifEmpty { listOf(localCurrent) }
+            val hasPlayer = synchronized(lock) { player != null }
+            if (playing) {
+                if (!isPlaying) {
+                    if (abs(positionMs - targetPos) > 300L || !hasPlayer) {
+                        seekInternal(targetPos)
+                    }
+                    if (hasPlayer) {
+                        resume()
+                    } else {
+                        synchronized(lock) { pendingResume = true }
+                    }
+                } else if (abs(positionMs - targetPos) > 1500L) {
+                    seekInternal(targetPos)
+                }
+            } else {
+                deferredStartKey = null
+                if (hasPlayer) {
+                    if (isPlaying) {
+                        pause()
+                    } else {
+                        synchronized(lock) {
+                            autoPlayWhenPrepared = false
+                            pendingResume = false
+                        }
+                    }
+                } else {
+                    synchronized(lock) {
+                        autoPlayWhenPrepared = false
+                        pendingResume = false
+                    }
+                }
+                if (abs(positionMs - targetPos) > 300L) {
+                    seekInternal(targetPos)
+                }
+            }
+        } finally {
+            applyingTogether = false
         }
     }
 
