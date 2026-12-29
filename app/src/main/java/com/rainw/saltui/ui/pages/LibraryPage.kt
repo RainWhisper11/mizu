@@ -68,9 +68,9 @@ fun LibraryPage(
     onExitSelection: () -> Unit,
     allSelected: Boolean = false,
     onToggleSelectAll: () -> Unit = {},
-    onPlay: (Song) -> Unit,
+    onPlay: (Song, List<Song>) -> Unit,
     onPlayNext: (Song) -> Unit,
-    onShufflePlay: () -> Unit,
+    onShufflePlay: (List<Song>) -> Unit,
     // 点右侧竖三点：打开歌曲操作菜单（第二个参数为当前列表，用作播放队列）
     onShowActions: (Song, List<Song>) -> Unit,
     // 空媒体库提示里的三个入口
@@ -99,7 +99,8 @@ fun LibraryPage(
     }
 
     LaunchedEffect(Unit) {
-        if (!library.loading && library.songs.isEmpty()) library.reload()
+        // 判空看本地歌曲：只有联网歌曲时也要正常扫描本地库
+        if (!library.loading && library.localSongs.isEmpty()) library.reload()
         if (library.folders.isEmpty() && !granted && !requested) {
             requested = true
             launcher.launch(permission)
@@ -107,7 +108,7 @@ fun LibraryPage(
     }
 
     LaunchedEffect(granted) {
-        if (granted && !library.loading && library.songs.isEmpty()) library.reload()
+        if (granted && !library.loading && library.localSongs.isEmpty()) library.reload()
     }
 
     val songs = remember(library.songs, sortSettings.mode) {
@@ -175,7 +176,7 @@ fun LibraryPage(
                 toolbar = {
                     SongListToolbar(
                         count = songs.size,
-                        onShufflePlay = onShufflePlay,
+                        onShufflePlay = { onShufflePlay(songs) },
                         onSort = { sortOpen = true },
                         selectionMode = selectionMode,
                         onToggleSelection = {
@@ -205,7 +206,7 @@ fun LibraryPage(
                             selectionMode = selectionMode,
                             checked = song.key in selectedKeys,
                             onClick = {
-                                if (selectionMode) onToggleSelection(song) else onPlay(song)
+                                if (selectionMode) onToggleSelection(song) else onPlay(song, songs)
                             },
                             onPlayNext = { onPlayNext(song) },
                             onMore = { onShowActions(song, songs) }

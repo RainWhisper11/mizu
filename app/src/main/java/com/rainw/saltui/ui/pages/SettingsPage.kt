@@ -98,12 +98,19 @@ fun SettingsPage(
     // 网易云账号：登录态与登录成功 / 退出登录回调
     neteaseLoggedIn: Boolean,
     onNeteaseLogin: (String) -> Unit,
-    onNeteaseLogout: () -> Unit
+    onNeteaseLogout: () -> Unit,
+    // 心动模式开关关闭时同步退出当前的心动模式
+    onHeartbeatEnabledChange: (Boolean) -> Unit
 ) {
     // 子页面的标题与返回键由外层顶栏承担，这里只渲染内容
     when (subPage) {
         SettingsSub.Netease -> {
-            NeteaseLoginPage(onSuccess = onNeteaseLogin)
+            NeteaseAccountPage(
+                loggedIn = neteaseLoggedIn,
+                onLogin = onNeteaseLogin,
+                onLogout = onNeteaseLogout,
+                onHeartbeatEnabledChange = onHeartbeatEnabledChange
+            )
             return
         }
 
@@ -248,20 +255,9 @@ fun SettingsPage(
             RippleItem {
                 Item(
                     onClick = { onOpenSubPage(SettingsSub.Netease) },
-                    text = "网易云账号",
-                    sub = if (neteaseLoggedIn) "已登录" else "未登录，点此登录",
+                    text = "网易云",
                     arrowType = ItemArrowType.Arrow
                 )
-            }
-        }
-        if (neteaseLoggedIn) {
-            item {
-                RippleItem {
-                    ItemButton(
-                        onClick = onNeteaseLogout,
-                        text = "退出登录"
-                    )
-                }
             }
         }
         item { ItemSpacer() }
@@ -328,11 +324,8 @@ fun SettingsPage(
                 )
             }
         }
-        // 部分小米机型权限已开但系统检测仍为未授权：跳转过一次设置页后提供手动确认入口
-        if (OverlayPermission.redirected &&
-            !OverlayPermission.trusted &&
-            !Settings.canDrawOverlays(context)
-        ) {
+        // 部分小米机型权限已开但系统检测仍为未授权：只要软件认为没权限就提供手动确认入口
+        if (!OverlayPermission.trusted && !Settings.canDrawOverlays(context)) {
             item {
                 Text(
                     text = "我已打开权限",

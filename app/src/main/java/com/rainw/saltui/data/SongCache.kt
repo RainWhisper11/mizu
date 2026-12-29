@@ -11,7 +11,8 @@ import java.io.File
 object SongCache {
 
     private const val FILE_NAME = "song_cache.json"
-    private const val VERSION = 1
+    // v2：缓存补上 addedAtMs，旧缓存直接重扫
+    private const val VERSION = 2
 
     private fun file(context: Context): File = File(context.filesDir, FILE_NAME)
 
@@ -33,7 +34,8 @@ object SongCache {
                     durationMs = o.optLong("durationMs"),
                     uri = o.optString("uri"),
                     lrcUri = if (o.isNull("lrcUri")) null else o.optString("lrcUri"),
-                    formatInfo = o.optString("formatInfo")
+                    formatInfo = o.optString("formatInfo"),
+                    addedAtMs = o.optLong("addedAtMs")
                 )
             }
             list
@@ -54,6 +56,7 @@ object SongCache {
                         put("uri", song.uri)
                         put("lrcUri", song.lrcUri ?: JSONObject.NULL)
                         put("formatInfo", song.formatInfo)
+                        put("addedAtMs", song.addedAtMs)
                     }
                 )
             }

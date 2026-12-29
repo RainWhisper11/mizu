@@ -19,17 +19,12 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
@@ -196,19 +191,8 @@ fun PlayerOverlay(
             else -> PlayerLayoutMode.PhonePortrait
         }
         val landscapePhone = layoutMode == PlayerLayoutMode.PhoneLandscape
-        // 手机横屏左右安全区：播放页整行会按这个内边距避让，队列页也要对齐扣除后的右侧区域
-        val layoutDirection = LocalLayoutDirection.current
-        val safeLeftPx = if (landscapePhone) {
-            WindowInsets.safeDrawing.getLeft(density, layoutDirection).toFloat()
-        } else {
-            0f
-        }
-        val safeRightPx = if (landscapePhone) {
-            WindowInsets.safeDrawing.getRight(density, layoutDirection).toFloat()
-        } else {
-            0f
-        }
-        val landscapeContentWidth = (screenWidth - safeLeftPx - safeRightPx).coerceAtLeast(1f)
+        // 手机横屏忽略左右安全区，按全屏宽度排布，队列页也与播放页右侧控件区对齐
+        val landscapeContentWidth = screenWidth
 
         // 队列页手势：1:1 跟手，松手时按速度或已滑动的距离决定完成还是回退
         // 拖动期间累积进度（-1 表示尚未开始拖动），避免同一帧里的多次位移互相覆盖
@@ -440,14 +424,10 @@ fun PlayerOverlay(
                     .width(with(density) { (landscapeContentWidth * PlayerLandscapePaneWeight).toDp() })
                     .offset {
                         IntOffset(
-                            (safeLeftPx + landscapeContentWidth * PlayerLandscapeCoverWeight).roundToInt(),
+                            (landscapeContentWidth * PlayerLandscapeCoverWeight).roundToInt(),
                             ((1f - queueProgress.value) * screenHeight).roundToInt()
                         )
                     }
-                    // 横向安全区已经在外部对齐掉了，避免 QueuePage 内部的导航栏留白重复缩进
-                    .consumeWindowInsets(
-                        WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
-                    )
             } else {
                 Modifier
                     .fillMaxSize()

@@ -63,6 +63,7 @@ import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.NeteaseAccountStore
 import com.rainw.saltui.data.NeteaseHeartbeat
+import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.data.PlayMode
 import com.rainw.saltui.data.PlayerController
 import com.rainw.saltui.data.Song
@@ -97,6 +98,11 @@ fun QueuePage(
     val art = rememberAlbumArt(current, 96)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // 设置里关闭「心动模式」后隐藏队列下方的心动模式键
+    val heartbeatEnabled = OnlinePrefs.heartbeatEnabled(context)
+    LaunchedEffect(heartbeatEnabled) {
+        if (!heartbeatEnabled && controller.heartbeatMode) controller.useHeartbeatMode(false)
+    }
     // 心动模式：拉取中 / 未登录提示
     var heartbeatLoading by remember { mutableStateOf(false) }
     var loginHint by remember { mutableStateOf(false) }
@@ -391,56 +397,64 @@ fun QueuePage(
                 }
             }
             Spacer(modifier = Modifier.weight(1f))
-            // 心动模式：用网易云账号拿一组推荐歌曲，直接替换当前播放队列
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Color.White.copy(alpha = 0.10f))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) {
-                        if (heartbeatLoading) return@clickable
-                        if (!NeteaseAccountStore.isLoggedIn(context)) {
-                            loginHint = true
-                        } else {
-                            scope.launch {
-                                heartbeatLoading = true
-                                runCatching { NeteaseHeartbeat.fetch(context, controller.current) }
-                                    .onSuccess { songs ->
-                                        // 当前这首留在队列最前，从下一首开始才是推荐
-                                        controller.replaceQueueKeepingCurrent(songs)
-                                        // 进入心动模式：队列快播完时自动续拉
-                                        controller.useHeartbeatMode(true)
-                                        Toast.makeText(context, "心动模式已开启", Toast.LENGTH_SHORT)
-                                            .show()
+            if (heartbeatEnabled) {
+                // 心动模式：用网易云账号拿一组推荐歌曲，直接替换当前播放队列
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color.White.copy(alpha = 0.10f))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            if (heartbeatLoading) return@clickable
+                            if (!NeteaseAccountStore.isLoggedIn(context)) {
+                                loginHint = true
+                            } else {
+                                scope.launch {
+                                    heartbeatLoading = true
+                                    runCatching {
+                                        NeteaseHeartbeat.fetch(
+                                            context = context,
+                                            seed = controller.current,
+                                            excludeKeys = controller.queue.map { it.key }.toSet()
+                                        )
                                     }
-                                    .onFailure {
-                                        Toast.makeText(
-                                            context,
-                                            it.message ?: "心动模式加载失败",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    }
-                                heartbeatLoading = false
+                                        .onSuccess { songs ->
+                                            // 当前这首留在队列最前，从下一首开始才是推荐
+                                            controller.replaceQueueKeepingCurrent(songs)
+                                            // 进入心动模式：队列快播完时自动续拉
+                                            controller.useHeartbeatMode(true)
+                                            Toast.makeText(context, "心动模式已开启", Toast.LENGTH_SHORT)
+                                                .show()
+                                        }
+                                        .onFailure {
+                                            Toast.makeText(
+                                                context,
+                                                it.message ?: "心动模式加载失败",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    heartbeatLoading = false
+                                }
                             }
                         }
-                    }
-                    .padding(horizontal = 14.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                GlyphIcon(
-                    // 心动模式关闭时空心，开启后实心
-                    glyph = if (controller.heartbeatMode) Glyph.Heart else Glyph.HeartBorder,
-                    color = Color.White,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (heartbeatLoading) "心动模式…" else "心动模式",
-                    color = Color.White.copy(alpha = 0.85f),
-                    fontSize = 12.sp
-                )
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    GlyphIcon(
+                        // 心动模式关闭时空心，开启后实心
+                        glyph = if (controller.heartbeatMode) Glyph.Heart else Glyph.HeartBorder,
+                        color = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (heartbeatLoading) "心动模式…" else "心动模式",
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = 12.sp
+                    )
+                }
             }
         }
         Spacer(modifier = Modifier.height(10.dp))

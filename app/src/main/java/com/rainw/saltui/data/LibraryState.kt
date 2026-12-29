@@ -23,7 +23,9 @@ data class DeleteReport(
     val removedEntries: Int = 0,
     val deletedFiles: Int = 0,
     val failedFiles: Int = 0,
-    val systemConfirm: List<Uri> = emptyList()
+    val systemConfirm: List<Uri> = emptyList(),
+    /** 从媒体库移除的联网歌曲 key，用于同步清理歌单里的对应条目 */
+    val removedOnlineKeys: Set<String> = emptySet()
 )
 
 /** 去重结果：冗余的本地文件条目 + 与本地重复的联网条目 */
@@ -128,10 +130,15 @@ class LibraryState(private val context: Context) {
      * 共享存储里别的应用创建的文件无法直接删，会回传到 [DeleteReport.systemConfirm] 交给系统确认。
      */
     suspend fun deleteSongs(songs: List<Song>): DeleteReport {
-        val onlineKeys = songs.filter { it.onlineId != null }.map { it.key }
+        val onlineKeys = songs.filter { it.onlineId != null }.map { it.key }.toSet()
         onlineKeys.forEach { onlineStore.remove(it) }
         val local = songs.filter { it.onlineId == null }
-        if (local.isEmpty()) return DeleteReport(removedEntries = onlineKeys.size)
+        if (local.isEmpty()) {
+            return DeleteReport(
+                removedEntries = onlineKeys.size,
+                removedOnlineKeys = onlineKeys
+            )
+        }
 
         var deleted = 0
         var failed = 0
@@ -150,7 +157,8 @@ class LibraryState(private val context: Context) {
             removedEntries = onlineKeys.size,
             deletedFiles = deleted,
             failedFiles = failed,
-            systemConfirm = confirm
+            systemConfirm = confirm,
+            removedOnlineKeys = onlineKeys
         )
     }
 
@@ -213,13 +221,18 @@ class LibraryState(private val context: Context) {
 
     /** 按 [findDuplicates] 的结果清理：删掉冗余本地文件、移除重复的联网条目 */
     suspend fun applyDedupe(report: DedupeReport): DeleteReport {
-        report.onlineDuplicates.forEach { onlineStore.remove(it.key) }
+        val onlineKeys = report.onlineDuplicates.map { it.key }.toSet()
+        onlineKeys.forEach { onlineStore.remove(it) }
         if (report.localDuplicates.isEmpty()) {
-            return DeleteReport(removedEntries = report.onlineDuplicates.size)
+            return DeleteReport(
+                removedEntries = report.onlineDuplicates.size,
+                removedOnlineKeys = onlineKeys
+            )
         }
         val local = deleteSongs(report.localDuplicates)
         return local.copy(
-            removedEntries = local.removedEntries + report.onlineDuplicates.size
+            removedEntries = local.removedEntries + report.onlineDuplicates.size,
+            removedOnlineKeys = local.removedOnlineKeys + onlineKeys
         )
     }
 
@@ -251,10 +264,8 @@ class LibraryState(private val context: Context) {
     private fun durationClose(a: Long, b: Long, tolerance: Long): Boolean =
         a <= 0L || b <= 0L || abs(a - b) <= tolerance
 
-    /** 把联网歌曲加入媒体库（只存条目，不下载文件） */
-    fun addOnlineSong(song: Song) {
-        onlineStore.add(song)
-    }
+    /** 把联网歌曲加入媒体库（只存条目，不下载文件），返回带加入时间的入库条目 */
+    fun addOnlineSong(song: Song): Song = onlineStore.add(song)
 
     fun removeOnlineSong(key: String) {
         onlineStore.remove(key)

@@ -599,4 +599,32 @@ object OnlinePrefs {
             .putBoolean(KEY_PLAYLIST_TAB, netease)
             .apply()
     }
+
+    private const val KEY_HEARTBEAT = "heartbeat_enabled"
+
+    /** 心动模式：关闭时隐藏播放队列下方的心动模式键，默认开启 */
+    fun heartbeatEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HEARTBEAT, true)
+
+    fun setHeartbeatEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_HEARTBEAT, enabled)
+            .apply()
+    }
+
+    private const val KEY_HEARTBEAT_DEDUPE = "heartbeat_dedupe"
+
+    /** 心动模式去重：命中歌单已有歌曲时按概率剔除，默认关闭 */
+    fun heartbeatDedupe(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HEARTBEAT_DEDUPE, false)
+
+    fun setHeartbeatDedupe(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_HEARTBEAT_DEDUPE, enabled)
+            .apply()
+    }
 }

@@ -5,7 +5,6 @@ import android.content.ContentUris
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import android.webkit.CookieManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -104,6 +103,7 @@ import com.rainw.saltui.data.NeteaseAccountStore
 import com.rainw.saltui.data.NeteaseApi
 import com.rainw.saltui.data.NeteaseHeartbeat
 import com.rainw.saltui.data.NeteasePlaylists
+import com.rainw.saltui.data.NeteaseSession
 import com.rainw.saltui.data.NeteaseSheet
 import com.rainw.saltui.data.NeteaseTogetherSession
 import com.rainw.saltui.data.OnlineDownloader
@@ -124,6 +124,7 @@ import com.rainw.saltui.data.rememberLyricOverlaySettings
 import com.rainw.saltui.data.rememberProgressBarSettings
 import com.rainw.saltui.data.rememberPlaylistStore
 import com.rainw.saltui.data.rememberSortSettings
+import com.rainw.saltui.data.sortSongs
 import com.rainw.saltui.data.rememberUpdateManager
 import com.rainw.saltui.ui.pages.AboutPage
 import com.rainw.saltui.ui.pages.ArtistChoiceDialog
@@ -157,7 +158,7 @@ enum class SaltPage(val label: String, val glyph: Glyph) {
     Library("媒体库", Glyph.Note),
     Playlists("歌单", Glyph.LibraryMusic),
     Ranking("排行榜", Glyph.Chart),
-    History("播放记录", Glyph.History),
+    History("历史", Glyph.History),
     Interconnect("互联", Glyph.Wifi),
     Settings("设置", Glyph.Settings),
     About("关于", Glyph.Info)
@@ -304,35 +305,27 @@ fun App() {
         val update = rememberUpdateManager()
         // 侧栏签名：构建号上方的一行自定义文字
         var signature by rememberSaveable { mutableStateOf(SignatureStore.get(context)) }
-        // 网易云账号 Cookie：网页登录成功后写入，目前只做登录入口
+        // 网易云账号 Cookie：网页登录成功后写入，检测到登录失效时自动清空
         var neteaseCookie by rememberSaveable { mutableStateOf(NeteaseAccountStore.cookie(context)) }
-        // 退出网易云登录：手动退出与接口发现登录失效共用同一套清理
-        val logoutNetease: (Boolean) -> Unit = { expired ->
-            NeteaseAccountStore.clear(context)
-            NeteaseAccountStore.consumeExpired()
-            // 同步清掉 WebView 里残留的登录 Cookie，否则下次进登录页会立刻自动登录
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
-            // 网络歌单缓存也一并清掉，避免切账号后看到上一个账号的歌单
-            NeteasePlaylists.clear(context)
-            neteaseCookie = ""
-            Toast.makeText(
-                context,
-                if (expired) "网易云登录状态已失效，请重新登录" else "已退出网易云账号",
-                if (expired) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
-            ).show()
+        LaunchedEffect(NeteaseSession.revision) {
+            neteaseCookie = NeteaseAccountStore.cookie(context)
         }
-        // 心动模式续拉：用队列最后一首继续向网易云要推荐
+        // 心动模式续拉：用当前播放歌曲作种子，并排除队列里已有的歌
         DisposableEffect(player) {
-            player.heartbeatRefill = { NeteaseHeartbeat.fetch(context, player.queue.lastOrNull()) }
+            player.heartbeatRefill = {
+                NeteaseHeartbeat.fetch(
+                    context = context,
+                    seed = player.current,
+                    excludeKeys = player.queue.map { it.key }.toSet()
+                )
+            }
             onDispose { player.heartbeatRefill = null }
         }
 
         // 列表项「+」：把歌曲设为下一首播放并给出提示
         val playNextWithToast: (Song) -> Unit = { song ->
-            if (player.playNext(song)) {
-                Toast.makeText(context, "已设置为下一首播放", Toast.LENGTH_SHORT).show()
-            }
+            player.playNext(song)
+            Toast.makeText(context, "已设置为下一首播放", Toast.LENGTH_SHORT).show()
         }
 
         // 是否在前台：退到后台时即使播放页展开，悬浮窗也要显示出来
@@ -363,16 +356,11 @@ fun App() {
         }
         // 登录网易云后尝试接回仍在一听房间里的会话，离开一起听页也能继续同步
         LaunchedEffect(neteaseCookie) {
-            if (neteaseCookie.isNotBlank()) togetherSession.refreshStatus()
-        }
-        // 网易云接口返回登录失效时，自动退出登录并把设置页状态切回未登录
-        LaunchedEffect(NeteaseAccountStore.authExpired) {
-            if (NeteaseAccountStore.authExpired) {
-                if (neteaseCookie.isNotBlank()) {
-                    logoutNetease(true)
-                } else {
-                    NeteaseAccountStore.consumeExpired()
-                }
+            if (neteaseCookie.isNotBlank()) {
+                togetherSession.refreshStatus()
+            } else {
+                // 退出 / 失效后心动模式也无法继续拉取推荐
+                player.useHeartbeatMode(false)
             }
         }
 
@@ -511,6 +499,11 @@ fun App() {
 
         val sortSettings = rememberSortSettings()
         val playlists = rememberPlaylistStore()
+        // 安卓端整库同步只做发送端：歌单与曲库数据源在这里注入互联管理器
+        interconnect.syncPlaylistsProvider = {
+            playlists.playlists.map { playlist -> playlist to playlists.songsOf(playlist, library.songs) }
+        }
+        interconnect.syncLibrarySongsProvider = { library.songs }
         // 整页切换方向：false 为前进（新页面从右往左滑入），true 为返回（从左往右）
         var navBackward by remember { mutableStateOf(false) }
         // 扫描远程连接二维码后打开本应用：跳到远程连接页并预填连接码，不自动发起连接
@@ -1211,7 +1204,12 @@ fun App() {
                         Column {
                             if (selectionMode) {
                                 val playSelected: () -> Unit = {
-                                    val queued = selectedSongs
+                                    // 播放记录顺序固定，其余列表按当前排序方式生成队列
+                                    val queued = if (current == SaltPage.History) {
+                                        selectedSongs
+                                    } else {
+                                        sortSongs(selectedSongs, sortSettings.mode)
+                                    }
                                     if (queued.isNotEmpty()) {
                                         player.play(queued.first(), queued)
                                         exitSelection()
@@ -1458,19 +1456,20 @@ fun App() {
                                     library.songs.map { it.key }.toSet()
                                 }
                             },
-                            onPlay = { song ->
+                            onPlay = { song, list ->
                                 // 点正在播放的歌：直接展开播放界面，而不是从头重播
                                 if (song.key == player.current?.key) {
                                     openPlayer(playerPage)
                                 } else {
-                                    player.play(song, library.songs)
+                                    // 队列顺序与当前列表排序保持一致
+                                    player.play(song, list)
                                 }
                             },
                             // 随机播放一首，不展开播放页
-                            onShufflePlay = {
-                                val pool = library.songs.filter { it.key != player.current?.key }
-                                val pick = pool.randomOrNull() ?: library.songs.randomOrNull()
-                                if (pick != null) player.play(pick, library.songs)
+                            onShufflePlay = { list ->
+                                val pool = list.filter { it.key != player.current?.key }
+                                val pick = pool.randomOrNull() ?: list.randomOrNull()
+                                if (pick != null) player.play(pick, list)
                             },
                             onPlayNext = playNextWithToast,
                             onShowActions = { song, list ->
@@ -1539,14 +1538,14 @@ fun App() {
                                                 songs.map { it.key }.toSet()
                                             }
                                         },
-                                        onPlay = { song -> player.play(song, songs) },
+                                        onPlay = { song, list -> player.play(song, list) },
                                         onPlayNext = playNextWithToast,
-                                        onShufflePlay = {
-                                            val pool = songs.filter {
+                                        onShufflePlay = { list ->
+                                            val pool = list.filter {
                                                 it.key != player.current?.key
                                             }
-                                            val pick = pool.randomOrNull() ?: songs.randomOrNull()
-                                            if (pick != null) player.play(pick, songs)
+                                            val pick = pool.randomOrNull() ?: list.randomOrNull()
+                                            if (pick != null) player.play(pick, list)
                                         },
                                         // 网络歌单里同样提供「移出此歌单」
                                         onShowActions = { song, list ->
@@ -1590,14 +1589,14 @@ fun App() {
                                             songs.map { it.key }.toSet()
                                         }
                                     },
-                                    onPlay = { song -> player.play(song, songs) },
+                                    onPlay = { song, list -> player.play(song, list) },
                                     onPlayNext = playNextWithToast,
-                                    onShufflePlay = {
-                                        val pool = songs.filter {
+                                    onShufflePlay = { list ->
+                                        val pool = list.filter {
                                             it.key != player.current?.key
                                         }
-                                        val pick = pool.randomOrNull() ?: songs.randomOrNull()
-                                        if (pick != null) player.play(pick, songs)
+                                        val pick = pool.randomOrNull() ?: list.randomOrNull()
+                                        if (pick != null) player.play(pick, list)
                                     },
                                     onShowActions = { song, list ->
                                         actionTarget = SongActionTarget(song, list, playlist.id)
@@ -1749,10 +1748,16 @@ fun App() {
                             onNeteaseLogin = { cookie ->
                                 NeteaseAccountStore.set(context, cookie)
                                 neteaseCookie = cookie
-                                settingsSubName = null
                                 Toast.makeText(context, "网易云已登录", Toast.LENGTH_SHORT).show()
                             },
-                            onNeteaseLogout = { logoutNetease(false) }
+                            onNeteaseLogout = {
+                                NeteaseSession.clear(context)
+                                neteaseCookie = ""
+                                Toast.makeText(context, "已退出网易云账号", Toast.LENGTH_SHORT).show()
+                            },
+                            onHeartbeatEnabledChange = { enabled ->
+                                if (!enabled) player.useHeartbeatMode(false)
+                            }
                         )
 
                         SaltPage.About -> AboutPage()
@@ -2496,9 +2501,8 @@ fun App() {
                     if (target.source != ActionSource.BottomBar) {
                         add(
                             SongAction(Glyph.SkipNext, "设为下一首播放") {
-                                if (player.playNext(song)) {
-                                    Toast.makeText(context, "已设置为下一首播放", Toast.LENGTH_SHORT).show()
-                                }
+                                player.playNext(song)
+                                Toast.makeText(context, "已设置为下一首播放", Toast.LENGTH_SHORT).show()
                                 actionTarget = null
                             }
                         )

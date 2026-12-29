@@ -615,7 +615,8 @@ private fun SidebarMoreMenu(
                     val pressed by interaction.collectIsPressedAsState()
                     val pressAlpha by animateFloatAsState(
                         targetValue = if (pressed) 1f else 0f,
-                        animationSpec = tween(110),
+                        // 按下淡入稍慢，松手淡出保持轻快
+                        animationSpec = tween(if (pressed) 240 else 180),
                         label = "moreMenuPress"
                     )
                     Row(
@@ -661,7 +662,8 @@ private fun SidebarRow(
     val pressed by interaction.collectIsPressedAsState()
     val pressAlpha by animateFloatAsState(
         targetValue = if (pressed) 1f else 0f,
-        animationSpec = tween(110),
+        // 按下淡入稍慢，松手淡出保持轻快
+        animationSpec = tween(if (pressed) 240 else 180),
         label = "sidebarPress"
     )
     val light = SaltTheme.colors.background.luminance() > 0.5f

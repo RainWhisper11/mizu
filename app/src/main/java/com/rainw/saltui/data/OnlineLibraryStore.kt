@@ -20,17 +20,14 @@ class OnlineLibraryStore(context: Context) {
 
     fun contains(key: String): Boolean = songs.any { it.key == key }
 
-    fun add(song: Song) {
-        if (song.onlineId == null || song.remoteJson == null) return
-        if (contains(song.key)) return
+    fun add(song: Song): Song {
+        if (song.onlineId == null || song.remoteJson == null) return song
+        songs.firstOrNull { it.key == song.key }?.let { return it }
         // 记录加入时间，让「添加日期」排序对联网条目也生效
-        val stored = if (song.addedAtMs > 0L) {
-            song
-        } else {
-            song.copy(addedAtMs = System.currentTimeMillis())
-        }
+        val stored = song.stampAddedAt()
         songs = songs + stored
         save()
+        return stored
     }
 
     fun remove(key: String) {
@@ -61,6 +58,10 @@ class OnlineLibraryStore(context: Context) {
         const val KEY_DATA = "data"
     }
 }
+
+/** 给尚未记录加入时间的联网歌曲补上时间，已有加入时间则保留 */
+internal fun Song.stampAddedAt(now: Long = System.currentTimeMillis()): Song =
+    if (addedAtMs > 0L) this else copy(addedAtMs = now)
 
 /** 联网歌曲落盘的公共字段：播放 / 取词时靠 remoteJson 原样传回插件 */
 internal fun onlineSongToJson(song: Song): JSONObject = JSONObject()

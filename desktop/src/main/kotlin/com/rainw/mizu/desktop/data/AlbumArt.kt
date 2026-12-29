@@ -1,0 +1,147 @@
+package com.rainw.mizu.desktop.data
+
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.toComposeImageBitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import org.jetbrains.skia.Image
+import org.jetbrains.skia.Paint
+import org.jetbrains.skia.Rect
+import org.jetbrains.skia.SamplingMode
+import org.jetbrains.skia.Surface
+import org.json.JSONObject
+import java.io.File
+import java.util.Collections
+import kotlin.math.roundToInt
+
+/** 专辑封面：从音频标签里取内嵌封面，按歌曲缓存 */
+object AlbumArt {
+
+    private const val MAX_CACHE = 48
+
+    /** 内嵌封面常有 3000～4000 像素原图，解码时统一缩到这个边长，避免原图占满内存与显存 */
+    private const val MAX_SIZE = 640
+
+    private val cache = Collections.synchronizedMap(
+        object : LinkedHashMap<String, ImageBitmap>(MAX_CACHE, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?): Boolean =
+                size > MAX_CACHE
+        }
+    )
+
+    private val missing = Collections.synchronizedSet(HashSet<String>())
+
+    /** 本轮运行里已经尝试过在线封面的歌曲，网络失败也不反复重试 */
+    private val onlineTried = Collections.synchronizedSet(HashSet<String>())
+
+    /** 最多两路同时解码，避免列表首次加载时多张 4000 像素原图同时占用大块临时内存 */
+    private val decodePermits = Semaphore(2)
+
+    fun cached(song: Song): ImageBitmap? = cache[song.key]
+
+    suspend fun load(song: Song): ImageBitmap? = withContext(Dispatchers.IO) {
+        // 对端本地歌曲刚切歌时 filePath 还是空的：此时是“源还没准备好”，返回 null 但不写 missing，
+        // 等缓存文件就绪、current 带上真实 filePath 后还会重新读取内嵌封面
+        if (!song.isOnline && song.filePath.isBlank()) return@withContext null
+        cache[song.key]?.let { return@withContext it }
+        if (song.key in missing) return@withContext null
+        decodePermits.withPermit {
+            cache[song.key]?.let { return@withPermit it }
+            if (song.key in missing) return@withPermit null
+            var bitmap: ImageBitmap? = null
+            if (song.isOnline) {
+                // 网络歌曲优先使用同步时带来的封面地址；缺地址时从匹配记录 / remoteJson 兜底
+                val url = song.artworkUrl.orEmpty().ifBlank {
+                    OnlineMatchStore.get(song.key)?.artworkUrl.orEmpty()
+                }.ifBlank {
+                    runCatching {
+                        JSONObject(song.remoteJson.orEmpty()).optString("artwork")
+                    }.getOrDefault("")
+                }
+                if (url.isNotBlank()) {
+                    val remoteBytes = loadRemoteCover(url)
+                    if (remoteBytes != null) bitmap = decode(remoteBytes)
+                }
+            } else {
+                val localBytes = runCatching {
+                    song.file.takeIf { it.isFile }?.let { TagReader.read(it)?.artwork }
+                }.getOrNull()
+                bitmap = localBytes?.let { decode(it) }
+                // 本地没有内嵌封面时，按网易云匹配结果下载封面（带磁盘缓存）
+                if (bitmap == null) {
+                    var url = OnlineMatchStore.get(song.key)?.artworkUrl.orEmpty()
+                    // 还没匹配过才搜索；已经匹配过（封面缓存被淘汰）直接按记录的地址重新下载
+                    if (url.isBlank() && onlineTried.add(song.key)) {
+                        url = runCatching { OnlineMatcher.match(song)?.artworkUrl }.getOrNull().orEmpty()
+                    }
+                    if (url.isNotBlank()) {
+                        val remoteBytes = loadRemoteCover(url)
+                        if (remoteBytes != null) bitmap = decode(remoteBytes)
+                    }
+                }
+            }
+            if (bitmap == null) {
+                // 在线歌曲没有封面地址且没有 remoteJson 才确定无封面；有地址但下载失败下次仍可重试
+                if (!song.isOnline || (song.artworkUrl.isNullOrBlank() && song.remoteJson.isNullOrBlank())) {
+                    missing += song.key
+                }
+            } else {
+                cache[song.key] = bitmap
+            }
+            bitmap
+        }
+    }
+
+    /** 远程封面：先读磁盘缓存，没有就下载后落盘；超过 600 张清理最旧的一半 */
+    private fun loadRemoteCover(url: String): ByteArray? {
+        val dir = File(AppPaths.dataDir, "art")
+        val file = File(dir, md5Hex(url))
+        if (file.length() > 0L) {
+            runCatching { file.readBytes() }.getOrNull()?.let { return it }
+        }
+        val bytes = NeteaseOnline.downloadBytes(url) ?: return null
+        runCatching {
+            dir.mkdirs()
+            file.writeBytes(bytes)
+            val files = dir.listFiles() ?: return@runCatching
+            if (files.size > 600) {
+                files.sortedBy { it.lastModified() }
+                    .take(files.size / 2)
+                    .forEach { it.delete() }
+            }
+        }
+        return bytes
+    }
+
+    private fun decode(bytes: ByteArray): ImageBitmap? = runCatching {
+        val source = Image.makeFromEncoded(bytes)
+        try {
+            val width = source.width
+            val height = source.height
+            if (width <= 0 || height <= 0) return@runCatching null
+            val scale = minOf(1f, MAX_SIZE.toFloat() / maxOf(width, height))
+            val targetWidth = (width * scale).roundToInt().coerceAtLeast(1)
+            val targetHeight = (height * scale).roundToInt().coerceAtLeast(1)
+            val surface = Surface.makeRasterN32Premul(targetWidth, targetHeight)
+            val paint = Paint()
+            try {
+                surface.canvas.drawImageRect(
+                    source,
+                    Rect.makeWH(width.toFloat(), height.toFloat()),
+                    Rect.makeWH(targetWidth.toFloat(), targetHeight.toFloat()),
+                    SamplingMode.LINEAR,
+                    paint,
+                    true
+                )
+                surface.makeImageSnapshot().toComposeImageBitmap()
+            } finally {
+                paint.close()
+                surface.close()
+            }
+        } finally {
+            source.close()
+        }
+    }.getOrNull()
+}

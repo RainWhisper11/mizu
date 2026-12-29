@@ -102,7 +102,7 @@ class NeteaseTogetherSession(
         if (cookie.isBlank()) return
         val status = runCatching { NeteaseTogether.status(appContext) }.getOrNull() ?: return
         val found = status.room
-        if (status.inRoom && found != null && found.roomId != NeteaseTogether.leftRoom()) {
+        if (status.inRoom && found != null && found.roomId != NeteaseTogether.leftRoom(appContext)) {
             val uid = withContext(Dispatchers.IO) {
                 runCatching { NeteaseHeartbeat.accountId(cookie) }.getOrDefault(0L)
             }
@@ -125,21 +125,21 @@ class NeteaseTogetherSession(
         return joined
     }
 
-    /** 退出一起听：房主结束房间，成员只标记已退出；返回提示文案 */
+    /** 退出一起听：先本地立即退出并持久化记录，再通知服务端结束房间 */
     suspend fun leaveRoom(): String {
         val current = room ?: throw IOException("当前没有加入一起听")
         val host = selfUid != 0L && current.creatorId == selfUid
+        // 先清本地会话：停止轮询与队列覆盖，并持久化记下已退出房间，重启后不会自动接回
+        withContext(Dispatchers.Main.immediate) { clearRoom() }
+        val failure = runCatching {
+            withContext(Dispatchers.IO) { NeteaseTogether.endRoom(appContext, current.roomId) }
+        }.exceptionOrNull()
         if (host) {
-            val failure = runCatching {
-                withContext(Dispatchers.IO) { NeteaseTogether.endRoom(appContext, current.roomId) }
-            }.exceptionOrNull()
-            withContext(Dispatchers.Main.immediate) { clearRoom() }
             if (failure != null) throw failure
             return "已结束一起听"
         }
-        NeteaseTogether.markLeftRoom(current.roomId)
-        withContext(Dispatchers.Main.immediate) { clearRoom() }
-        return "已退出一起听同步"
+        // 成员退出：服务端可能不接受 end，但本地已持久化记录退出
+        return if (failure == null) "已退出一起听" else "已退出一起听同步"
     }
 
     /** 点击房间播放列表里的某首歌：立即本机切歌并上报房间 */
@@ -192,6 +192,7 @@ class NeteaseTogetherSession(
     private fun activate(newRoom: TogetherRoom, uid: Long) {
         pollJob?.cancel()
         pollJob = null
+        NeteaseTogether.clearLeftRoom(appContext)
         selfUid = uid
         room = newRoom
         playback = TogetherPlayback(emptyList(), null)
@@ -212,6 +213,8 @@ class NeteaseTogetherSession(
     }
 
     private fun clearRoom() {
+        // 记下已退出的房间，避免重启或再次进入页面时被服务端残留状态自动接回
+        room?.roomId?.let { NeteaseTogether.markLeftRoom(appContext, it) }
         pollJob?.cancel()
         pollJob = null
         room = null
@@ -229,18 +232,52 @@ class NeteaseTogetherSession(
             var tick = 0
             var lastHeartbeatAt = 0L
             var failures = 0
+            var statusFailures = 0
             while (isActive && room?.roomId == roomId) {
                 val cookie = NeteaseAccountStore.cookie(appContext)
-                if (cookie.isBlank()) break
+                if (cookie.isBlank()) {
+                    clearRoom()
+                    return@launch
+                }
                 try {
-                    if (tick % 4 == 0) {
-                        val status = withContext(Dispatchers.IO) { NeteaseTogether.status(appContext) }
-                        if (!status.inRoom) {
+                    // 每两轮（约 6 秒）核对一次房间状态：房间被结束 / 关闭 / 只剩自己时自动退出，
+                    // 避免旧房间的播放列表继续覆盖本机队列；状态接口报错时也重试后自动退出
+                    if (tick % 2 == 0 || statusFailures > 0) {
+                        var expired = false
+                        val status = try {
+                            withContext(Dispatchers.IO) { NeteaseTogether.status(appContext) }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            expired = NeteaseSession.isExpired(e)
+                            null
+                        }
+                        if (status == null) {
+                            if (expired) {
+                                clearRoom()
+                                return@launch
+                            }
+                            statusFailures++
+                            if (statusFailures >= 2) {
+                                Toast.makeText(appContext, "一起听房间已结束", Toast.LENGTH_SHORT).show()
+                                clearRoom()
+                                return@launch
+                            }
+                            tick++
+                            delay(3_000L)
+                            continue
+                        }
+                        statusFailures = 0
+                        val latest = status.room
+                        val alone = selfUid != 0L && latest != null &&
+                            latest.members.isNotEmpty() &&
+                            latest.members.none { it.userId != selfUid }
+                        if (!status.inRoom || latest == null || alone) {
                             Toast.makeText(appContext, "一起听房间已结束", Toast.LENGTH_SHORT).show()
                             clearRoom()
                             return@launch
                         }
-                        status.room?.let { room = it }
+                        room = latest
                     }
                     val pb = withContext(Dispatchers.IO) { NeteaseTogether.playback(appContext, roomId) }
                     playback = pb
@@ -253,10 +290,23 @@ class NeteaseTogetherSession(
                             ?: 0L
                         val playing = player.isPlaying
                         val pos = player.positionMs
-                        withContext(Dispatchers.IO) {
-                            runCatching {
+                        val ended = withContext(Dispatchers.IO) {
+                            try {
                                 NeteaseTogether.heartbeat(appContext, roomId, songId, playing, pos)
+                                false
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: TogetherRoomEndedException) {
+                                true
+                            } catch (e: Exception) {
+                                // 登录失效也要结束同步
+                                NeteaseSession.isExpired(e)
                             }
+                        }
+                        if (ended) {
+                            Toast.makeText(appContext, "一起听房间已结束", Toast.LENGTH_SHORT).show()
+                            clearRoom()
+                            return@launch
                         }
                     }
                     message = null
@@ -266,8 +316,13 @@ class NeteaseTogetherSession(
                 } catch (e: Exception) {
                     failures++
                     if (failures >= 5) {
-                        message = "一起听同步中断：${e.message ?: "网络异常"}"
-                        break
+                        Toast.makeText(
+                            appContext,
+                            "一起听同步中断：${e.message ?: "网络异常"}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        clearRoom()
+                        return@launch
                     }
                 }
                 tick++

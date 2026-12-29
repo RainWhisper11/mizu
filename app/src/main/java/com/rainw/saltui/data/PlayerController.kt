@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
@@ -118,6 +119,10 @@ class PlayerController(private val context: Context) {
     private val lock = Any()
     private var prepared = false
     private var pendingResume = false
+    // MediaPlayer 的 seekTo 是异步的，完成前 currentPosition 仍是旧位置；
+    // 记录目标进度，避免进度轮询把歌词位置短暂拉回旧位置导致高亮行跳动
+    private var pendingSeekTargetMs: Long? = null
+    private var pendingSeekAtElapsedMs: Long = 0L
 
     // 系统媒体管理：MediaSession + 播放通知，系统侧的操作转回本控制器
     private val media = SystemMediaSession(
@@ -416,7 +421,11 @@ class PlayerController(private val context: Context) {
         synchronized(lock) {
             val mp = player
             if (mp != null && prepared) {
-                runCatching { mp.seekTo(positionMs.toInt()) }
+                pendingSeekTargetMs = positionMs
+                pendingSeekAtElapsedMs = SystemClock.elapsedRealtime()
+                runCatching { mp.seekTo(positionMs.toInt()) }.onFailure {
+                    pendingSeekTargetMs = null
+                }
             }
         }
         saveState()
@@ -601,8 +610,12 @@ class PlayerController(private val context: Context) {
             val mp = player
             if (mp != null && prepared && isPlaying) {
                 runCatching {
-                    positionMs = mp.currentPosition.toLong()
-                    lyricPositionMs = positionMs
+                    // seek 完成前继续使用目标进度，不读取旧的 currentPosition
+                    val pos = resolvedPlayerPosition(mp)
+                    if (pos != null) {
+                        positionMs = pos
+                        lyricPositionMs = pos
+                    }
                     val total = mp.duration.toLong()
                     if (total > 0) durationMs = total
                 }
@@ -620,9 +633,29 @@ class PlayerController(private val context: Context) {
         synchronized(lock) {
             val mp = player
             if (mp != null && prepared && isPlaying) {
-                runCatching { lyricPositionMs = mp.currentPosition.toLong() }
+                runCatching {
+                    resolvedPlayerPosition(mp)?.let { lyricPositionMs = it }
+                }
             }
         }
+    }
+
+    /**
+     * 读取可用于刷新进度条 / 歌词的位置。
+     * seek 尚未完成时 currentPosition 仍是旧位置，先返回 null 保持目标进度不动；
+     * 直到接近目标或等待超过 1.5 秒（部分音源 seek 落点略有偏差）才接受播放器位置。
+     */
+    private fun resolvedPlayerPosition(mp: MediaPlayer): Long? {
+        val target = pendingSeekTargetMs
+        if (target != null) {
+            val raw = mp.currentPosition.toLong()
+            val settled = kotlin.math.abs(raw - target) <= 1000L ||
+                SystemClock.elapsedRealtime() - pendingSeekAtElapsedMs > 1500L
+            if (!settled) return null
+            pendingSeekTargetMs = null
+            return raw
+        }
+        return mp.currentPosition.toLong()
     }
 
     /** 当前歌词行，使用高频位置，底栏不受进度条每秒刷新限制 */
@@ -725,7 +758,10 @@ class PlayerController(private val context: Context) {
         loading = true
         publishMedia()
         lyricJob = scope.launch {
-            val resolved = runCatching { resolver(song) }.getOrNull()
+            // 互联取文件会发网络请求，必须切到 IO 线程，否则主线程写 socket 会抛 NetworkOnMainThreadException 并断开连接
+            val resolved = runCatching {
+                withContext(Dispatchers.IO) { resolver(song) }
+            }.getOrNull()
             if (current?.key != song.key) return@launch
             if (resolved == null) {
                 loading = false
@@ -868,6 +904,10 @@ class PlayerController(private val context: Context) {
                 )
                 val volume = if (outputSilent) 0f else 1f
                 mp.setVolume(volume, volume)
+                // 播放期间持有唤醒锁，避免息屏后 CPU 休眠导致播完回调延迟
+                runCatching {
+                    mp.setWakeMode(context.applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+                }
                 applyDataSource(mp)
                 mp.setOnPreparedListener { preparedPlayer ->
                     var stale = true
@@ -975,6 +1015,8 @@ class PlayerController(private val context: Context) {
             player = null
             prepared = false
             pendingResume = false
+            pendingSeekTargetMs = null
+            pendingSeekAtElapsedMs = 0L
             autoPlayWhenPrepared = false
             deferredStartKey = null
             runCatching {
@@ -986,6 +1028,14 @@ class PlayerController(private val context: Context) {
             }
         }
         isPlaying = false
+    }
+
+    /** 当前歌曲的音频源如果已经准备好，重新通知互联层（切换到一起听或重连后补发就绪握手） */
+    fun notifySourceReadyAgain() {
+        val song = current ?: return
+        val ready = synchronized(lock) { player != null && prepared }
+        if (!ready) return
+        sourceReadyListener?.invoke(song)
     }
 
     /** 一起听就绪握手完成后由互联层放行，开始播放当前等待中的歌曲 */

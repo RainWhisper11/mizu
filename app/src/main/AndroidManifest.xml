@@ -2,6 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 后台播放：前台媒体服务 + 播放期间保持 CPU 唤醒 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -105,6 +109,12 @@
         <receiver
             android:name=".data.MediaActionReceiver"
             android:exported="false" />
+
+        <!-- 播放前台服务：避免息屏后应用被冻结，导致一首播完无法自动续播下一首 -->
+        <service
+            android:name=".data.PlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
 
         <!-- 更新包安装：把下载好的 apk 以 content:// 交给系统安装器 -->
         <provider

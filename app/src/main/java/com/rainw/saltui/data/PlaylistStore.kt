@@ -42,11 +42,15 @@ class PlaylistStore(context: Context) {
 
     /** 直接用一批歌曲建歌单（从联网歌单导入） */
     fun createWithSongs(name: String, songs: List<Song>, onlineSheetId: String? = null): Playlist {
+        val now = System.currentTimeMillis()
         val playlist = Playlist(
             id = UUID.randomUUID().toString(),
             name = name.trim(),
             songKeys = songs.filter { it.onlineId == null }.map { it.key }.distinct(),
-            onlineSongs = songs.filter { it.onlineId != null && it.remoteJson != null },
+            // 歌单里的联网条目自己保存加入时间，避免只依赖媒体库里的副本
+            onlineSongs = songs.filter { it.onlineId != null && it.remoteJson != null }
+                .map { it.stampAddedAt(now) }
+                .distinctBy { it.key },
             onlineSheetId = onlineSheetId
         )
         playlists = playlists + playlist
@@ -102,7 +106,17 @@ class PlaylistStore(context: Context) {
 
     /** 同步网络歌曲：用最新的网络歌单内容替换歌单里的联网歌曲，本地歌曲key不动 */
     fun replaceOnlineSongs(id: String, songs: List<Song>) {
+        val old = playlists.firstOrNull { it.id == id }?.onlineSongs.orEmpty()
+            .associateBy { it.key }
+        val now = System.currentTimeMillis()
         val targets = songs.filter { it.onlineId != null && it.remoteJson != null }
+            .map { song ->
+                // 已存在的歌曲保留原加入时间，新同步进来的才记当前时间
+                val added = old[song.key]?.addedAtMs?.takeIf { it > 0L }
+                    ?: song.addedAtMs.takeIf { it > 0L }
+                    ?: now
+                if (song.addedAtMs == added) song else song.copy(addedAtMs = added)
+            }
             .distinctBy { it.key }
         playlists = playlists.map { playlist ->
             if (playlist.id == id) {
@@ -135,16 +149,94 @@ class PlaylistStore(context: Context) {
     fun addOnlineSongs(id: String, songs: List<Song>) {
         val targets = songs.filter { it.onlineId != null && it.remoteJson != null }
         if (targets.isEmpty()) return
+        val now = System.currentTimeMillis()
         playlists = playlists.map { playlist ->
             if (playlist.id == id) {
+                val merged = LinkedHashMap<String, Song>()
+                playlist.onlineSongs.forEach { song ->
+                    merged[song.key] = song
+                }
+                targets.forEach { song ->
+                    val existing = merged[song.key]
+                    if (existing == null) {
+                        merged[song.key] = song.stampAddedAt(now)
+                    } else if (existing.addedAtMs <= 0L && song.addedAtMs > 0L) {
+                        merged[song.key] = existing.copy(addedAtMs = song.addedAtMs)
+                    }
+                }
+                // 旧数据可能缺加入时间，统一用当前时间补上
                 playlist.copy(
-                    onlineSongs = (playlist.onlineSongs + targets).distinctBy { it.key }
+                    onlineSongs = merged.values.map { it.stampAddedAt(now) }
                 )
             } else {
                 playlist
             }
         }
         save()
+    }
+
+    /** 用媒体库里的联网条目补齐各歌单收录条目的加入时间等元数据 */
+    fun updateOnlineSongs(songs: List<Song>) {
+        if (songs.isEmpty()) return
+        val map = songs.associateBy { it.key }
+        var changed = false
+        playlists = playlists.map { playlist ->
+            if (playlist.onlineSongs.isEmpty()) return@map playlist
+            val updated = playlist.onlineSongs.map { old ->
+                val latest = map[old.key]
+                // 歌单条目已有自己的加入时间就保留，只为旧数据补缺失的时间
+                if (old.addedAtMs <= 0L && latest != null && latest.addedAtMs > 0L) {
+                    old.copy(addedAtMs = latest.addedAtMs)
+                } else {
+                    old
+                }
+            }
+            if (updated == playlist.onlineSongs) {
+                playlist
+            } else {
+                changed = true
+                playlist.copy(onlineSongs = updated)
+            }
+        }
+        if (changed) save()
+    }
+
+    /** 从媒体库移除联网歌曲时，同步从所有歌单里清掉对应条目 */
+    fun removeOnlineSongs(keys: Set<String>) {
+        if (keys.isEmpty()) return
+        var changed = false
+        playlists = playlists.map { playlist ->
+            if (playlist.onlineSongs.none { it.key in keys }) {
+                playlist
+            } else {
+                changed = true
+                playlist.copy(
+                    onlineSongs = playlist.onlineSongs.filterNot { it.key in keys }
+                )
+            }
+        }
+        if (changed) save()
+    }
+
+    /** 联网歌曲下载成本地文件后，把歌单里的在线条目换成新的本地歌曲 key */
+    fun replaceOnlineWithLocal(onlineKey: String, localKey: String) {
+        var changed = false
+        playlists = playlists.map { playlist ->
+            if (playlist.onlineSongs.none { it.key == onlineKey }) {
+                playlist
+            } else {
+                changed = true
+                playlist.copy(
+                    songKeys = if (localKey in playlist.songKeys) {
+                        playlist.songKeys
+                    } else {
+                        playlist.songKeys + localKey
+                    },
+                    onlineSongs = playlist.onlineSongs.filterNot { it.key == onlineKey }
+                )
+            }
+        }
+        if (changed) save()
     }
 
     /** 从歌单里移除一首联网歌曲（本地歌曲只按 key 移除，不影响文件） */
@@ -182,7 +274,17 @@ class PlaylistStore(context: Context) {
 
     fun songsOf(playlist: Playlist, library: List<Song>): List<Song> {
         val map = library.associateBy { it.key }
-        return playlist.songKeys.mapNotNull { map[it] } + playlist.onlineSongs
+        // 联网条目优先用自己的加入时间；旧歌单里缺失时用媒体库条目兜底
+        val online = playlist.onlineSongs.map { song ->
+            val stored = map[song.key]
+            when {
+                song.addedAtMs > 0L -> song
+                stored != null && stored.addedAtMs > 0L ->
+                    song.copy(addedAtMs = stored.addedAtMs)
+                else -> song.stampAddedAt()
+            }
+        }
+        return playlist.songKeys.mapNotNull { map[it] } + online
     }
 
     private fun read(): List<Playlist> {

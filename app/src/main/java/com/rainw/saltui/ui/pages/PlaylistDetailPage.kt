@@ -37,9 +37,9 @@ fun PlaylistDetailPage(
     onExitSelection: () -> Unit,
     allSelected: Boolean = false,
     onToggleSelectAll: () -> Unit = {},
-    onPlay: (Song) -> Unit,
+    onPlay: (Song, List<Song>) -> Unit,
     onPlayNext: (Song) -> Unit,
-    onShufflePlay: () -> Unit,
+    onShufflePlay: (List<Song>) -> Unit,
     // 点右侧竖三点：打开歌曲操作菜单（第二个参数为当前列表，用作播放队列）
     onShowActions: (Song, List<Song>) -> Unit
 ) {
@@ -53,7 +53,7 @@ fun PlaylistDetailPage(
         toolbar = {
             SongListToolbar(
                 count = sorted.size,
-                onShufflePlay = onShufflePlay,
+                onShufflePlay = { onShufflePlay(sorted) },
                 onSort = { sortOpen = true },
                 selectionMode = selectionMode,
                 onToggleSelection = {
@@ -88,7 +88,7 @@ fun PlaylistDetailPage(
                         selectionMode = selectionMode,
                         checked = song.key in selectedKeys,
                         onClick = {
-                            if (selectionMode) onToggleSelection(song) else onPlay(song)
+                            if (selectionMode) onToggleSelection(song) else onPlay(song, sorted)
                         },
                         onPlayNext = { onPlayNext(song) },
                         onMore = { onShowActions(song, sorted) }

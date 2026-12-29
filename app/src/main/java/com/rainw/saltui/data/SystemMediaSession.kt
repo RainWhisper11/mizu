@@ -35,7 +35,7 @@ class SystemMediaSession(
 
     companion object {
         private const val CHANNEL_ID = "saltui_playback"
-        private const val NOTIFICATION_ID = 2108
+        const val NOTIFICATION_ID = 2108
 
         private const val ACTION_TOGGLE = "com.rainw.saltui.media.TOGGLE"
         private const val ACTION_NEXT = "com.rainw.saltui.media.NEXT"
@@ -44,6 +44,9 @@ class SystemMediaSession(
         /** 通知栏按钮由 MediaActionReceiver 转交过来 */
         @Volatile
         private var instance: SystemMediaSession? = null
+
+        /** 前台服务启动时取当前播放通知，保证 startForeground 一定有通知可展示 */
+        fun foregroundNotification(): Notification? = instance?.buildNotification()
 
         fun dispatch(action: String?) {
             val target = instance ?: return
@@ -87,7 +90,8 @@ class SystemMediaSession(
             }
 
             override fun onSeekTo(pos: Long) {
-                onSeekTo(pos)
+                // 必须显式指向外部属性，否则会递归调用当前重写方法导致栈溢出
+                this@SystemMediaSession.onSeekTo(pos)
             }
         })
         isActive = false
@@ -151,9 +155,12 @@ class SystemMediaSession(
         lastPlaying = isPlaying
         if (song == null) {
             session.isActive = false
+            PlaybackService.stop(appContext)
             cancelNotification()
             return
         }
+        // 只要有当前歌曲就保持前台服务，暂停后从通知栏 / 蓝牙继续播放也能正常运行
+        PlaybackService.start(appContext)
         session.isActive = true
         session.setPlaybackState(buildState(isPlaying, positionMs))
         if (repost) postNotification(song, isPlaying)
@@ -161,6 +168,7 @@ class SystemMediaSession(
 
     fun release() {
         session.isActive = false
+        PlaybackService.stop(appContext)
         cancelNotification()
         runCatching {
             session.setCallback(null)
@@ -193,7 +201,13 @@ class SystemMediaSession(
             if (artSongKey != key) return@Thread
             artBitmap = bitmap
             session.setMetadata(buildMetadata(song, lastDurationMs, bitmap))
-            lastSong?.let { postNotification(it, lastPlaying) }
+            lastSong?.let {
+                runCatching {
+                    buildNotification(it, lastPlaying)?.let { n ->
+                        if (canNotify()) notificationManager.notify(NOTIFICATION_ID, n)
+                    }
+                }
+            }
         }.apply {
             name = "saltui-art"
             priority = Thread.MIN_PRIORITY
@@ -237,6 +251,16 @@ class SystemMediaSession(
 
     private fun postNotification(song: Song, isPlaying: Boolean) {
         if (!canNotify()) return
+        val notification = buildNotification(song, isPlaying) ?: return
+        runCatching { notificationManager.notify(NOTIFICATION_ID, notification) }
+    }
+
+    /** 用最近一次播放状态构建通知；前台服务启动时也会调用 */
+    private fun buildNotification(
+        song: Song? = lastSong,
+        isPlaying: Boolean = lastPlaying
+    ): Notification? {
+        if (song == null) return null
         val builder = Notification.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(AppIconStyle.notificationIcon(appContext))
             .setContentTitle(song.title)
@@ -264,7 +288,7 @@ class SystemMediaSession(
             )
         val art = if (artSongKey == song.key) artBitmap else null
         if (art != null) builder.setLargeIcon(art)
-        runCatching { notificationManager.notify(NOTIFICATION_ID, builder.build()) }
+        return builder.build()
     }
 
     private fun action(iconRes: Int, title: String, action: String, requestCode: Int): Notification.Action {

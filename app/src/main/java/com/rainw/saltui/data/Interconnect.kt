@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
@@ -15,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -98,6 +100,38 @@ enum class LinkState {
     Disconnected,
     Connecting,
     Connected
+}
+
+/** 同步全部数据时对本地文件的处理方式 */
+enum class SyncFilePolicy(val label: String, val description: String) {
+    LinkOnly(
+        "仅传输绑定的网络链接",
+        "已绑定网易云链接的本地歌曲转为网络歌曲发送；未绑定的本地歌曲会被跳过"
+    ),
+    WithFiles(
+        "连本地文件一起传输",
+        "发送歌单、歌曲信息和本地音频文件，接收方保存到同步文件夹"
+    )
+}
+
+/** 同步进度（发送端与接收端共用同一份结构用于界面展示） */
+data class SyncProgress(
+    val sending: Boolean,
+    val filesDone: Int,
+    val totalFiles: Int,
+    val bytesDone: Long,
+    val totalBytes: Long,
+    val currentName: String,
+    val finished: Boolean,
+    val success: Boolean,
+    val message: String
+) {
+    val fraction: Float
+        get() = when {
+            totalBytes > 0L -> (bytesDone.toDouble() / totalBytes).toFloat().coerceIn(0f, 1f)
+            totalFiles > 0 -> (filesDone.toFloat() / totalFiles).coerceIn(0f, 1f)
+            else -> 0f
+        }
 }
 
 private const val PREFS = "interconnect"
@@ -231,6 +265,14 @@ private data class PositionTick(
     val positionMs: Long
 )
 
+private class OutgoingSyncFile(
+    val fileId: Int,
+    val uri: Uri,
+    val size: Long,
+    val name: String,
+    val title: String
+)
+
 /**
  * 局域网互联管理器：UDP 发现 + TCP 配对/长连接 + 播放状态同步 + 本地歌曲临时传输缓存。
  */
@@ -311,6 +353,24 @@ class InterconnectManager(context: Context, player: PlayerController) {
     /** 一起听无法开始播放时的提示弹窗文案 */
     var syncBlockedDialog by mutableStateOf<String?>(null)
         private set
+
+    /** 同步全部数据的进度，null 表示未在同步且没有待关闭的结果 */
+    var syncProgress by mutableStateOf<SyncProgress?>(null)
+        private set
+
+    /** 整库同步数据源：由 App 注入歌单（已解析出歌曲）与本机曲库 */
+    var syncPlaylistsProvider: (() -> List<Pair<Playlist, List<Song>>>)? = null
+    var syncLibrarySongsProvider: (() -> List<Song>)? = null
+
+    val isSyncing: Boolean get() = syncProgress?.finished == false
+
+    private var syncJob: Job? = null
+
+    @Volatile
+    private var pendingSyncInventory: CompletableDeferred<JSONObject>? = null
+
+    @Volatile
+    private var pendingSyncResult: CompletableDeferred<JSONObject>? = null
 
     private var player: PlayerController = player
 
@@ -820,12 +880,9 @@ class InterconnectManager(context: Context, player: PlayerController) {
     }
 
     private fun trackCurrentKey(key: String?) {
-        if (key != trackedCurrentKey) {
-            trackedCurrentKey = key
-            localReadyKey = null
-            localReadySongKey = null
-            peerReadyKey = null
-        }
+        // 就绪 key 自带歌曲身份，旧 key 不会匹配新歌；这里只记录当前 key，
+        // 不能在切歌时清空就绪状态，否则会把刚触发的 source_ready 抹掉
+        trackedCurrentKey = key
     }
 
     private fun togetherBlockedMessage(): String {
@@ -872,24 +929,6 @@ class InterconnectManager(context: Context, player: PlayerController) {
             }.onFailure {
                 dbgWarn("发送 source_ready 失败: ${it.message}")
                 handleConnWriteFailure(conn, "发送 source_ready 失败: ${it.message}")
-            }
-        }
-    }
-
-    private fun sendSourceReadyIfReady() {
-        if (!togetherSyncActive()) return
-        val song = player.current ?: return
-        val key = syncKey(song)
-        if (localReadyKey != key) return
-        val conn = activeSession ?: return
-        ioScope.launch {
-            runCatching {
-                conn.sendJson(JSONObject().apply {
-                    put("type", "source_ready")
-                    put("key", key)
-                })
-            }.onFailure {
-                dbgWarn("发送 source_ready 失败: ${it.message}")
             }
         }
     }
@@ -1296,10 +1335,20 @@ class InterconnectManager(context: Context, player: PlayerController) {
                     conn.sendJson(msg)
                 }.onFailure {
                     handleConnWriteFailure(conn, "发送 mode_changed 失败: ${it.message}")
+                    return@launch
+                }
+                // 必须等 mode_changed 发完再补发 source_ready，否则对方可能还在旧模式而忽略
+                if (newMode == InterconnectMode.Together) {
+                    withContext(Dispatchers.Main.immediate) {
+                        if (activeSession === conn && mode == InterconnectMode.Together) {
+                            player.notifySourceReadyAgain()
+                        }
+                    }
                 }
             }
+        } else if (newMode == InterconnectMode.Together) {
+            player.notifySourceReadyAgain()
         }
-        if (newMode == InterconnectMode.Together) sendSourceReadyIfReady()
     }
 
     fun setOutputDevice(targetId: String) {
@@ -1393,6 +1442,19 @@ class InterconnectManager(context: Context, player: PlayerController) {
         trackedCurrentKey = null
         localReadyKey = null
         peerReadyKey = null
+        syncJob?.cancel()
+        syncJob = null
+        pendingSyncInventory?.let {
+            if (!it.isCompleted) it.complete(JSONObject().put("ok", false))
+        }
+        pendingSyncInventory = null
+        pendingSyncResult?.let {
+            if (!it.isCompleted) {
+                it.complete(JSONObject().put("ok", false).put("message", "连接已断开"))
+            }
+        }
+        pendingSyncResult = null
+        onMain { syncProgress = null }
         failAllPendingFiles()
         clearIncomingTransfers()
         clearCache()
@@ -1418,6 +1480,18 @@ class InterconnectManager(context: Context, player: PlayerController) {
         pendingPingSeq = -1L
         remoteStartJob?.cancel()
         remoteStartJob = null
+        syncJob?.cancel()
+        syncJob = null
+        pendingSyncResult?.let {
+            if (!it.isCompleted) {
+                it.complete(JSONObject().put("ok", false).put("message", "连接已断开"))
+            }
+        }
+        pendingSyncResult = null
+        pendingSyncInventory?.let {
+            if (!it.isCompleted) it.complete(JSONObject().put("ok", false))
+        }
+        pendingSyncInventory = null
         runCatching { remoteTunnel.stopNow() }
         serverJob?.cancel()
         runCatching { serverSocket?.close() }
@@ -1731,9 +1805,17 @@ class InterconnectManager(context: Context, player: PlayerController) {
         }
         ioScope.launch { readActiveLoop(conn) }
         startPingLoop(conn)
+        // 断线/解绑会取消位置轮询，每次建立连接后都要重新启动
+        startPositionTicker()
         if (snapshotToSend != null) {
             runCatching { conn.sendJson(encodeSnapshot(snapshotToSend)) }
             schedulePrefetch(snapshotToSend)
+        }
+        // 以 Together 重连/新连上时双方都需要重新完成一次就绪握手
+        withContext(Dispatchers.Main.immediate) {
+            if (activeSession === conn && mode == InterconnectMode.Together) {
+                player.notifySourceReadyAgain()
+            }
         }
     }
 
@@ -1990,14 +2072,17 @@ class InterconnectManager(context: Context, player: PlayerController) {
                 val newOutput = msg.optString("outputDeviceId")
                 val snapshot = msg.optJSONObject("snapshot")?.let { decodeSnapshot(it) }
                 var appliedSnapshot: PlaybackSnapshot? = null
+                var notifyReady = false
                 withContext(Dispatchers.Main.immediate) {
                     if (activeSession === conn) {
                         mode = newMode
                         if (newMode != InterconnectMode.Together) {
                             localReadyKey = null
+                            localReadySongKey = null
                             peerReadyKey = null
                         } else {
                             peerReadyKey = null
+                            notifyReady = true
                         }
                         outputDeviceId = resolveOutputDevice(newOutput)
                         persistMode()
@@ -2009,10 +2094,11 @@ class InterconnectManager(context: Context, player: PlayerController) {
                             player.applyRemoteSnapshot(snapshot)
                             appliedSnapshot = snapshot
                         }
+                        // 本地源可能早已加载好但就绪 key 在切模式时被清过，这里重新通知并补发
+                        if (notifyReady) player.notifySourceReadyAgain()
                     }
                 }
                 if (appliedSnapshot != null) schedulePrefetch(appliedSnapshot!!)
-                sendSourceReadyIfReady()
             }
 
             "output_changed" -> {
@@ -2045,6 +2131,44 @@ class InterconnectManager(context: Context, player: PlayerController) {
                 }
             }
 
+            "online_url_request" -> {
+                val reqId = msg.optInt("id", -1)
+                if (reqId < 0) return
+                val raw = if (msg.isNull("remoteJson")) "" else msg.optString("remoteJson")
+                val onlineId = msg.optString("onlineId")
+                if (raw.isBlank()) {
+                    ioScope.launch {
+                        sendOnlineResult(conn, "online_url_result", reqId, "url", null)
+                    }
+                    return
+                }
+                ioScope.launch {
+                    val url = runCatching { OnlineMusic.mediaSource(raw, "high") }.getOrNull()
+                    dbg("online_url_request id=$reqId onlineId=$onlineId ok=${!url.isNullOrBlank()}")
+                    sendOnlineResult(conn, "online_url_result", reqId, "url", url)
+                }
+            }
+
+            "online_lyric_request" -> {
+                val reqId = msg.optInt("id", -1)
+                if (reqId < 0) return
+                val raw = if (msg.isNull("remoteJson")) "" else msg.optString("remoteJson")
+                val onlineId = msg.optString("onlineId")
+                if (raw.isBlank()) {
+                    ioScope.launch {
+                        sendOnlineResult(conn, "online_lyric_result", reqId, "lyric", null)
+                    }
+                    return
+                }
+                ioScope.launch {
+                    val lyric = runCatching {
+                        OnlineMusic.lyric(raw, OnlinePrefs.lyricSource(appContext))?.merged()
+                    }.getOrNull()
+                    dbg("online_lyric_request id=$reqId onlineId=$onlineId ok=${!lyric.isNullOrBlank()}")
+                    sendOnlineResult(conn, "online_lyric_result", reqId, "lyric", lyric)
+                }
+            }
+
             "file_request" -> {
                 val key = msg.optString("key")
                 if (key.isBlank()) return
@@ -2067,6 +2191,23 @@ class InterconnectManager(context: Context, player: PlayerController) {
             "file_start" -> handleFileStart(msg)
 
             "file_end" -> handleFileEnd(msg)
+
+            "sync_inventory" -> {
+                val deferred = pendingSyncInventory
+                if (deferred != null && !deferred.isCompleted) deferred.complete(msg)
+            }
+
+            "sync_result" -> {
+                val deferred = pendingSyncResult
+                if (deferred != null && !deferred.isCompleted) deferred.complete(msg)
+            }
+
+            "sync_abort" -> {
+                val deferred = pendingSyncResult
+                if (deferred != null && !deferred.isCompleted) {
+                    deferred.complete(JSONObject().put("ok", false).put("message", "对方已取消同步"))
+                }
+            }
         }
     }
 
@@ -2095,6 +2236,20 @@ class InterconnectManager(context: Context, player: PlayerController) {
                 onConnectionLost(conn)
                 conn.close()
             }
+        }
+    }
+
+    /** 回复桌面端的在线歌曲解析请求（播放地址 / 歌词） */
+    private fun sendOnlineResult(conn: Connection, type: String, id: Int, field: String, value: String?) {
+        if (conn.closed) return
+        runCatching {
+            conn.sendJson(JSONObject().apply {
+                put("type", type)
+                put("id", id)
+                put(field, value ?: JSONObject.NULL)
+            })
+        }.onFailure {
+            handleConnWriteFailure(conn, "发送 $type 失败: ${it.message}")
         }
     }
 
@@ -2136,7 +2291,9 @@ class InterconnectManager(context: Context, player: PlayerController) {
     }
 
     private fun startPositionTicker() {
+        positionTickerJob?.cancel()
         positionTickerJob = ioScope.launch {
+
             while (isActive) {
                 delay(1500)
                 val tick: PositionTick? = withContext(Dispatchers.Main.immediate) {
@@ -2208,14 +2365,26 @@ class InterconnectManager(context: Context, player: PlayerController) {
     private fun decodeSong(o: JSONObject?): Song? {
         if (o == null) return null
         val key = o.optString("key")
-        val title = o.optString("title", "未知曲目")
-        val artist = o.optString("artist", "未知艺术家")
-        val album = o.optString("album", "")
-        val durationMs = o.optLong("durationMs", 0L)
+        val remoteJson = o.strOrNull("remoteJson")
+        val meta = remoteJson?.let { raw ->
+            runCatching { JSONObject(raw) }.getOrNull()
+        }
+        fun metaText(vararg names: String): String =
+            names.firstNotNullOfOrNull { name ->
+                meta?.optString(name)?.takeIf { it.isNotBlank() && it != "null" }
+            }.orEmpty()
+        val title = o.optString("title").ifBlank { metaText("title", "name") }.ifBlank { "未知曲目" }
+        val artist = o.optString("artist").ifBlank { metaText("artist", "singer") }.ifBlank { "未知艺术家" }
+        val album = o.optString("album").ifBlank { metaText("album", "albumName") }
+        val metaDurationMs = meta?.optLong("durationMs", 0L)?.takeIf { it > 0L }
+            ?: (meta?.optLong("duration", 0L)?.takeIf { it > 0L }?.times(1000L))
+        val durationMs = o.optLong("durationMs", 0L).takeIf { it > 0L } ?: metaDurationMs ?: 0L
         if (o.optString("kind") == "online") {
             val onlineId = o.optString("onlineId").ifBlank { key.removePrefix("online:") }
             val fallbackKey = key.ifBlank { "online:$onlineId" }
             val id = -onlineId.hashCode().toLong().let { if (it == 0L) -1L else it }
+            val artworkUrl = o.strOrNull("artworkUrl")?.takeIf { it.isNotBlank() }
+                ?: metaText("artwork", "artworkUrl", "picUrl").takeIf { it.isNotBlank() }
             return Song(
                 id = id,
                 title = title,
@@ -2223,8 +2392,8 @@ class InterconnectManager(context: Context, player: PlayerController) {
                 album = album,
                 durationMs = durationMs,
                 onlineId = onlineId,
-                artworkUrl = o.strOrNull("artworkUrl"),
-                remoteJson = o.strOrNull("remoteJson"),
+                artworkUrl = artworkUrl,
+                remoteJson = remoteJson,
                 keyOverride = fallbackKey
             )
         }
@@ -2365,20 +2534,20 @@ class InterconnectManager(context: Context, player: PlayerController) {
 
     // ---------------- 本地文件传输 ----------------
 
-    private suspend fun resolveRemoteSong(song: Song): Song? {
+    private suspend fun resolveRemoteSong(song: Song): Song? = withContext(Dispatchers.IO) {
         // 远程连接禁止通过公益中继传输本地歌曲文件
-        if (boundRemote) return null
+        if (boundRemote) return@withContext null
         val key = song.key
         val cached = cacheFile(key)
         if (cached != null) {
             touchCache(key)
-            return song.copy(uri = Uri.fromFile(cached).toString())
+            return@withContext song.copy(uri = Uri.fromFile(cached).toString())
         }
         val ok = ensureCached(song)
-        if (!ok) return null
-        val file = cacheFile(key) ?: return null
+        if (!ok) return@withContext null
+        val file = cacheFile(key) ?: return@withContext null
         touchCache(key)
-        return song.copy(uri = Uri.fromFile(file).toString())
+        song.copy(uri = Uri.fromFile(file).toString())
     }
 
     private suspend fun ensureCached(song: Song): Boolean {
@@ -2705,6 +2874,428 @@ class InterconnectManager(context: Context, player: PlayerController) {
     private fun hashName(key: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    // ---------------- 同步全部数据：发送端 ----------------
+
+    fun clearSyncProgress() {
+        if (syncProgress?.finished == true) syncProgress = null
+    }
+
+    fun startSyncAll(policy: SyncFilePolicy) {
+        if (boundPeer == null) {
+            toast("请先与对方设备配对")
+            return
+        }
+        val session = activeSession
+        if (session == null) {
+            toast("对方设备未连接，请稍后再试")
+            return
+        }
+        if (syncJob?.isActive == true) {
+            toast("正在同步中，请等待本次同步完成")
+            return
+        }
+        val snapshot = syncPlaylistsProvider?.invoke().orEmpty()
+        val librarySongs = syncLibrarySongsProvider?.invoke().orEmpty()
+        val deferred = CompletableDeferred<JSONObject>()
+        pendingSyncResult = deferred
+        syncJob = ioScope.launch {
+            runSyncAll(session, snapshot, librarySongs, policy, deferred)
+        }
+    }
+
+    private fun publishSync(progress: SyncProgress) {
+        onMain { syncProgress = progress }
+    }
+
+    private suspend fun runSyncAll(
+        session: Connection,
+        snapshot: List<Pair<Playlist, List<Song>>>,
+        librarySongs: List<Song>,
+        policy: SyncFilePolicy,
+        deferred: CompletableDeferred<JSONObject>
+    ) {
+        val syncId = UUID.randomUUID().toString()
+        try {
+            publishSync(
+                SyncProgress(
+                    sending = true,
+                    filesDone = 0,
+                    totalFiles = 0,
+                    bytesDone = 0L,
+                    totalBytes = 0L,
+                    currentName = "",
+                    finished = false,
+                    success = true,
+                    message = if (policy == SyncFilePolicy.LinkOnly) {
+                        "正在整理歌单与网络链接…"
+                    } else {
+                        "正在整理歌单与文件…"
+                    }
+                )
+            )
+            val preparedPlaylists = JSONArray()
+            val preparedLibrarySongs = JSONArray()
+            val preparedEntries = LinkedHashMap<String, JSONObject>()
+            val files = ArrayList<OutgoingSyncFile>()
+            var skipped = 0
+            var nextFileId = 1
+
+            // 同一首歌在多个歌单或曲库里重复出现时只准备一份条目和一次文件传输
+            suspend fun prepareEntry(song: Song): JSONObject? {
+                val onlineId = song.onlineId
+                val identity = if (!onlineId.isNullOrBlank()) {
+                    "online:$onlineId"
+                } else {
+                    "local:${song.key}"
+                }
+                preparedEntries[identity]?.let { return it }
+                val entry: JSONObject? = when {
+                    !onlineId.isNullOrBlank() -> {
+                        if (!isValidOnlineId(onlineId)) {
+                            skipped += 1
+                            null
+                        } else {
+                            onlineEntryJson(
+                                onlineId = onlineId,
+                                title = song.title,
+                                artist = song.artist,
+                                album = song.album,
+                                durationMs = song.durationMs,
+                                artworkUrl = song.artworkUrl.orEmpty()
+                            ).put("key", song.key)
+                        }
+                    }
+                    policy == SyncFilePolicy.LinkOnly -> {
+                        // 优先用已缓存的匹配记录；没有就按保守规则在线匹配一次
+                        val binding = OnlineMatchStore.get(appContext, song.key)
+                            ?: runCatching { OnlineMatcher.matchOne(song) }.getOrNull()
+                                ?.also { OnlineMatchStore.put(appContext, song.key, it) }
+                        if (binding == null) {
+                            skipped += 1
+                            null
+                        } else {
+                            onlineEntryJson(
+                                onlineId = binding.id,
+                                title = binding.title,
+                                artist = binding.artist,
+                                album = binding.album,
+                                durationMs = binding.durationSec * 1000L,
+                                artworkUrl = binding.artworkUrl
+                            ).put("sourceKey", song.key)
+                        }
+                    }
+                    else -> {
+                        val uri = keyToLocalUri(song.uri.ifBlank { song.key })
+                        val inspected = uri?.let { inspectLocalUri(it) }
+                        if (uri == null || inspected == null) {
+                            skipped += 1
+                            null
+                        } else {
+                            val (size, hash) = inspected
+                            val fileName = syncFileNameFor(song, uri)
+                            val fileId = nextFileId++
+                            files += OutgoingSyncFile(
+                                fileId = fileId,
+                                uri = uri,
+                                size = size,
+                                name = fileName,
+                                title = song.title
+                            )
+                            JSONObject()
+                                .put("kind", "local")
+                                .put("fileId", fileId)
+                                .put("fileName", fileName)
+                                .put("size", size)
+                                .put("hash", hash)
+                                .put("sourceKey", song.key)
+                                .put("title", song.title)
+                                .put("artist", song.artist)
+                                .put("album", song.album)
+                                .put("durationMs", song.durationMs)
+                                .put("formatInfo", song.formatInfo)
+                                .put("addedAtMs", song.addedAtMs)
+                        }
+                    }
+                }
+                if (entry != null) preparedEntries[identity] = entry
+                return entry
+            }
+
+            for ((playlist, songs) in snapshot) {
+                val songsJson = JSONArray()
+                for (song in songs) {
+                    prepareEntry(song)?.let { songsJson.put(it) }
+                }
+                preparedPlaylists.put(
+                    JSONObject()
+                        .put("id", playlist.id)
+                        .put("name", playlist.name)
+                        .put("songs", songsJson)
+                )
+            }
+            // 曲库里不在任何歌单中的歌曲也一并同步
+            for (song in librarySongs) {
+                prepareEntry(song)?.let { preparedLibrarySongs.put(it) }
+            }
+
+            // 先问对方已有那些本地文件内容，已有的不重复传输
+            val localEntries = preparedEntries.values.filter { it.optString("kind") == "local" }
+            val hashItems = localEntries.mapNotNull { entry ->
+                val hash = entry.optString("hash")
+                if (hash.isBlank()) {
+                    null
+                } else {
+                    JSONObject()
+                        .put("hash", hash)
+                        .put("size", entry.optLong("size", -1L))
+                }
+            }
+            var receiverInventory: JSONObject? = null
+            if (hashItems.isNotEmpty()) {
+                val inventoryDeferred = CompletableDeferred<JSONObject>()
+                pendingSyncInventory = inventoryDeferred
+                try {
+                    val hashArr = JSONArray()
+                    hashItems.forEach { hashArr.put(it) }
+                    session.sendJson(
+                        JSONObject()
+                            .put("type", "sync_query")
+                            .put("syncId", syncId)
+                            .put("hashes", hashArr)
+                    )
+                    receiverInventory = withTimeoutOrNull(30_000L) { inventoryDeferred.await() }
+                } finally {
+                    if (pendingSyncInventory === inventoryDeferred) pendingSyncInventory = null
+                }
+            }
+            val receiverHashes = receiverInventory?.optJSONArray("hashes")?.let { arr ->
+                (0 until arr.length()).mapNotNull { index ->
+                    arr.optString(index).takeIf { it.isNotBlank() }
+                }.toSet()
+            }.orEmpty()
+            if (receiverHashes.isNotEmpty()) {
+                for (entry in localEntries) {
+                    if (entry.optString("hash") in receiverHashes) {
+                        entry.put("existing", true)
+                        entry.remove("fileId")
+                    }
+                }
+            }
+            val sendFiles = files.filter { file ->
+                localEntries.any { it.optInt("fileId", -1) == file.fileId }
+            }
+            val totalBytes = sendFiles.sumOf { it.size }
+            publishSync(
+                SyncProgress(
+                    sending = true,
+                    filesDone = 0,
+                    totalFiles = sendFiles.size,
+                    bytesDone = 0L,
+                    totalBytes = totalBytes,
+                    currentName = "",
+                    finished = false,
+                    success = true,
+                    message = if (sendFiles.isEmpty()) "正在同步歌单…" else "正在准备同步 ${sendFiles.size} 个文件…"
+                )
+            )
+            session.sendJson(
+                JSONObject()
+                    .put("type", "sync_begin")
+                    .put("syncId", syncId)
+                    .put("policy", policy.name)
+                    .put("playlists", preparedPlaylists)
+                    .put("songs", preparedLibrarySongs)
+                    .put("skipped", skipped)
+            )
+            var bytesDone = 0L
+            for ((index, item) in sendFiles.withIndex()) {
+                publishSync(
+                    SyncProgress(
+                        sending = true,
+                        filesDone = index,
+                        totalFiles = sendFiles.size,
+                        bytesDone = bytesDone,
+                        totalBytes = totalBytes,
+                        currentName = item.name,
+                        finished = false,
+                        success = true,
+                        message = "正在发送：${item.title}"
+                    )
+                )
+                session.sendJson(
+                    JSONObject()
+                        .put("type", "sync_file_begin")
+                        .put("syncId", syncId)
+                        .put("fileId", item.fileId)
+                        .put("size", item.size)
+                        .put("name", item.name)
+                )
+                val input = appContext.contentResolver.openInputStream(item.uri)
+                    ?: throw IllegalStateException("无法读取文件：${item.name}")
+                var lastReport = bytesDone
+                input.buffered().use { stream ->
+                    val buffer = ByteArray(CHUNK_SIZE)
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read <= 0) break
+                        session.sendFileChunk(item.fileId, buffer, 0, read)
+                        bytesDone += read
+                        if (bytesDone - lastReport >= 256 * 1024L) {
+                            lastReport = bytesDone
+                            publishSync(
+                                SyncProgress(
+                                    sending = true,
+                                    filesDone = index,
+                                    totalFiles = sendFiles.size,
+                                    bytesDone = bytesDone,
+                                    totalBytes = totalBytes,
+                                    currentName = item.name,
+                                    finished = false,
+                                    success = true,
+                                    message = "正在发送：${item.title}"
+                                )
+                            )
+                        }
+                    }
+                }
+                session.sendJson(
+                    JSONObject()
+                        .put("type", "sync_file_end")
+                        .put("syncId", syncId)
+                        .put("fileId", item.fileId)
+                        .put("size", item.size)
+                )
+                publishSync(
+                    SyncProgress(
+                        sending = true,
+                        filesDone = index + 1,
+                        totalFiles = sendFiles.size,
+                        bytesDone = bytesDone,
+                        totalBytes = totalBytes,
+                        currentName = item.name,
+                        finished = false,
+                        success = true,
+                        message = if (index + 1 >= sendFiles.size) "等待对方写入歌单…" else "正在发送：${item.title}"
+                    )
+                )
+            }
+            session.sendJson(JSONObject().put("type", "sync_end").put("syncId", syncId))
+            val result = withTimeoutOrNull(60_000L) { deferred.await() }
+            // 连接已断开/已解绑时 resetBoundState 已清理进度，不再写回过期结果
+            if (activeSession !== session) return
+            val ok = result?.optBoolean("ok", false) ?: false
+            val message = result?.optString("message").orEmpty()
+                .ifBlank { if (ok) "同步完成" else "等待对方确认超时" }
+            publishSync(
+                SyncProgress(
+                    sending = true,
+                    filesDone = sendFiles.size,
+                    totalFiles = sendFiles.size,
+                    bytesDone = totalBytes,
+                    totalBytes = totalBytes,
+                    currentName = "",
+                    finished = true,
+                    success = ok,
+                    message = message
+                )
+            )
+            toast(message)
+        } catch (e: CancellationException) {
+            if (activeSession === session) {
+                publishSync(
+                    SyncProgress(true, 0, 0, 0L, 0L, "", true, false, "同步已取消")
+                )
+            }
+            throw e
+        } catch (e: Exception) {
+            if (activeSession === session) {
+                val message = "同步失败：${e.message ?: "连接已断开"}"
+                publishSync(
+                    syncProgress?.copy(finished = true, success = false, message = message)
+                        ?: SyncProgress(true, 0, 0, 0L, 0L, "", true, false, message)
+                )
+                toast(message)
+            }
+        } finally {
+            if (pendingSyncResult === deferred) pendingSyncResult = null
+        }
+    }
+
+    private fun isValidOnlineId(onlineId: String): Boolean {
+        val at = onlineId.indexOf('|')
+        return at > 0 && at < onlineId.length - 1 && onlineId.substring(at + 1).isNotBlank()
+    }
+
+    private fun onlineEntryJson(
+        onlineId: String,
+        title: String,
+        artist: String,
+        album: String,
+        durationMs: Long,
+        artworkUrl: String
+    ): JSONObject = JSONObject()
+        .put("kind", "online")
+        .put("onlineId", onlineId)
+        .put("title", title)
+        .put("artist", artist)
+        .put("album", album)
+        .put("durationMs", durationMs)
+        .put("artworkUrl", artworkUrl)
+
+    /** 读取本地歌曲的文件大小与 MD5（用于同步去重），读取失败返回 null */
+    private fun inspectLocalUri(uri: Uri): Pair<Long, String>? {
+        return runCatching {
+            var declared = -1L
+            runCatching {
+                appContext.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    declared = afd.length
+                }
+            }
+            val digest = MessageDigest.getInstance("MD5")
+            var counted = 0L
+            val input = appContext.contentResolver.openInputStream(uri) ?: return null
+            input.use { stream ->
+                val buffer = ByteArray(CHUNK_SIZE)
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                    counted += read
+                }
+            }
+            if (counted <= 0L) return null
+            val size = if (declared > 0L) declared else counted
+            val hash = digest.digest().joinToString("") { "%02x".format(it) }
+            if (hash.isBlank()) return null
+            size to hash
+        }.getOrNull()
+    }
+
+    private fun syncFileNameFor(song: Song, uri: Uri): String {
+        val fromQuery = runCatching {
+            appContext.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()
+        if (!fromQuery.isNullOrBlank()) return fromQuery
+        val fromPath = runCatching { uri.lastPathSegment }
+            .getOrNull()
+            .orEmpty()
+            .substringAfterLast('/')
+            .substringAfterLast(':')
+        if (fromPath.isNotBlank()) return fromPath
+        val ext = extensionForUri(uri, song.key)
+        val base = song.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+            .ifBlank { "audio" }
+        return base + ext
     }
 
     // ---------------- 缓存索引 ----------------

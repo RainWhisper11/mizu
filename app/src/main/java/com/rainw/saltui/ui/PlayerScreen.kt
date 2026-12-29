@@ -35,7 +35,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -44,12 +43,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
@@ -64,6 +61,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -220,14 +218,91 @@ private fun Modifier.spacingHeight(gapDp: Float): Modifier = layout { measurable
 /**
  * 按进度收缩高度：先用不限高的约束量出自然高度，再按 progress 占位，
  * 内容本身完整绘制（配合 clipToBounds 做平滑收起），不会因为父约束变小而反复重排。
+ * progress 只在布局阶段读取，动画时不会触发歌词行重组；
+ * 量出的自然高度通过 onNaturalHeight 回调给歌词页，用来估算高亮行的居中补偿。
  */
-private fun Modifier.collapsibleHeight(progress: Float): Modifier = layout { measurable, constraints ->
+private fun Modifier.collapsibleHeight(
+    progress: () -> Float,
+    onNaturalHeight: (Int) -> Unit = {}
+): Modifier = layout { measurable, constraints ->
     val natural = measurable.measure(
         constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
     )
-    val height = (natural.height * progress.coerceIn(0f, 1f)).roundToInt()
+    onNaturalHeight(natural.height)
+    val height = (natural.height * progress().coerceIn(0f, 1f)).roundToInt()
     layout(natural.width, height) {
         natural.place(0, 0)
+    }
+}
+
+/** 无译文时的行间距：日文行盒（含假名预留）本身更高，用单独设置的「行间距（日文）」 */
+private fun lyricHiddenGap(text: String, style: LyricStyle): Float =
+    if (text.any { it in '\u3040'..'\u30FF' || it in '\uFF66'..'\uFF9F' }) {
+        style.japaneseGap
+    } else {
+        11f
+    }
+
+/** 当前译文进度对应的行间距；无译文的行恒定为 11dp */
+private fun lyricRowSpacingDp(
+    progress: Float,
+    hasTranslation: Boolean,
+    hiddenGap: Float,
+    lineSpacing: Float
+): Float = if (hasTranslation) {
+    hiddenGap + (lineSpacing - hiddenGap) * progress.coerceIn(0f, 1f)
+} else {
+    11f
+}
+
+/**
+ * 歌词行的上下间距：只在布局阶段读取译文进度，避免动画期间每个可见行重组。
+ * 量内容时故意不限制最大高度，保证动画每一帧给文字内容的约束一致，能够命中测量缓存。
+ */
+private fun Modifier.lyricRowSpacing(
+    progress: () -> Float,
+    hasTranslation: Boolean,
+    hiddenGap: Float,
+    lineSpacing: Float,
+    hasRuby: Boolean
+): Modifier = layout { measurable, constraints ->
+    val p = progress().coerceIn(0f, 1f)
+    val spacing = lyricRowSpacingDp(p, hasTranslation, hiddenGap, lineSpacing)
+    val growTop = if (hasRuby) 0f else minOf(6f, spacing).coerceAtLeast(0f)
+    val growBottom = minOf(6f, spacing).coerceAtLeast(0f)
+    val top = (spacing - growTop).dp.roundToPx()
+    val bottom = (spacing - growBottom).dp.roundToPx()
+    val placeable = measurable.measure(
+        constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
+    )
+    val height = (placeable.height + top + bottom).coerceAtLeast(0)
+    layout(placeable.width, height) {
+        placeable.place(0, top)
+    }
+}
+
+/**
+ * 按压背景向内让出的上下留白：只在布局阶段读取译文进度，
+ * 同样用不限高约束测量内容，避免动画期间文字重新换行排版。
+ */
+private fun Modifier.lyricPressPadding(
+    progress: () -> Float,
+    hasTranslation: Boolean,
+    hiddenGap: Float,
+    lineSpacing: Float,
+    hasRuby: Boolean
+): Modifier = layout { measurable, constraints ->
+    val p = progress().coerceIn(0f, 1f)
+    val spacing = lyricRowSpacingDp(p, hasTranslation, hiddenGap, lineSpacing)
+    val growTop = if (hasRuby) 0f else minOf(6f, spacing).coerceAtLeast(0f)
+    val growBottom = minOf(6f, spacing).coerceAtLeast(0f)
+    val top = growTop.dp.roundToPx()
+    val bottom = growBottom.dp.roundToPx()
+    val placeable = measurable.measure(
+        constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
+    )
+    layout(placeable.width, placeable.height + top + bottom) {
+        placeable.place(0, top)
     }
 }
 
@@ -397,12 +472,10 @@ fun PlayerScreen(
 
         PlayerLayoutMode.PhoneLandscape -> {
             // 手机横屏：左侧固定专辑封面，右侧在控件区与歌词页之间切换
-            // 左右安全区统一加在整行上，后续队列页也按扣除安全区后的宽度对齐
+            // 忽略左右安全区，整页铺满全屏并稍微靠左，队列页也按全屏宽度对齐
             var showLyrics by remember { mutableStateOf(false) }
             Row(
-                modifier = modifier
-                    .fillMaxSize()
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                modifier = modifier.fillMaxSize()
             ) {
                 // 封面忽略状态栏安全区（即使正在显示也不下移），只避让底部导航栏
                 Box(
@@ -812,14 +885,15 @@ private fun LyricsPage(
     var showTranslation by remember {
         mutableStateOf(displayPrefs.getBoolean("show_translation", true))
     }
-    val translationProgress by animateFloatAsState(
-        targetValue = if (showTranslation) 1f else 0f,
-        animationSpec = tween(
-            durationMillis = 360,
-            easing = CubicBezierEasing(0.33f, 0f, 0.15f, 1f)
-        ),
-        label = "lyric-translation"
-    )
+    // 当前歌词没有任何译文行时，译文键固定显示为灰色关闭且不可点击；
+    // 只影响显示与响应，不改写 showTranslation，切回有译文的歌仍保留原来的开关记忆
+    val hasTranslationLines = lyrics?.lines?.any { !it.translation.isNullOrBlank() } == true
+    val translationOn = hasTranslationLines && showTranslation
+    // 译文展开进度：自定义驱动动画，便于每帧在布局前同步补偿滚动位置
+    val translationAnim = remember { Animatable(if (showTranslation) 1f else 0f) }
+    val translationProgress: () -> Float = remember(translationAnim) {
+        { translationAnim.value }
+    }
     val listState = rememberLazyListState()
     // 用户手动上下滑动歌词后，2 秒内不自动回到当前播放行；松手 2 秒后再恢复跟随
     val lyricDragging by listState.interactionSource.collectIsDraggedAsState()
@@ -842,7 +916,89 @@ private fun LyricsPage(
     val halfRowPx = with(density) { (style.normalSize * 1.42f / 2f).dp.toPx() }
     // 缓存已测量过的歌词行高度：高亮行在屏幕外时用来估算滚动距离，保证也能用自定义曲线动画
     val lineHeights = remember(lyrics) { mutableMapOf<Int, Int>() }
+    // 各行译文块的自然高度（px）：翻译开关动画时用来计算行高变化，保持高亮行居中
+    val translationExtraPx = remember(lyrics) { mutableMapOf<Int, Int>() }
+    // 各行是否带振假名：影响按压留白，计算精确行高变化时需要
+    val rowHasRuby = remember(lyrics) { mutableMapOf<Int, Boolean>() }
     val currentIndex = if (lyrics != null && lyrics.synced) lyrics.indexAt(position) else -1
+    val currentTargetItem = if (lyrics != null && lyrics.synced && currentIndex >= 0) {
+        currentIndex + 1
+    } else {
+        -1
+    }
+    val latestTargetItem = rememberUpdatedState(currentTargetItem)
+
+    // 单个列表项在 fromP → toP 之间的行高变化（px）。
+    // 必须按布局里同样的 dp 取整、roundToInt 规则精确计算：如果只用连续的斜率估算，
+    // 每行 ±0.5px 的取整误差会按高亮行上方行数累加，导致动画期间文字上下抖动。
+    fun rowHeightDeltaPx(itemIndex: Int, fromP: Float, toP: Float): Float {
+        if (itemIndex <= 0) return 0f
+        val lineIndex = itemIndex - 1
+        val line = lyrics?.lines?.getOrNull(lineIndex) ?: return 0f
+        if (line.translation.isNullOrBlank()) return 0f
+        val hiddenGap = lyricHiddenGap(line.text, style)
+        val natural = translationExtraPx[lineIndex] ?: 0
+        val hasRuby = rowHasRuby[lineIndex] == true
+        fun heightAt(progress: Float): Int {
+            val p = progress.coerceIn(0f, 1f)
+            val spacing = lyricRowSpacingDp(p, true, hiddenGap, activeLineSpacing)
+            val growTop = if (hasRuby) 0f else minOf(6f, spacing).coerceAtLeast(0f)
+            val growBottom = minOf(6f, spacing).coerceAtLeast(0f)
+            val translationHeight = (natural * p).roundToInt()
+            return with(density) {
+                translationHeight +
+                    (spacing - growTop).dp.roundToPx() +
+                    (spacing - growBottom).dp.roundToPx() +
+                    growTop.dp.roundToPx() +
+                    growBottom.dp.roundToPx()
+            }
+        }
+        return (heightAt(toP) - heightAt(fromP)).toFloat()
+    }
+
+    // 译文展开 / 收起：每帧先按行高变化补偿滚动，再应用新进度，
+    // 让高亮行在整个动画过程中始终停在锚点，不需要等下一次歌词刷新
+    LaunchedEffect(showTranslation) {
+        val target = if (showTranslation) 1f else 0f
+        var previous = translationAnim.value
+        if (previous == target) return@LaunchedEffect
+        translationAnim.animateTo(
+            targetValue = target,
+            animationSpec = tween(
+                durationMillis = 360,
+                easing = CubicBezierEasing(0.33f, 0f, 0.15f, 1f)
+            )
+        ) {
+            val next = value
+            val deltaP = next - previous
+            if (deltaP != 0f) {
+                if (!autoFollowSuspended && !lyricDragging) {
+                    val targetItem = latestTargetItem.value
+                    if (targetItem > 0) {
+                        val visible = listState.layoutInfo.visibleItemsInfo
+                        val targetInfo = visible.firstOrNull { it.index == targetItem }
+                        if (targetInfo != null) {
+                            val firstIndex = visible.firstOrNull()?.index ?: targetItem
+                            if (targetItem >= firstIndex) {
+                                // 只补偿译文动画本身造成的行高变化，不把当前与锚点的偏差补进来。
+                                // 否则在跟随高亮行的滚动动画进行中切换译文，会把高亮行瞬间拉到锚点，
+                                // 打断原来的跟随动画；只补 shift 时高亮行会沿原动画路径继续移动。
+                                var shift = 0f
+                                for (i in firstIndex until targetItem) {
+                                    shift += rowHeightDeltaPx(i, previous, next)
+                                }
+                                shift += rowHeightDeltaPx(targetItem, previous, next) / 2f
+                                if (shift != 0f) {
+                                    listState.dispatchRawDelta(shift)
+                                }
+                            }
+                        }
+                    }
+                }
+                previous = next
+            }
+        }
+    }
 
     // 仅在高亮行切换时回归当前播放行；若用户刚滑动过歌词（2 秒内）则跳过本次回归
     LaunchedEffect(currentIndex, anchorPx, lyrics) {
@@ -984,8 +1140,9 @@ private fun LyricsPage(
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize().then(dragModifier),
+                        // 左侧多留 8dp 给按压背景，歌词文字仍按原 sidePadding 对齐
                         contentPadding = PaddingValues(
-                            start = style.sidePadding.dp,
+                            start = (style.sidePadding - 8f).coerceAtLeast(0f).dp,
                             end = style.sidePadding.dp
                         )
                     ) {
@@ -1016,6 +1173,12 @@ private fun LyricsPage(
                                     style = style,
                                     lineSpacing = activeLineSpacing,
                                     translationProgress = translationProgress,
+                                    onTranslationNaturalHeight = { height ->
+                                        translationExtraPx[index] = height
+                                    },
+                                    onHasRubyChanged = { hasRuby ->
+                                        rowHasRuby[index] = hasRuby
+                                    },
                                     onClick = {
                                         if (lyrics.synced && line.timeMs >= 0) {
                                             controller.seekTo(line.timeMs)
@@ -1079,12 +1242,12 @@ private fun LyricsPage(
                         .padding(horizontal = 4.dp, vertical = 2.dp)
                 )
                 Spacer(modifier = Modifier.weight(1f))
-                // 译文开关：按下切换，图标亮度跟着状态变化
+                // 译文开关：有译文行时才可切换；无译文行时灰显关闭且不响应点击
                 Box(
                     modifier = Modifier
                         .graphicsLayer { alpha = chromeAlpha }
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable(enabled = interactive) {
+                        .clickable(enabled = interactive && hasTranslationLines) {
                             showTranslation = !showTranslation
                             displayPrefs.edit()
                                 .putBoolean("show_translation", showTranslation)
@@ -1094,13 +1257,16 @@ private fun LyricsPage(
                 ) {
                     GlyphIcon(
                         glyph = Glyph.Translate,
-                        color = Color.White.copy(alpha = if (showTranslation) 0.55f else 0.28f),
+                        color = Color.White.copy(alpha = if (translationOn) 0.55f else 0.28f),
                         modifier = Modifier.size(18.dp)
                     )
                 }
             }
-            // 整体上移约半行歌词高度：歌词底部完全淡出的位置、歌词来源与译文开关一起上移
-            Spacer(modifier = Modifier.height((style.normalSize * 1.42f / 2f).dp))
+            // 横屏整体上移约半行歌词高度：歌词底部完全淡出的位置、歌词来源与译文开关一起上移；
+            // 竖屏保持原来的位置
+            if (landscape) {
+                Spacer(modifier = Modifier.height((style.normalSize * 1.42f / 2f).dp))
+            }
         }
     }
 }
@@ -1112,8 +1278,12 @@ private fun LyricRow(
     style: LyricStyle,
     // 当前布局实际使用的行间距（竖屏 / 横屏分开设置）
     lineSpacing: Float = style.lineSpacing,
-    // 译文显示进度：0 收起、1 展开（由歌词页顶部的译文开关驱动）
-    translationProgress: Float = 1f,
+    // 译文显示进度：0 收起、1 展开（只在布局 / 绘制阶段读取，避免动画时整行重组）
+    translationProgress: () -> Float = { 1f },
+    // 译文块量出自然高度后回调，供歌词页计算展开 / 收起时的高亮行居中补偿
+    onTranslationNaturalHeight: (Int) -> Unit = {},
+    // 是否带振假名会改变按压留白，回调给歌词页做精确行高计算
+    onHasRubyChanged: (Boolean) -> Unit = {},
     onClick: () -> Unit
 ) {
     val emphasis by animateFloatAsState(
@@ -1136,27 +1306,26 @@ private fun LyricRow(
     val hasTranslation = !line.translation.isNullOrBlank()
     // 关闭译文后的目标行间距：日文行盒（含假名预留）本身更高，用单独的「行间距（日文）」，
     // 其余语言沿用无译文行的固定值
-    val hiddenGap = if (line.text.any {
-            it in '\u3040'..'\u30FF' || it in '\uFF66'..'\uFF9F'
-        }
-    ) {
-        style.japaneseGap
-    } else {
-        11f
-    }
-    val spacing = if (hasTranslation) {
-        hiddenGap + (lineSpacing - hiddenGap) * translationProgress
-    } else {
-        11f
-    }
+    val hiddenGap = lyricHiddenGap(line.text, style)
 
     // 按下波浪：与媒体库列表一致，从触点扩散铺满整行，松手后继续扩散再淡出；不带外圈光晕
     val pressSource = remember { MutableInteractionSource() }
+    // 有假名标注的行上方本身留有假名空间；无假名行向上额外留 6dp，避免白底紧贴字符
+    val furiganaSpans = rememberFuriganaSpans(line.text)
+    val hasRuby = hasTranslation && style.rubySize > 0f && !furiganaSpans.isNullOrEmpty()
+    onHasRubyChanged(hasRuby)
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = spacing.dp)
+            // 上下间距在布局阶段按译文进度计算，动画时不需要重组歌词行
+            .lyricRowSpacing(
+                progress = translationProgress,
+                hasTranslation = hasTranslation,
+                hiddenGap = hiddenGap,
+                lineSpacing = lineSpacing,
+                hasRuby = hasRuby
+            )
             .clip(RoundedCornerShape(10.dp))
             .combinedClickable(
                 interactionSource = pressSource,
@@ -1173,7 +1342,19 @@ private fun LyricRow(
                 modifier = Modifier.matchParentSize()
             )
         }
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                // 按压背景左边额外留 8dp，上下额外留白同样只在布局阶段读取译文进度
+                .lyricPressPadding(
+                    progress = translationProgress,
+                    hasTranslation = hasTranslation,
+                    hiddenGap = hiddenGap,
+                    lineSpacing = lineSpacing,
+                    hasRuby = hasRuby
+                )
+                .padding(start = 8.dp)
+        ) {
             RubyText(
                 text = line.text,
                 hasTranslation = hasTranslation,
@@ -1208,9 +1389,11 @@ private fun LyricRow(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .collapsibleHeight(translationProgress)
+                        .collapsibleHeight(translationProgress) {
+                            onTranslationNaturalHeight(it)
+                        }
                         .clipToBounds()
-                        .graphicsLayer { alpha = translationProgress }
+                        .graphicsLayer { alpha = translationProgress() }
                 ) {
                     Spacer(modifier = Modifier.height(style.translationGap.dp))
                     Text(

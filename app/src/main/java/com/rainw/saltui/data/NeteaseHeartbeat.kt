@@ -2,6 +2,7 @@ package com.rainw.saltui.data
 
 import android.content.Context
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -33,66 +34,145 @@ object NeteaseHeartbeat {
             "55932575cce10b424d813cfe4875d3e82047b97ddef52741d546b8e289dc6935b3ece0462db0a22b8e7"
     private const val BASE62 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
+    /** 接口单次最多返回的歌曲数 */
+    private const val PAGE_SIZE = 10
+
+    /** 一次批量取歌最多请求几轮，避免为凑数量无限请求 */
+    private const val MAX_BATCH_ROUNDS = 6
+
     /**
-     * 拉取心动模式歌曲：seed 是当前播放的歌（网易云来源时用作起点），
-     * 任何一步失败都抛出带中文说明的 IOException。
+     * 拉取心动模式歌曲：seed 是起点歌曲，excludeKeys 是当前队列已有的歌。
+     * 接口单次最多给 10 首，用返回的歌曲轮流作为下一页起点继续取，
+     * 并过滤种子歌、已选歌曲、当前队列歌曲，尽量凑够 count 首不重复的歌。
+     * 任何一步失败且一首都没拿到时抛出带中文说明的 IOException。
      */
-    suspend fun fetch(context: Context, seed: Song?, count: Int = 30): List<Song> =
-        withContext(Dispatchers.IO) {
-            val cookie = NeteaseAccountStore.cookie(context)
-            if (!cookie.contains("MUSIC_U=")) throw IOException("还没登录网易云账号")
+    suspend fun fetch(
+        context: Context,
+        seed: Song?,
+        count: Int = 30,
+        excludeKeys: Set<String> = emptySet()
+    ): List<Song> = withContext(Dispatchers.IO) {
+        val cookie = NeteaseAccountStore.cookie(context)
+        if (!cookie.contains("MUSIC_U=")) throw IOException("还没登录网易云账号")
 
-            val uid = accountId(cookie)
-            val likedId = likedPlaylistId(cookie, uid)
-            val seedId = seed?.onlineId
-                ?.takeIf { it.startsWith("wy|") }
-                ?.substringAfter('|')
-                ?.toLongOrNull()
-                ?: firstTrackId(cookie, likedId)
-                ?: throw IOException("没找到可用的种子歌曲")
+        val uid = accountId(cookie, context)
+        val likedId = likedPlaylistId(cookie, uid)
+        // 种子优先用当前歌曲本身：网易云歌曲直接取 id，本地歌曲用绑定的网易云链接
+        val seedId = seed?.let { NeteasePlaylists.wyIdOf(context, it) }
+            ?: firstTrackId(cookie, likedId)
+            ?: throw IOException("没找到可用的种子歌曲")
 
-            val params = JSONObject()
-                .put("songId", seedId)
-                .put("id", seedId)
-                .put("pid", likedId)
-                .put("playlistId", likedId)
-                .put("startMusicId", seedId)
-                .put("sid", seedId)
-                .put("type", "fromPlayOne")
-                .put("count", count)
-            val json = postWeapi("/weapi/playmode/intelligence/list", params, cookie)
-            val code = json.optInt("code", 0)
-            if (code != 200) {
-                if (code == 301 || code == -462) {
-                    NeteaseAccountStore.markExpired()
-                    throw IOException("网易云登录状态已失效，请重新登录")
+        val dedupe = OnlinePrefs.heartbeatDedupe(context)
+        val existingIds = if (dedupe) existingPlaylistIds(context) else emptySet()
+
+        val picked = LinkedHashMap<Long, Song>()
+        val pendingSeeds = ArrayList<Long>()
+        val seenSeeds = HashSet<Long>()
+        pendingSeeds += seedId
+        seenSeeds += seedId
+        var rounds = 0
+        while (rounds < MAX_BATCH_ROUNDS && pendingSeeds.isNotEmpty() && picked.size < count) {
+            val pageSeed = pendingSeeds.removeAt(pendingSeeds.lastIndex)
+            rounds++
+            val page = try {
+                requestPage(context, cookie, likedId, pageSeed)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 已经拿到一些推荐就先返回；一首都没有则把错误抛给界面
+                if (picked.isEmpty()) throw e
+                break
+            }
+            for (song in page) {
+                val wyId = NeteasePlaylists.wyIdOf(context, song) ?: continue
+                // 返回的每首歌都作为候选起点，即使它已被过滤（可能继续带出新歌）
+                if (seenSeeds.add(wyId)) pendingSeeds += wyId
+                if (wyId == seedId || wyId in picked) continue
+                if (song.key in excludeKeys) continue
+                if (dedupe && wyId in existingIds &&
+                    kotlin.random.Random.nextDouble() < 0.75
+                ) {
+                    continue
                 }
-                throw IOException("心动模式加载失败（code=$code）")
+                picked[wyId] = song
+                if (picked.size >= count) break
             }
-            val data = json.optJSONArray("data") ?: JSONArray()
-            // 返回的条目里有一部分 songInfo 是 null，只剩一个 id：
-            // 先收集这些 id，再用 song/detail 批量补齐标题 / 歌手 / 专辑 / 封面
-            val missing = ArrayList<Long>()
-            for (i in 0 until data.length()) {
-                val item = data.optJSONObject(i) ?: continue
-                if (item.optJSONObject("songInfo") == null) {
-                    item.optLong("id", 0L).takeIf { it > 0 }?.let { missing += it }
-                }
-            }
-            val details = if (missing.isNotEmpty()) songDetails(missing, cookie) else emptyMap()
-
-            val songs = ArrayList<Song>(count)
-            for (i in 0 until data.length()) {
-                if (songs.size >= count) break
-                val item = data.optJSONObject(i) ?: continue
-                val info = item.optJSONObject("songInfo")
-                    ?: details[item.optLong("id", 0L)]
-                    ?: continue
-                toSong(info)?.let { songs += it }
-            }
-            if (songs.isEmpty()) throw IOException("心动模式暂时没有返回歌曲")
-            songs
         }
+        if (picked.isEmpty()) throw IOException("心动模式暂时没有返回歌曲")
+        picked.values.toList()
+    }
+
+    /** 请求一页心动推荐并补全歌曲详情 */
+    private fun requestPage(
+        context: Context,
+        cookie: String,
+        playlistId: String,
+        seedId: Long
+    ): List<Song> {
+        val params = JSONObject()
+            .put("songId", seedId)
+            .put("playlistId", playlistId)
+            .put("startMusicId", seedId)
+            .put("type", "fromPlayOne")
+            .put("count", PAGE_SIZE)
+        val json = postWeapi("/weapi/playmode/intelligence/list", params, cookie)
+        val code = json.optInt("code", 0)
+        if (code != 200) {
+            if (code == 301 || code == -462) {
+                NeteaseSession.expire(context)
+                throw IOException(NeteaseSession.EXPIRED_MESSAGE)
+            }
+            throw IOException("心动模式加载失败（code=$code）")
+        }
+        val data = json.optJSONArray("data") ?: JSONArray()
+        // 返回的条目里有一部分 songInfo 是 null，只剩一个 id：
+        // 先收集这些 id，再用 song/detail 批量补齐标题 / 歌手 / 专辑 / 封面
+        val missing = ArrayList<Long>()
+        for (i in 0 until data.length()) {
+            val item = data.optJSONObject(i) ?: continue
+            if (item.optJSONObject("songInfo") == null) {
+                item.optLong("id", 0L).takeIf { it > 0 }?.let { missing += it }
+            }
+        }
+        val details = if (missing.isNotEmpty()) songDetails(missing, cookie) else emptyMap()
+        val songs = ArrayList<Song>(PAGE_SIZE)
+        for (i in 0 until data.length()) {
+            val item = data.optJSONObject(i) ?: continue
+            val info = item.optJSONObject("songInfo")
+                ?: details[item.optLong("id", 0L)]
+                ?: continue
+            toSong(info)?.let { songs += it }
+        }
+        return songs
+    }
+
+    /**
+     * 心动模式去重用的已有歌曲 id：本地歌单（含网易云绑定）与已登录的网易云歌单。
+     * 网易云歌单读取失败（例如网络异常）不影响心动模式，登录失效则照常向上抛。
+     */
+    private suspend fun existingPlaylistIds(context: Context): Set<Long> {
+        val appContext = context.applicationContext
+        val existingIds = HashSet<Long>()
+        val playlists = PlaylistStore(appContext).playlists
+        val matches = OnlineMatchStore.all(appContext)
+        for (playlist in playlists) {
+            for (key in playlist.songKeys) {
+                matches[key]?.let { matched ->
+                    NeteasePlaylists.wyIdOfMatched(matched)?.let { existingIds += it }
+                }
+            }
+            for (song in playlist.onlineSongs) {
+                NeteasePlaylists.wyIdOf(appContext, song)?.let { existingIds += it }
+            }
+        }
+        val remoteIds = runCatching { NeteaseApi.myPlaylistTrackIds(appContext) }
+            .getOrElse { error ->
+                if (NeteaseSession.isExpired(error)) throw error
+                emptySet()
+            }
+        existingIds += remoteIds
+        return existingIds
+    }
 
     /** 批量取歌曲详情：心动模式里只有 id 的条目靠它补元数据 */
     internal fun songDetails(ids: List<Long>, cookie: String): Map<Long, JSONObject> {
@@ -111,20 +191,20 @@ object NeteaseHeartbeat {
         return map
     }
 
-    /** 账号 id：登录态下用 nuser 接口拿 */
-    internal fun accountId(cookie: String): Long {
+    /** 账号 id：登录态下用 nuser 接口拿；检测到登录失效时顺带清理本地登录态 */
+    internal fun accountId(cookie: String, context: Context? = null): Long {
         val json = postWeapi("/weapi/nuser/account/get", JSONObject(), cookie)
         val code = json.optInt("code", 0)
         if (code == 301 || code == -462) {
-            NeteaseAccountStore.markExpired()
-            throw IOException("网易云登录状态已失效，请重新登录")
+            context?.let { NeteaseSession.expire(it) }
+            throw IOException(NeteaseSession.EXPIRED_MESSAGE)
         }
         json.optJSONObject("account")?.optLong("id", 0L)?.takeIf { it > 0 }?.let { return it }
         json.optJSONObject("profile")?.optLong("userId", 0L)?.takeIf { it > 0 }?.let { return it }
         // 接口正常返回 200 但 account / profile 均为 null：Cookie 里的登录态已过期
         if (json.optJSONObject("account") == null && json.optJSONObject("profile") == null) {
-            NeteaseAccountStore.markExpired()
-            throw IOException("网易云登录状态已失效，请重新登录")
+            context?.let { NeteaseSession.expire(it) }
+            throw IOException(NeteaseSession.EXPIRED_MESSAGE)
         }
         throw IOException("读取网易云账号信息失败")
     }

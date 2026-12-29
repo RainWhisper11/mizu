@@ -42,7 +42,10 @@ class SortSettings(context: Context) {
     private val prefs = context.getSharedPreferences("library_sort", Context.MODE_PRIVATE)
 
     var mode by mutableStateOf(
-        SortMode.entries.getOrElse(prefs.getInt(KEY_MODE, 0)) { SortMode.TitleAsc }
+        // 默认按加入时间晚 → 早排序
+        SortMode.entries.getOrElse(prefs.getInt(KEY_MODE, SortMode.AddedDesc.ordinal)) {
+            SortMode.AddedDesc
+        }
     )
         private set
 

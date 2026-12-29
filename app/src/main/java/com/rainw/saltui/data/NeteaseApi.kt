@@ -6,6 +6,8 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -46,12 +48,12 @@ object NeteaseApi {
     }
 
     /** 统一处理 code：200 正常，301 / -462 是登录失效，502 是操作太频繁 */
-    private fun checkCode(json: JSONObject, what: String) {
+    private fun checkCode(json: JSONObject, what: String, context: Context) {
         when (val code = json.optInt("code", 0)) {
             200 -> Unit
             301, -462 -> {
-                NeteaseAccountStore.markExpired()
-                throw IOException("网易云登录状态已失效，请重新登录")
+                NeteaseSession.expire(context)
+                throw IOException(NeteaseSession.EXPIRED_MESSAGE)
             }
             502 -> throw IOException("操作太频繁，稍后再试")
             else -> throw IOException("${what}失败（code=$code）")
@@ -61,7 +63,7 @@ object NeteaseApi {
     /** 当前账号的歌单列表（含「我喜欢的音乐」） */
     suspend fun myPlaylists(context: Context): List<NeteaseSheet> = withContext(Dispatchers.IO) {
         val cookie = cookie(context)
-        val uid = NeteaseHeartbeat.accountId(cookie)
+        val uid = NeteaseHeartbeat.accountId(cookie, context)
         val json = NeteaseHeartbeat.getApi(
             "/api/user/playlist?uid=$uid&limit=1000&offset=0",
             cookie
@@ -93,6 +95,11 @@ object NeteaseApi {
             }.getOrElse {
                 NeteaseHeartbeat.getApi("/api/playlist/detail?id=$sheetId", cookie)
             }
+            val code = json.optInt("code", 0)
+            if (code == 301 || code == -462) {
+                NeteaseSession.expire(context)
+                throw IOException(NeteaseSession.EXPIRED_MESSAGE)
+            }
             val playlist = json.optJSONObject("playlist") ?: throw IOException("读取歌单失败")
             val tracks = playlist.optJSONArray("tracks") ?: JSONArray()
             buildList {
@@ -104,6 +111,65 @@ object NeteaseApi {
             }
         }
 
+    /** 单个网易云歌单里所有歌曲的 id（用 trackIds 避免拉整首歌曲详情） */
+    suspend fun playlistTrackIds(context: Context, sheetId: Long): Set<Long> =
+        withContext(Dispatchers.IO) {
+            val cookie = cookie(context)
+            val json = runCatching {
+                NeteaseHeartbeat.getApi("/api/v6/playlist/detail?id=$sheetId&n=1000&s=0", cookie)
+            }.getOrElse {
+                NeteaseHeartbeat.getApi("/api/playlist/detail?id=$sheetId", cookie)
+            }
+            val code = json.optInt("code", 0)
+            if (code == 301 || code == -462) {
+                NeteaseSession.expire(context)
+                throw IOException(NeteaseSession.EXPIRED_MESSAGE)
+            }
+            val playlist = json.optJSONObject("playlist") ?: return@withContext emptySet()
+            val ids = HashSet<Long>()
+            val trackIds = playlist.optJSONArray("trackIds")
+            if (trackIds != null) {
+                for (i in 0 until trackIds.length()) {
+                    val id = trackIds.optJSONObject(i)?.optLong("id", 0L) ?: 0L
+                    if (id > 0L) ids += id
+                }
+            }
+            if (ids.isEmpty()) {
+                val tracks = playlist.optJSONArray("tracks")
+                if (tracks != null) {
+                    for (i in 0 until tracks.length()) {
+                        val id = tracks.optJSONObject(i)?.optLong("id", 0L) ?: 0L
+                        if (id > 0L) ids += id
+                    }
+                }
+            }
+            ids
+        }
+
+    /** 当前登录账号全部网易云歌单里的歌曲 id，用于心动模式去重 */
+    suspend fun myPlaylistTrackIds(context: Context): Set<Long> {
+        val appContext = context.applicationContext
+        val sheets = myPlaylists(appContext).filter { it.trackCount > 0 }
+        if (sheets.isEmpty()) return emptySet()
+        return coroutineScope {
+            val tasks = sheets.map { sheet ->
+                async {
+                    runCatching { playlistTrackIds(appContext, sheet.id) }
+                }
+            }
+            val ids = HashSet<Long>()
+            for (task in tasks) {
+                val result = task.await()
+                result
+                    .onSuccess { ids += it }
+                    .onFailure { error ->
+                        if (NeteaseSession.isExpired(error)) throw error
+                    }
+            }
+            ids
+        }
+    }
+
     /** 新建歌单，返回新歌单 id */
     suspend fun createPlaylist(context: Context, name: String): Long =
         withContext(Dispatchers.IO) {
@@ -112,7 +178,7 @@ object NeteaseApi {
                 JSONObject().put("name", name),
                 cookie(context)
             )
-            checkCode(json, "新建歌单")
+            checkCode(json, "新建歌单", context)
             json.optLong("id", 0L).takeIf { it > 0L } ?: throw IOException("新建歌单失败")
         }
 
@@ -129,7 +195,7 @@ object NeteaseApi {
                     .put("imme", "true"),
                 cookie(context)
             )
-            checkCode(json, "添加歌曲")
+            checkCode(json, "添加歌曲", context)
         }
     }
 
@@ -145,7 +211,7 @@ object NeteaseApi {
                     .put("trackIds", JSONArray(songIds).toString()),
                 cookie(context)
             )
-            checkCode(json, "移除歌曲")
+            checkCode(json, "移除歌曲", context)
         }
     }
 
@@ -159,7 +225,7 @@ object NeteaseApi {
                     .put("name", name),
                 cookie(context)
             )
-            checkCode(json, "重命名歌单")
+            checkCode(json, "重命名歌单", context)
         }
     }
 
@@ -190,7 +256,7 @@ object NeteaseApi {
                 params,
                 cookie
             )
-            checkCode(json, if (isReply) "回复评论" else "发布评论")
+            checkCode(json, if (isReply) "回复评论" else "发布评论", context)
             buildPostedComment(json, text, cookie)
         }
     }
@@ -247,7 +313,7 @@ object NeteaseApi {
                 JSONObject().put("ids", "[$sheetId]"),
                 cookie(context)
             )
-            checkCode(json, "删除歌单")
+            checkCode(json, "删除歌单", context)
         }
     }
 }

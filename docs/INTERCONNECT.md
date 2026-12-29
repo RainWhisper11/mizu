@@ -1,0 +1,269 @@
+# 互联与网络歌曲备忘
+
+这份文档只记录代码里不直观、排查时容易重新踩坑的约定。构建、安装、发版流程见本机 `AGENTS.md`。
+
+## 代码入口
+
+- 安卓端协议实现（权威参考）：`app/src/main/java/com/rainw/saltui/data/Interconnect.kt`
+  - 远程中继与连接码：`data/RemoteEasyTier.kt`（`RemoteTunnel` / `RemoteCodec` / `RemoteConnectLink`）
+  - 播放侧接入：`data/PlayerController.kt`
+  - 页面与配对弹窗：`ui/pages/InterconnectPage.kt`（含扫码 / 二维码 `QrScannerDialog`、远程连接页）
+  - 网络歌曲绑定与匹配：`data/OnlineMatchStore.kt`、`data/OnlineMatcher.kt`、`data/OnlineShareLink.kt`
+- 桌面端独立实现（`:desktop` 模块，包名 `com.rainw.mizu.desktop`）：
+  - 协议与同步：`desktop/src/main/kotlin/com/rainw/mizu/desktop/data/Interconnect.kt`
+  - 播放器与同步回调：`data/Player.kt`、`data/AudioSource.kt`
+  - 网络歌曲/匹配/分享链接：`data/Online.kt`
+  - 互联页面：`ui/InterconnectPage.kt`、`ui/App.kt`
+  - 曲库与歌单：`data/LibraryStore.kt`、`data/PlaylistStore.kt`
+
+## 互联模式
+
+- 局域网：UDP `45874` 发现 + TCP `45873` 端口，JSON 帧与二进制分块混合传输，每 1 秒 `ping/pong`，约 8 秒无响应判定掉线。
+- 远程（仅安卓端）：EasyTier 无 TUN 中继打通虚拟网，经本地端口转发后**复用同一套 TCP 配对与播放协议**；桌面端没有 EasyTier / 连接码 / 远程共享实现，所以远程互联目前只能安卓 ↔ 安卓。
+- 配对后默认模式：
+  - 局域网：`Flow`，输出设备为主动发起方（客户端 `outputDeviceId = peerId`，服务端 `outputDeviceId = 本机`；免密配对服务端同样进 `Flow`）。
+  - 远程：两端都强制 `Together`，`outputDeviceId = 各自本机`。
+- 三种模式的职责：
+  - `Flow`：由 `outputDeviceId` 指向的一端实际发声，另一端执行 `playback_command` 并跟随 `sync_state`；后到的快照要求 `revision` 更大才应用。
+  - `Together`：两端各自本地播放，通过 `source_ready` 握手都就绪后才开始，`sync_position` 对齐进度。
+  - `Independent`：仅保持连接，不互相同步播放。
+- 协议消息：`hello`/`hello_ok`/`hello_fail`、`pair_request`/`pair_ready`/`pair_verify`/`pair_result`/`pair_cancel`、`sync_state`、`playback_command`、`sync_position`、`source_ready`、`mode_changed`、`output_changed`、`unbind`、`ping`/`pong`、`file_request`/`file_start`/`file_end`/`file_error`/`file_abort`（数据分块用 `Chunk` 帧）、`online_url_request`/`online_url_result`、`online_lyric_request`/`online_lyric_result`；整库同步另有 `sync_query`/`sync_inventory`/`sync_begin`/`sync_file_begin`/`sync_file_end`/`sync_end`/`sync_result`/`sync_abort`（桌面端发送/接收齐全，安卓端已实现发送端，接收端尚未实现，见下文）。
+- 修改共享协议字段时，安卓端与桌面端必须同步改；桌面新增字段保持缺省兼容。安卓端 `handleActiveMessage` 对不认识的类型直接忽略；本轮已接入 `sync_inventory`/`sync_result`/`sync_abort` 供发送端等待，但还没有 `sync_query`/`sync_begin`/`sync_file_*`/`sync_end` 接收处理，因此安卓 ↔ 安卓整库同步暂不可用。
+
+## 帧格式与端口
+
+- 固定端口：TCP `45873`（配对与长连接，服务端绑定 `0.0.0.0`）、UDP `45874`（局域网发现）、远程连接方本地转发 `127.0.0.1:45973`（`REMOTE_FORWARD_PORT`）。
+- `Connection` 帧格式（两端一致，`Connection` 类）：首字节类型 `1` = JSON、`2` = 分块；紧接 4 字节大端长度（JSON 上限 32MB，长 4 字节的 Chunk 载荷 = `transferId: Int` + 数据）。写 socket 用 `writeLock` 串行化；`closed` 后不再写。
+- 桌面端 `readActiveLoop` 收到 `Chunk` 时，若 `incomingTransfers` 含该 `transferId` 走文件传输，否则按桌面旧版整库同步分块处理（`handleSyncChunk`）。
+- 配对前 socket 超时 15 秒；等待验证码时服务端 `soTimeout = 120_000`，验证成功或 `pair_result ok` 后置 `0`。
+- 超时参数：连接超时 3~5 秒、`hello` 读超时 5 秒、`ping` 间隔 1 秒、8 秒无 `pong` 判定掉线、`pair_request` 无响应 15 秒。
+
+## 局域网发现与配对流程
+
+- 发现：
+  - 只有停在互联页才 `setDiscoverable(true)`：安卓此时才启动 UDP 应答（`startResponder`），并且 `boundPeer != null` 时不回应；桌面在 `discoverable` 为 true 时 `ensureServer()` + `startResponder()`。
+  - 搜索 `startSearching`：每 1.5 秒向 `255.255.255.255` 和各网卡广播地址发 `{"type":"discover","deviceId":...}`；对方回 `{"type":"offer","deviceId":...,"name":...,"port":45873}`。结果按名称排序，10 秒没再收到同设备 `offer` 判定过期移除。
+  - 安卓作为服务端初始化时就 `startServer()` 常驻监听 45873；桌面只在未绑定或作为服务端（`boundPeer?.isClient == false`）时 `ensureServer()`，客户端不占端口。
+- 配对（发起方 `requestPair`，服务端 `handlePairAsServer`）：
+  1. 发起方生成随机 `secret = UUID.randomUUID()`，TCP 连上后发 `pair_request {deviceId, name, port: 45873, secret}`。
+  2. 服务端若 `(!discoverable && !remoteHosting)` 或已绑定，回 `pair_result {ok:false, error:"declined"}` 并断开；`deviceId`/`secret` 为空直接断。
+  3. 服务端生成 6 位验证码（`CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"`，无 `I/O/0/1`），回 `pair_ready`，界面弹 `IncomingPair(initiatorName, code)`；进入读循环最多 120 秒。
+  4. 发起方收到 `pair_ready` 后界面可输入；`submitPairCode` 校验 6 位并转大写发 `pair_verify {code}`；验证码错服务端回 `pair_result {ok:false, error:"wrong_code"}` 但**保持连接可重输**；发起方界面显示「验证码不正确，请重新输入」。
+  5. 验证码正确：服务端记录 `boundPeer(deviceId=请求方, name, host=socket 对端 IP, port=请求方声明的 45873, isClient=false, secret)`，回 `pair_result {ok:true, deviceId, name}`，`attachSession(clientSide=false)`；发起方收到 `ok` 后记录 `boundPeer(deviceId=服务端回传, host=socket 对端 IP, port=已发现端口, isClient=true, secret=自己生成的 secret)`，`attachSession(clientSide=true)`。
+  6. 取消：发起方 `cancelOutgoingPair` 发 `pair_cancel` 并断开；服务端 `cancelIncomingPair` 或循环退出时回 `pair_result {ok:false, error:"cancelled"}` 并清理 `incomingPair`、`trustIncomingPair`。
+- 已绑定后的重连：客户端 `startReconnectLoop` → `tryConnect` 发 `hello {deviceId, secret}`；服务端 `handleHello` 校验 `boundPeer` 存在、`peer.isClient == false`、`senderId == peer.deviceId`、`secret == peer.secret`，失败回 `hello_fail` 并断开，成功回 `hello_ok` 后 `attachSession(clientSide=false)`。
+- 已知行为：**连接意外断开与对方主动解绑行为一致**——安卓 `onConnectionLost`、桌面 `readActiveLoop` 的 `finally` 都会调用 `resetBoundState` / `resetBoundStateSync(null)` 直接解除绑定并提示「连接已断开」。因此 `startReconnectLoop` 主要服务于「App/桌面重启后恢复客户端绑定」；已经建立过的会话一旦掉线会被解除，不会原地无限重连（远程中继也会一并停掉）。
+
+## 远程互联（EasyTier 中继，仅安卓端）
+
+- 依赖：`com.easytier.jni.EasyTierJNI`，只启动 `no_tun = true` 的无 TUN 实例，靠端口转发承载原有 TCP 协议；桌面端无对应实现。
+- 默认公共中继节点（`DEFAULT_REMOTE_RELAY_NODES`，写死 IP 避免手机代理 DNS 干扰，均支持中转）：
+  - `tcp://101.251.179.30:11010`（厦门电信）
+  - `tcp://121.41.118.2:11010`（杭州阿里云 / 限速中转）
+  - `tcp://183.230.36.171:11010`（重庆移动跨网专线）
+  - 旧版域名节点 `LEGACY_DEFAULT_REMOTE_RELAY_NODES` 读回时会迁移成上面的新 IP 列表；用户可在远程页「中继节点」里修改（每行一个，按 `^(tcp|udp|ws|wss|quic|wg|faketcp)://\S+$` 校验，存 SharedPreferences `remote_relay_nodes`）。
+- 连接码 `RemoteCodec`：`MZ1:` + URL 安全 Base64（无填充）的 JSON `{v:1, n:网络名, s:网络密钥, h:主机虚拟 IP, p:服务端口, r:[中继节点...]}`。解码限制：原文长度 ≤ 8192，`v` 必须为 1，`n`/`s` 非空，`h` 必须是合法 IPv4，`p` 在 1..65535，`r` 过滤非法项后为空则回退默认节点。连接码含入网密钥，UI 提示只发给信任的人。
+- 二维码 / 深链：`RemoteConnectLink` 生成 `mizu://remote/connect?code=<MZ1:...>`；`extractCode` 同时接受原始 `MZ1:` 连接码和该深链；扫码结果或深链只**填充输入框**（`prefillRemoteCode` / `pendingCode`）不自动连接，成功提示「已填入连接码」。
+- `RemoteTunnel.start(profile, isHost)`（互斥锁串行）：
+  - 生成 `instance_name = "mizu_remote_<8位>"`；主机虚拟 IP `10.144.144.1`、连接方 `10.144.144.2`（均 `/24`）。
+  - TOML 关键项：`no_tun = true`、`dhcp = false`、`network_identity.network_name/secret`、每个节点一个 `[[peer]] uri`；连接方额外加 `[[port_forward]] bind_addr="127.0.0.1:45973" dst_addr="<h>:<p>" proto="tcp"`；flags 含 `default_protocol="tcp"`、`enable_encryption=true`、`enable_ipv6=false`、`latency_first=true`、`mtu=1380` 等。
+  - 就绪等待 `awaitReady`：每 300ms 查 `collectNetworkInfos(1)`；总 20 秒内必须 `running`，主机拿到虚拟 IP 即成功；连接方还要等到 `peer_route_pairs` 非空，最多再等 30 秒，超时报「无法连接到对方设备…」/「未连接上对方设备…」。
+- 主机共享 `startRemoteHosting`：随机 `networkName`(12 位 hex) + `networkSecret`(24 位 hex)，`hostVirtualIp=10.144.144.1`、`serverPort=45873`；启动成功后用实际虚拟 IP 写回 profile，`remoteHosting=true`、`remoteHostCode=RemoteCodec.encode(profile)`；服务端 socket 始终监听 45873。`stopRemoteHosting` 清连接码并停隧道（未绑定时清 profile）。
+- 连接方加入 `connectRemote(rawCode)`：解码后启动隧道（客户端），等 `awaitReady` 通过后再 `delay(1200)` 让路由稳定，随后 `requestPair(DiscoveredDevice(deviceId="remote:<网络名>", name="远程设备", host="127.0.0.1", port=45973), remote=true)`；失败会写入 `remoteError` 并弹 Toast，`cancelPendingRemoteConnect` 可在离开页面时取消未完成尝试。
+- 远程配对**免验证码**：主机 `handlePairAsServer` 判断 `remoteHosting && socket.inetAddress.isLoopbackAddress`（经本地端口转发进来）即直接回 `pair_result ok` 并建会话；客户端收到 `ok` 后置 `boundRemote=true`、持久化远程 profile（`peer_remote` 等字段）、`mode=Together`、`outputDeviceId=本机`、`isClient=true`，同时清 `remoteHosting/remoteHostCode`。
+- 远程绑定持久化与重启恢复：`persistRemoteBinding` 保存网络名/密钥/主机 IP/端口/节点列表；下次启动 `loadBinding` 读回 `boundRemote=true`，`startRestoredRemoteTunnel()` 按 `isHost = !peer.isClient` 重启隧道；客户端如果 `peer.isClient` 还会由 `startReconnectLoop` 重连 `boundPeer.host:port`——远程客户端保存的 host 是 `127.0.0.1`、port 是 `45973`（本地转发），主机端保存的是请求方声明的 `45873`（经隧道访问）。
+- 远程模式限制（协议里没有额外标记，靠 `boundRemote`）：
+  - `isRemoteSyncMode() = boundRemote && mode != Independent`：同步快照/指令时本地歌曲必须已在 `OnlineMatchStore` 绑定网络链接，否则被剔除或拦截；未绑定弹窗固定文案「远程连接不支持同步本地歌曲。可在菜单中给它绑定网络链接来同步」。
+  - 远程禁止文件传输：`resolveRemoteSong` 直接返回 null、`schedulePrefetch` 直接 return、`serveFile` 直接回 `file_error`（避免经公益中继传本地音频）。
+  - 因此远程会话实质是「只同步在线歌曲的一起听」；两端都 `Together`，进度由 `deviceId` 较小的一端当 leader。
+
+## 播放同步时序与字段
+
+- 状态与持久化：`boundPeer`、`mode`、`outputDeviceId`、`linkState`；`linkLatencyMs` 为最近一次 `ping/pong` RTT（安卓用 `SystemClock.elapsedRealtime()`，桌面用 `System.currentTimeMillis()`；`seq` 与 `t` 都对上才计算，限 0..9999ms）。`chooseMode` / `setOutputDevice` 持久化后发消息；`mode != Flow` 时强制 `outputDeviceId=本机`；从别的模式切到 `Flow` 也会把 `outputDeviceId` 重置为本机。
+- 初始快照：`attachSession` 时重置 `lastRemoteRevision = -1`、清 `localReadyKey/peerReadyKey`、`protectedKey = player.current?.key`；谁发初始 `sync_state` 的判定 `send`：
+  - `Independent` 不发；
+  - `Flow` 当 `outputDeviceId == 本机` 发；
+  - `Together` 只有 `clientSide`（发起配对的一方）发。
+- `sync_state` 字段：`type/current/queue/isPlaying/positionMs/playMode/revision`。每次发送前 `revision = ++outgoingRevision`；接收端 `snapshot.revision <= lastRemoteRevision` 直接忽略。
+- 发送时机：`player.stateChangeListener` 只在本机状态变化时触发（播放/暂停/切歌/seek/模式或队列变化等），**播放过程中不会周期性重发完整 `sync_state`**；连续进度靠 `sync_position`。
+- 歌曲编码 `encodeSong`：公共字段 `key/title/artist/album/durationMs`；在线 `kind="online"` + `onlineId/artworkUrl/remoteJson`；本地 `kind="local"` + `ownerId/formatInfo/addedAtMs`。本地 `key` 统一带所属设备前缀 `local:<ownerId>:<本机 key>`（自己的新歌补前缀，对端歌曲原样带回）。`decodeSong`：`owner == 自己` 去掉前缀还原本机 key（安卓 `file://`/`content://` 还原成 uri，`ms:<id>` 还原 id；桌面还原成 filePath），`owner` 为对端则保留 `local:<owner>:...` 并设 `ownerId`、id 取负；在线歌 `id` 用 `-onlineId.hashCode()`。在线歌的 `title/artist/album/durationMs/artworkUrl` 顶层字段为空时，两端 `decodeSong` 都会解析 `remoteJson` 的 `title/name`、`artist/singer`、`album/albumName`、`duration`（秒）与 `artwork/artworkUrl/picUrl` 兜底。
+- `playback_command` 字段：`action/from/to/positionMs`，可选 `song`、`songs`（同样走 `encodeSong`/`decodeSong`）。`Flow` 非输出端的本地播放操作会被 `commandInterceptor` 拦下（安卓 `ioScope.launch { sendCommand }`，桌面放 `commandQueue` + 后台循环消费）再发出去，本端不执行；输出端收到时只有 `activeSession` 是当前连接且 `mode == Flow && outputDeviceId == 本机` 才 `applyRemoteCommand`。
+- `source_ready`（`Together`）：歌曲 key 用 `syncKey`。`onLocalSourceReady` 记 `localReadyKey`/`localReadySongKey`，若 `Together` 且已连接就发 `{"type":"source_ready","key":...}`；收到对方 `source_ready` 记 `peerReadyKey`，若 `localReadyKey == key` 立即 `player.allowDeferredStart(localReadySongKey)`。
+  - `shouldDeferTogetherStart`：`!(localReadyKey == key && peerReadyKey == key)` 时拦住开播；被拦时弹窗文案由 `togetherBlockedMessage` 区分「当前设备未完成加载…」「<对方名>未完成加载…」「当前设备/对方设备未完成加载…」。
+  - `allowDeferredStart(key)` 的前置条件：桌面要求 `deferredStartKey == key && engine == null`，安卓要求 `deferredStartKey == key && prepared && !isPlaying`；`deferredStartKey` 在 `onSourcePrepared` / `onPrepared` 被 gate 拦下时写入，值为歌曲原始 `song.key`（不是 `syncKey`）。
+  - 一起听就绪修复（两端相同）：`trackCurrentKey` 只更新 `trackedCurrentKey`，**不再清空** `localReadyKey/localReadySongKey/peerReadyKey`（就绪 key 自带歌曲身份，旧 key 不会匹配新歌）。
+  - `source_ready` 与 `mode_changed` 顺序修复：`chooseMode` 在 `mode_changed` 发送成功后才于主线程调用 `player.notifySourceReadyAgain()`；桌面/安卓 `notifySourceReadyAgain()` 仅在当前有歌且 `player != null && prepared` 时重新触发 `sourceReadyListener`。接收端收到 `mode_changed` 切到 `Together` 后会调用 `notifySourceReadyAgain()` 补发 `source_ready`；原 `sendSourceReadyIfReady` 已删除。
+- `sync_position`：安卓 `startPositionTicker` / 桌面 `startPositionTicker` 每 1500ms 执行；只在 `Connected` 且非 `Independent` 时由 **leader** 发送，字段 `key/positionMs`，且只在正在播放时发。leader 规则（`startPositionTicker` 与 `autoAdvanceAllowed` 相同）：
+  - `Flow`：`outputDeviceId == 本机`；
+  - `Together`：`deviceId < peer.deviceId`（字符串字典序小的那端）。
+  - 位置来源：桌面 `currentSnapshot()` 取 `positionMs`（`PlaybackEngine.onPosition` 持续回调更新，`positionMs` 是 Compose state 驱动 UI）；安卓 `currentSnapshot()` 在 `player != null && prepared && isPlaying` 时读 `MediaPlayer.currentPosition`，否则用 `positionMs` 状态（由 `PlayerController.syncPosition()` 每秒轮询更新）。
+  - 接收端：只有当前歌 `syncKey(current) == key` 才处理；桌面 `applyRemotePosition(current.key, pos)` 要求 `isPlaying` 且 `abs(positionMs - target) > 800ms` 才更新 `positionMs` 并 `engine?.seekTo(target)`；安卓要求 `current?.key == songKey && isPlaying`，读取当前播放器位置后偏差 `>800ms` 才 `seekTo` 并更新 `positionMs/lyricPositionMs`。偏差小则不校正，接收端靠自己的播放器继续推进进度。
+  - 安卓位置轮询修复：`startPositionTicker()` 开头先 `positionTickerJob?.cancel()` 再启动；除 `init` 外，`attachSession` 也会重新调用 `startPositionTicker()`，经历解绑/掉线/重连后仍能继续发送 `sync_position`。桌面同样在 `attachSession` 调用并在函数开头取消旧 job。
+  - 局域网本地歌曲过滤修复：桌面已去掉 `syncActive()` 过滤，`mapSongForRemoteQueue`/`resolvePlayableSongForRemote` 直接返回 `song`，`encodeSnapshot`/`encodeCommand` 不再剔除或映射本地歌曲；Flow/Together 下 Windows 本地歌能进入快照/指令，安卓端可正常收到当前歌、播放状态与进度并触发 `file_request`。
+- `applyRemoteSnapshot`（同歌/切歌规则）：`applyingRemote = true` 期间不触发本机回发；`remoteCurrent == null` 清空/停播；切歌时重置队列并 `start(..., autoPlay = snap.isPlaying, startAtMs = snap.positionMs)`。同一首歌时保留本机当前 `Song` 对象（可能已解析本地文件或网络缓存）：
+  - 桌面：`isPlaying` 且仍在播时偏差 `>1200ms` 才 `seekInternal`；暂停状态恢复时偏差 `>300ms` 先 seek 再 resume；若源还在加载则记 `positionMs + pendingAutoPlay`；若 `loadingOnline` 则先记目标进度与播放意图。
+  - 安卓：`isPlaying` 且本机在播时偏差 `>1200ms` 才 `seekInternal`；本机未播则有 `player` 时偏差 `>300ms` 先 seek 再 `resume()`，无 `player` 时置 `pendingResume`；正在 `loadingOnline` 时记 `pendingAutoPlay`；`snap.isPlaying=false` 时清 `deferredStartKey` 并暂停。安卓把进度同步到 `lyricPositionMs`。
+- 自动切下一首：非 leader 返回 false（`autoAdvanceAllowed`），由 leader 推进后靠 `sync_state` 带过去；非 leader 播完只把 `isPlaying` 置 false、不触发 `notifyChanged`，避免反向覆盖 leader 状态。
+- 静音播放：`Flow` 且 `outputDeviceId != 本机` 时 `updateOutputSilent()` 调 `player.setPlaybackSilent(true)`；只有本机输出时有声；解绑/重置时恢复 false。安卓的静音恢复需注意 `PlayerController` 内部状态，勿只改 `outputDeviceId` 不调 `updateOutputSilent`。
+- `mode_changed {mode, outputDeviceId, snapshot?}` / `output_changed {outputDeviceId, snapshot}`：切换端会把当前快照加新 `revision` 一起发；接收端更新模式/输出设备、清一起听就绪键（非 `Together` 清全部，`Together` 清 `peerReadyKey`）、`persistConfig`/`persistMode`、`updateOutputSilent`，再按 `revision > lastRemoteRevision` 应用 snapshot 并 `schedulePrefetch`；若切到 `Together`，接收端处理完会调用 `player.notifySourceReadyAgain()` 补发 `source_ready`。`chooseMode` 本地切到 `Together` 时清 `peerReadyKey`，并在 `mode_changed` 发送成功后于主线程调用 `player.notifySourceReadyAgain()`（两端一致）。`attachSession` 重连时在 `Together` 下会重新握手（`notifySourceReadyAgain`）。
+- `unbind`：发起方先本地 `resetBoundState` 再发 `unbind`、延迟 80ms 关连接；接收方收到后重置并提示「对方已解除绑定」。
+- `hello` / 重连逻辑见上一节；桌面和安卓的 `readActiveLoop`/`handleActiveMessage` 都把单条消息异常包起来只忽略该条，避免一条坏消息断开整条连接。
+
+## 本地文件传输与缓存
+
+- 触发：对端本地歌曲（`onlineId == null && ownerId != null`）在 `resolveRemoteSong(song)` 时本地缓存没有就 `ensureCached`；`schedulePrefetch(snap)` 在每次 `sync_state` 应用后预取队列中当前歌之后的 3 首（`upcomingRemoteSongs`，跳过在线歌、自己本地歌和当前歌，去重）。
+- 流程字段：
+  - 请求方 `file_request {key}`；服务端 `serveFile`（`fileServeMutex` 串行）找不到文件回 `file_error {key}`，找到先发 `file_start {transferId, key, size, ext}`，然后循环 `Chunk` 帧（`transferId` + 数据，64KB/块），结束发 `file_end {transferId}`；发送前检查 `abortedServeKeys`（收到 `file_abort {key}` 会中途停止）。
+  - 接收方 `handleFileStart` 要求 `pendingFiles` 里存在该 key 且 `size <= 1GB`，否则回 `file_abort {key}` 并失败；临时文件 `interconnect_cache/<SHA-256(key)>.part`；`handleFileEnd` 校验 `received > 0` 且临时文件长度 == 已收字节数后重命名为 `<SHA-256(key)><ext>` 并写入索引。
+  - 单次等待上限 180 秒（`withTimeoutOrNull(180_000L)`）；失败会 `completePending(key,false)`。
+- 缓存策略（两端基本一致）：目录 `interconnect_cache/`，索引 `index.json {entries:[{key,file,size,lastAccess}]}`；上限 `MAX_CACHE_COUNT = 20` 个文件、`MAX_CACHE_BYTES = 1GB`；超限时按 `lastAccess` 升序淘汰，跳过 `protectedKey`（当前播放歌），被淘汰文件直接删；解绑/重置或断连时 `clearCache()` 删掉全部缓存和 `.part`。每次命中都会 `touchCache` 更新 `lastAccess` 并落盘索引。
+- 扩展名：安卓 `serveFile` 优先用 uri 路径后缀，其次按 `contentResolver.getType` 映射常见音频 MIME（mp3/flac/m4a/aac/ogg/opus/wav/wma/ape/dsf），再不行从 key 的 `file://` 取，最后 `.audio`；接收端 `sanitizeExtension` 只保留 1~5 位字母数字，没有则按 `key`/`song` 推断。桌面从文件名取，默认 `.audio`。
+- 安卓本地 key 解析 `keyToLocalUri`：`local:<自己>:...` 去前缀；支持 `file://`、`content://` 和 `ms:<MediaStore id>`（拼 `MediaStore.Audio.Media.EXTERNAL_CONTENT_URI`），其他 `local:`/`online:` 前缀返回 null；桌面 `keyToLocalFile` 仅接受去前缀后不含 `local:`/`online:` 前缀的本机路径，文件不存在返回 null。
+- 局域网 Windows ↔ 安卓本地歌曲完整链路（排查“Windows 无法向安卓发送本地文件”按这个顺序看）：
+  1. Windows 播放/队列里的本机歌曲 `song.key` 是文件路径（如 `D:\Music\a.mp3`），`encodeSong` 给 key 加前缀 `local:<windowsDeviceId>:D:\Music\a.mp3`，`ownerId=<windowsDeviceId>`，并放进 `sync_state`/`playback_command`。
+  2. 安卓 `decodeSong` 发现 `owner != 自己`，保留 `keyOverride = local:<windowsDeviceId>:...`、`ownerId = <windowsDeviceId>`；歌曲条目 `uri=""`，播放时走 `PlayerController.start` 的 `song.ownerId != null` 分支 → `startRemoteLocal` → `remoteSongResolver` → `Interconnect.resolveRemoteSong`（已切 IO）。
+  3. 安卓 `ensureCached` 发 `file_request {key:"local:<windowsDeviceId>:D:\Music\a.mp3"}`；桌面 `handleActiveMessage` 收到后 `ioScope.launch { fileServeMutex.withLock { serveFile(conn, key) } }`，`keyToLocalFile` 判断前缀 `local:$deviceId:`（桌面自己的 id）一致后去掉前缀得到真实路径，存在则回 `file_start` + 分块 + `file_end`；不存在回 `file_error`。
+  4. 安卓 `handleFileStart/Chunk/FileEnd` 收完后 `cacheFile(key)` 返回本地缓存文件 `file://` 路径，`startRemoteLocal` 用 `MediaPlayer` 播放。
+  - **反向（安卓 → Windows）**：安卓本机歌曲 key 通常是 `content://...`/`file://...`/`ms:<id>`，`encodeSong` 加 `local:<androidDeviceId>:` 前缀；Windows `decodeSong` 还原为 `ownerId=<androidDeviceId>`、`keyOverride=local:<androidDeviceId>:<nativeKey>`；Windows 播放走 `startCurrent` 的 `song.ownerId != null` 分支 → `resolveRemoteSong` → `ensureCached` → `file_request`；安卓 `serveFile` 通过 `keyToLocalUri` 解析并 `contentResolver.openInputStream` 读取；桌面 `keyToLocalFile` 也可兼容 `local:<自己>:` 前缀。
+  - Windows 局域网发送本地歌曲已修复：桌面已删除 `mapSongForRemoteQueue`/`resolvePlayableSongForRemote` 的本地歌映射与 `encodeSnapshot`/`encodeCommand` 的 `remoteSync` 过滤分支，局域网下不再拦截/剔除本地歌曲。`PlayerController.startRemoteLocal` 的 resolver 仍必须在 IO 线程调用，否则主线程写 socket 抛 `NetworkOnMainThreadException` 导致 `发送 file_request 失败: null` 并断连。
+- 安卓额外：`InterconnectFileCache.resolver = { key -> cacheFile(key) }` 供封面等 UI 读取缓存文件；`handleFileEnd` 成功后 `InterconnectFileCache.notifyFileAvailable()` 递增 `version` 触发封面重读。桌面缓存文件名同样是 `SHA-256(key)`，`transferSeq` 从 `1_000_000` 起（安卓从 1 起）避免与整库同步的 `fileId` 冲突。
+- 远程绑定（`boundRemote`，仅安卓）下整条链路被禁用：不请求、不预取、不发送文件，全部按失败处理。这是有意的限制；桌面端没有 `boundRemote`，局域网会话不应套用此限制。
+- 调试：安卓 `dbg/dbgWarn` 写 `context.filesDir/interconnect_debug.log`（`InterconnectDebug`），会记录 `收到 file_request`、`serveFile 开始`、`文件接收完成`、`请求传输本地文件`、`文件传输结果`、旧 `sync_state` 被忽略、`syncStartGate` 判定等。
+
+## 线程约定（重点）
+
+- 安卓 `PlayerController.scope` 是 `Dispatchers.Main.immediate`。**任何 socket 写入都不能在主线程执行**：会抛 `NetworkOnMainThreadException`（`message == null`），被 `runCatching` 吞掉后表现为 `发送 file_request 失败: null`，随后 `handleConnWriteFailure` 直接断开连接。
+  - `PlayerController.startRemoteLocal` 的 `resolver(song)` 已用 `withContext(Dispatchers.IO)` 包裹。
+  - `Interconnect.resolveRemoteSong` 内部也切到 `Dispatchers.IO`，预取原本就在 `ioScope`。
+  - 后续新增从 UI/播放回调取远程文件的入口，必须同样切 IO。
+- 安卓 `bindPlayer` 里 `commandInterceptor` 收到指令时，安卓是通过 `ioScope.launch { sendCommand(conn, cmd) }` 异步发（桌面用 `commandQueue` + 后台循环消费）；所有状态修改走 `onMain` / `withContext(Dispatchers.Main.immediate)`，`PlayerController` 操作不要放到 IO 线程。
+- 安卓 `startPingLoop` 的 `t` 用 `SystemClock.elapsedRealtime()`（单调时钟），桌面用 `System.currentTimeMillis()`；两端各自只校验自己发的 `seq/t` 回包，不跨端比较时钟。
+- 桌面端：会话读取循环在 `ioScope`，所有 Compose 状态修改通过 `withContext(Dispatchers.Main.immediate)` 或 `onMain` 回到主线程；`Connection` 写入有互斥锁与 `closed` 检查；`readActiveLoop` 对单条消息异常逐条捕获，避免一条坏消息断掉整条连接。
+
+## 网络歌曲绑定与远程播放
+
+- 绑定关系存在 `online_matches.json`（安卓 SharedPreferences `online_matches`）。新格式是数组：
+  `[{ "key": "本地歌曲key", "online": { "id": "...", "title": "...", "source": "wy", "raw": "{...}" } }]`。
+  桌面端仍兼容旧版扁平对象格式，下次写入会转成数组。
+- 安卓 `OnlineMatcher.matchAll` 并发 6、成功自动写入；`matchOne` 优先 `wy`，再遍历 `wy/tx/kw/kg`。桌面端自动匹配只走网易云搜索。
+- `OnlineShareLink` 支持 `wy`（163cn.tv / music.163.com）、`tx`（y.qq.com）、`kw`（kuwo.cn）、`kg`（kugou.com）分享链接，短链最多跟 5 次 302。
+- 歌曲 key 与拦截范围（重要，两端不同）：
+  - 歌曲 key：在线为 `online:<onlineId>`，本地为文件路径（安卓为 `content://`/`file://`/`ms:<id>` 或 `keyOverride`），跨设备本地 key 为 `local:<ownerId>:<nativeKey>`。`Song` 的 `remoteJson`、`ownerId`、`keyOverride` 会随缓存读写（安卓还带 `uri`）。`syncKey(song)`：在线歌用 `song.key`，本地歌补 `local:<ownerId 或 自己>:<song.key>` 前缀，供 `source_ready`、`sync_position`、传输缓存 key 使用，不要混用 `song.key`。
+  - 安卓：只有远程中继才限制本地歌曲，判定 `isRemoteSyncMode() = boundRemote && mode != Independent`。生效时 `mapSongForRemoteQueue`/`resolvePlayableSongForRemote`：在线歌曲原样；带 `ownerId` 的对方本地歌曲剔除/拦截；本地歌曲查询 `OnlineMatchStore`，有绑定转在线歌曲，没有绑定阻断播放并弹固定文案「远程连接不支持同步本地歌曲。可在菜单中给它绑定网络链接来同步」。`encodeSnapshot`/`encodeCommand` 同样走映射。**局域网（boundRemote=false）不拦截，本地歌曲走文件传输。**
+  - 桌面：当前没有远程中继/EasyTier，只有局域网连接，行为与安卓局域网一致，**不拦截任何本地歌曲**；`mapSongForRemoteQueue`/`resolvePlayableSongForRemote` 直接返回原歌曲，`encodeSnapshot`/`encodeCommand` 不剔除本地歌曲。
+  - 远程中继桌面完全未实现（无连接码、无 EasyTier、无 `boundRemote`）；不要把安卓的远程分支直接照搬到桌面。
+  - 网络歌曲绑定入口：安卓多选栏是 `onBindOnline`/`bindOnlineEnabled`（文案「绑定网络歌曲」，仅选中项含本地歌曲时可点）；桌面多选栏 `SelectionBar` 已补「匹配网络歌曲」（`onMatchOnline`/`matchOnlineEnabled`，图标 `Glyph.Link`），`LibraryPage`/`PlaylistDetailPage`/`HistoryPage` 三页都已接入 `App.kt` 的 `startAutoMatch`，仅选中项含本地歌曲时可点，点击后退出多选；单曲菜单两端都有「匹配网络歌曲」。绑定数据由自动匹配和手动分享链接写入 `OnlineMatchStore`。
+
+## 手机 → 电脑流转歌曲（三类：已绑定本地 / 未绑定本地 / 纯网络）
+
+局域网 `Flow`（手机为控制端、电脑为输出端）时，手机通过 `sync_state` / `playback_command` 把歌曲发到电脑。三类歌曲的完整链路如下，排查时按类型对号入座。
+
+### 1. 歌曲分类与发送
+
+- **已绑定网络链接的本地歌曲**：安卓 `Song.onlineId == null`，绑定关系只在 `OnlineMatchStore`（`online_matches`）里。局域网 `isRemoteSyncMode() == false`，`mapSongForRemoteQueue` / `resolvePlayableSongForRemote` 直接返回原本地歌曲，`encodeSong` 发 `kind="local"` + `ownerId=<安卓 deviceId>`，和未绑定本地歌曲走同一套文件传输；只有远程中继（`boundRemote=true`）才会映射成在线歌曲。桌面端没有远程中继，不要套用远程映射。
+- **未绑定网络链接的本地歌曲**：同样发 `kind="local"`，并带上 `title/artist/album/durationMs/formatInfo/addedAtMs`（来自安卓媒体库）；电脑收到后通过 `file_request` 拉取音频文件。
+- **纯网络歌曲（本地无文件）**：安卓 `Song.onlineId` 非空（如 `wy|123`、`kw|456`），`encodeSong` 发 `kind="online"` + `onlineId/artworkUrl/remoteJson`；电脑没有 JS 插件，不能直接解析非网易云地址，需要向手机请求播放地址。
+
+### 2. 本地歌曲：文件传输后的元数据 / 封面 / 歌词
+
+1. 电脑 `decodeSong` 对 `owner != 自己` 的本地歌曲生成 `filePath=""`、`ownerId=<安卓 deviceId>`、`keyOverride="local:<安卓deviceId>:<原生key>"`；`song.key` 始终返回 `keyOverride`，后续即便改写 `filePath` 也不会改变歌曲身份。
+2. `DesktopPlayer.startCurrent` 命中 `song.ownerId != null` → `remoteSongResolver`（`Interconnect.resolveRemoteSong`）→ 缓存未命中走 `file_request` / `ensureCached` 接收文件；缓存目录 `interconnect_cache/`，文件名 `<SHA-256(key)>.<ext>`，key 是带设备前缀的 `local:...`。
+3. 收到文件后在 `onSourcePrepared(song, audioFile, token, tag)` 把实际缓存文件回写到 `current`：
+   - `current = song.copy(filePath = audioFile.absolutePath, ...)`，同时保留 `keyOverride` / `ownerId`；标签在 IO 线程通过 `TagReader.read(audioFile)` 读取，标题/歌手为「未知曲目 / 未知艺术家」或为空时用标签补全，专辑、时长、格式信息也做补齐。
+   - **旧 bug 根因**：`startEngine` 只把 `song.copy(filePath=audioFile)` 传给 `PlaybackEngine`，但 `player.current` 仍是 `filePath=""` 的原始远端歌曲；结果能出声，但 `AlbumArt` 读 `TagReader.read(File(""))` 拿不到内嵌封面/标签，`LyricsLoader` 读不到同目录 `.lrc` 与内嵌歌词，表现为“能放但没有任何元数据”。现在 `current` 带真实缓存路径。
+4. 封面：`rememberAlbumArt(song)` 的 `produceState` key 是 `song.key to song.filePath`（不能只用 `song.key`，否则 key 不变但 filePath 从空变为缓存路径时不会重新加载）；`AlbumArt.load` 对 `filePath` 为空直接返回 null 且**不写入 `missing`**（避免提前把 key 永久标记为无封面），等 `filePath` 就绪后读内嵌封面，没有内嵌再查 `OnlineMatchStore` / 网易云匹配；磁盘封面缓存 `art/<md5(url)>`。
+5. 歌词：`PlayerController` 监听 `player.current?.let { it.key to it.filePath }`（同样不能只听 key），先用 `LyricsLoader.load(song)` 读缓存文件同目录 `.lrc` 与内嵌歌词，失败再走 `OnlineLyrics.load(song)`。`LyricsLoader.load` 对 `filePath` 为空的歌曲应直接返回 null。
+6. 注意：`interconnect_cache` 解绑/断连会清空，缓存文件只在本次会话内可用；`current` 的 `key` 必须保持稳定，`encodeSong`/`syncKey` 依赖 `keyOverride` 与 `ownerId`。
+
+### 3. 纯网络歌曲：播放地址、歌词、封面
+
+- 桌面 `DesktopPlayer.startCurrent` 对 `song.isOnline` 调 `OnlineAudio.resolve(song, remoteUrlProvider = player.onlineUrlResolver)`：
+  1. 先查 `online_audio/` 下是否已有 ` <source>_<id>.* `（非 `.part`、长度 >512，取最新）；命中直接播放。
+  2. 未命中时 `InterconnectManager.requestOnlineUrl(song)`：要求 `activeSession` 未关闭且 `song.remoteJson` 非空，发
+     `{"type":"online_url_request","id":<自增int>,"onlineId":"...","remoteJson":"..."}`，在 `pendingOnlineUrls[id]` 上等最多 20 秒。
+  3. 安卓 `handleActiveMessage` 收到后在 `ioScope` 调 `OnlineMusic.mediaSource(raw, "high")`，回 `{"type":"online_url_result","id":...,"url": "..." | null}`；桌面 `handleActiveMessage` 取出 deferred 完成请求。
+  4. 拿到地址（或网易云回退外链 `https://music.163.com/song/media/outer/url?id=<id>.mp3`）后 `OnlineAudio.openFollowing` **手动跟随 30x 重定向**（最多 6 跳，处理 https → http 跨协议）；`HttpURLConnection.instanceFollowRedirects=true` 不会跟随跨协议重定向，这是旧版“纯网络歌曲获取失败（302）”的直接原因。请求带 UA、按来源设置 Referer（wy/kw/tx/kg），wy 带桌面 `NeteaseAccount.cookie`。
+  5. 校验状态码 200..299、Content-Type 不是 text/json、下载大小 ≤300MB、文件头魔数（`ID3`/`fLaC`/`OggS`/`RIFF`/`FORM`/`ftyp`/首字节 `0xFF` 或 `audio/*`）；临时文件下完校验通过后改名为 `online_audio/<source>_<id>.<ext>`（扩展名按最终 URL 路径 / Content-Type 推断，清理同歌旧扩展名缓存）。
+  6. 非 `wy` 来源且拿不到手机解析地址时抛「暂时无法获取该网络歌曲的播放地址」；桌面没有 JS 插件，不要试图在桌面执行 `lanke.js`。
+- 在线歌词：桌面 `OnlineLyrics.load(song)` 先查 `online_lyrics/<md5(song.key)>.lrc`；`wy` 先走 `NeteaseOnline.lyric(id)`，任何来源在无结果/非 wy 时通过 `OnlineLyrics.remoteLyricProvider` → `InterconnectManager.requestOnlineLyric(onlineId, remoteJson)` 发 `{"type":"online_lyric_request","id":...,"onlineId":"...","remoteJson":"..."}`；安卓回 `online_lyric_result {id, lyric}`，安卓侧实现为 `OnlineMusic.lyric(raw, OnlinePrefs.lyricSource(appContext))?.merged()`（含译文）；桌面解析成 `Lyrics` 并写缓存。请求同样 20 秒超时，响应与请求共用 `onlineRequestSeq` 自增 id。
+- 在线封面：`decodeSong` 已用 `artworkUrl` 或 `remoteJson.artwork` 兜底；`AlbumArt.load` 对在线歌再按 `song.artworkUrl → OnlineMatchStore[song.key].artworkUrl → remoteJson.artwork` 顺序取地址，下载后缓存 `art/<md5(url)>`。
+- 断连/重置：`InterconnectManager.resetBoundStateSync` 与 `release()` 调用 `failPendingOnlineRequests()`，把所有等待中的 URL/歌词请求以 null 完成并清空，避免请求卡 20 秒；`release()` 同时清空 `player.onlineUrlResolver` 与 `OnlineLyrics.remoteLyricProvider`。
+- 已知边界：手机未连接或 `remoteJson` 缺失时，纯 `wy` 仍可用桌面外链兜底，其他来源只能显示错误；请求/响应都在 IO 线程，socket 写入仍受 `Connection.writeLock` 保护；安卓解析日志在 `interconnect_debug.log` 中看 `online_url_request ... ok=true/false`、`online_lyric_request ... ok=true/false`。
+
+## 同步全部数据（整库同步）
+
+当前状态：**桌面端已实现发送端与接收端；安卓端已实现发送端（安卓发起、Windows 接收）**，安卓接收端仍未实现，所以安卓 ↔ 安卓整库同步暂不可用。安卓发送端严格按桌面接收端现有 `sync_*` 协议实现，未改动桌面接收端去迁就旧协议。
+
+### 桌面端发送端与接收端协议
+
+1. 发送端 `startSyncAll(policy)`（`SyncFilePolicy.WithFiles` / `LinkOnly`）把歌单与曲库（`library.songs`）的歌曲按身份去重后准备条目：在线歌 `online:<onlineId>`；本地歌 `local:<key>`。`WithFiles` 为本地文件附 `fileId`、`size` 与流式 MD5 `hash`；`LinkOnly` 优先用 `OnlineMatchStore.get`，没有再 `OnlineMatcher.match`，未绑定的计入 `skipped`。`parseOnlineId` 失败的在线歌也计入跳过。
+2. 发送 `sync_query {syncId, hashes:[{hash,size}]}`，接收端 `handleSyncQuery` 只对本机曲库与歌单中同大小的本地文件算 MD5，回 `sync_inventory {syncId, hashes:[...]}`。发送端等待上限 30 秒，超时按没有命中处理。
+3. 发送端把命中 hash 的条目标记 `existing: true` 并移除 `fileId`，不再传文件；歌单条目与库条目共用同一份 prepared entry（`preparedEntries`），重复歌曲只准备一次。
+4. `sync_begin {syncId, policy, playlists:[{id,name,songs:[...]}], songs:[...], skipped}` 后逐个发送 `sync_file_begin {syncId, fileId, size, name}` / `Chunk`（`sendFileChunk(fileId, ...)`，每 256KB 刷新一次 `SyncProgress`）/ `sync_file_end {syncId, fileId, size}`，最后 `sync_end {syncId}`，等待 `sync_result` 上限 60 秒。`sync_abort` 收到即 `abortIncomingSync("对方已取消同步")`（两端发送端都还没接出取消入口，仅协议支持）。
+5. 接收端 `handleSyncBegin` 建 `sync_tmp/<syncId>` 和 manifest，`handleSyncFileBegin/Chunk/FileEnd` 按 `expectedSize` 校验，失败文件删除；`handleSyncEnd` 逐条按 `onlineId` 或内容 `hash` 匹配已有歌曲，保留本机原歌曲对象不重复新增。新文件落到 `%APPDATA%\Mizu\synced_files\<hash前24位>-<文件名>`（无 hash 时用 `md5(peerId:sourceKey:fileId)`），内容相同不会重复生成文件。
+6. 歌单并集 `playlists.applySynced(imported)`：同 id 歌单保留本机原有顺序，只追加本机缺失歌曲；曲库 `library.mergeSynced(added)` 合并并写回缓存。结果 `sync_result {syncId, ok, message, playlists, songs}`；提示文案统计新增 / 跳过已有 / 无法传输数量。
+7. 接收端进度条文件状态在 `IncomingFile` 里维护：`received < 0` 或长度不符计为未完成；只有 `completed` 的文件才会移动落盘。`abortIncomingSync(message)` 会关流、删 `sync_tmp/<syncId>`；`resetBoundStateSync` 时未完成的 `pendingSyncResult` / `pendingSyncInventory` 都会以失败完成，避免 UI 卡死在进度条。
+8. 新文件同步接收后只进曲库与歌单，不保证自动加入本地扫描文件夹；本地扫描范围由设置里的文件夹决定。
+
+### 安卓发送端（已实现，按桌面接收端协议对齐）
+
+- 代码位置：`app/src/main/java/com/rainw/saltui/data/Interconnect.kt` 的 `startSyncAll` / `runSyncAll` / `publishSync` / `inspectLocalUri` / `syncFileNameFor` / `isValidOnlineId` / `onlineEntryJson`；数据结构 `SyncFilePolicy`、`SyncProgress`、`OutgoingSyncFile`。
+- 数据来源注入：`InterconnectManager` 新增 `syncPlaylistsProvider: (() -> List<Pair<Playlist, List<Song>>>)?` 与 `syncLibrarySongsProvider: (() -> List<Song>)?`；`App.kt` 拿到 `rememberPlaylistStore()` 后注入：
+  - 歌单：`playlists.playlists` 每项用 `playlists.songsOf(playlist, library.songs)` 解析成 `(Playlist, List<Song>)`；
+  - 曲库：`library.songs`（本地 + `onlineStore.songs`）。
+- 绑定关系：`OnlineMatchStore.get(appContext, song.key)`；`LinkOnly` 没有缓存时调用 `OnlineMatcher.matchOne(song)` 并写回 `OnlineMatchStore.put`，失败计入 `skipped`。
+- 条目格式与桌面一致：
+  - 在线歌：`{kind:"online", onlineId, title, artist, album, durationMs, artworkUrl, key}`；`onlineId` 需为 `<source>|<id>` 形式，否则跳过。
+  - `LinkOnly` 本地歌转网络条目：`{kind:"online", onlineId, title, artist, album, durationMs, artworkUrl, sourceKey}`。
+  - `WithFiles` 本地歌：`{kind:"local", fileId, fileName, size, hash, sourceKey, title, artist, album, durationMs, formatInfo, addedAtMs}`。安卓没有桌面 `File` 字段，文件通过 `keyToLocalUri(song.uri.ifBlank { song.key })` 解析：`inspectLocalUri(uri)` 用 `ContentResolver.openAssetFileDescriptor` 取 `length`（无效时按实际读取字节数），同时用 `ContentResolver.openInputStream` 流式算 MD5，读取失败或空内容计入 `skipped`；`fileName` 优先 `OpenableColumns.DISPLAY_NAME` 查询，其次 `uri.lastPathSegment`，兜底清洗后的歌名 + `extensionForUri`。
+  - 桌面接收端只按 `kind/onlineId/fileId/hash/size/sourceKey/title/artist/album/durationMs/formatInfo/addedAtMs/fileName` 解析，不依赖安卓内部字段。
+- 发送流程（与桌面逐字段对齐）：
+  1. 检查 `boundPeer`、`activeSession`，已有发送任务运行时提示「正在同步中，请等待本次同步完成」；生成 `syncId = UUID.randomUUID()`；准备条目并按身份去重（在线 `online:<onlineId>`，本地 `local:<key>`，同曲多歌单只准备一次）。
+  2. 有本地文件条目时发 `sync_query {syncId, hashes:[{hash,size}]}`，等待 `sync_inventory`（30 秒超时）；命中 hash 的条目标记 `existing=true` 并移除 `fileId`。
+  3. 发 `sync_begin {syncId, policy, playlists, songs, skipped}`；逐个发 `sync_file_begin {syncId, fileId, size, name}`、按 64KB 分块发 `Chunk`（`transferId = fileId`，`Connection.sendFileChunk` 内部带 `writeLock`，不能与文件传输的 `transferSeq` 冲突）、`sync_file_end {syncId, fileId, size}`；最后发 `sync_end {syncId}` 并等待 `sync_result`（60 秒）。
+  4. 每 256KB 刷新一次 `SyncProgress`（`publishSync` 通过 `onMain` 写 Compose state）；成功/失败/超时结果展示在进度弹窗并 `toast`。
+- `handleActiveMessage` 已接：`sync_inventory` → 完成 `pendingSyncInventory`；`sync_result` → 完成 `pendingSyncResult`；`sync_abort` → 以 `ok=false, message="对方已取消同步"` 完成 `pendingSyncResult`。
+- 断连清理：安卓 `resetBoundState` 与 `release` 会取消 `syncJob`、以失败完成 `pendingSyncInventory`/`pendingSyncResult`，`resetBoundState` 同时 `onMain { syncProgress = null }`，避免进度弹窗卡住；`finally` 里仅当仍是本次 deferred 时才清空 `pendingSyncResult`。
+- 线程：`runSyncAll` 在 `ioScope`（`Dispatchers.IO`）执行，socket 写入和文件哈希/读取都不在主线程。
+- 界面入口：`InterconnectPage.kt` 的 `BoundInterconnectView` 已删除两个置灰占位项与多余的「加入网易云一起听」，替换为「同步全部数据」入口（`sub` 显示同步状态/目标设备，`canSync = linkState == Connected && !isSyncing`）；点击弹出 `SyncChoiceDialog` 选择 `SyncFilePolicy.LinkOnly` / `WithFiles`（默认 `LinkOnly`），同步中/完成展示 `SyncProgressDialog`（进度条、文件计数、当前文件名、成功/失败文案与「关闭」）。
+- 尚未实现接收端：安卓未实现 `handleSyncQuery/Begin/FileBegin/Chunk/FileEnd/End`，若以后要支持安卓 ↔ 安卓整库同步，需要把桌面接收端对应逻辑移植到安卓并接入 `PlaylistStore.applySynced`/`LibraryState.mergeSynced`。
+
+## 页面入口约束（最近需求）
+
+- 「加入网易云一起听」只保留在互联首页（安卓 `HomeInterconnectView` / 桌面 `HomeInterconnectView`）；安卓 `BoundInterconnectView` 的多余入口已删除，连接后/已绑定页不再显示。
+- 桌面互联页「同步全部数据」入口在已绑定页；安卓 `BoundInterconnectView` 的置灰占位项已替换为真实「同步全部数据」入口，并带策略选择弹窗 `SyncChoiceDialog` 与进度弹窗 `SyncProgressDialog`。
+- 桌面多选操作栏 `SelectionBar` 已完成「匹配网络歌曲」（`onMatchOnline`/`matchOnlineEnabled`，图标 `Glyph.Link`），`LibraryPage`/`PlaylistDetailPage`/`HistoryPage` 均已接入 `App.kt` 的 `startAutoMatch`。
+
+## 免密设备
+
+- 桌面持久化在 `%APPDATA%\Mizu\interconnect.json` 的 `trustedDevices` 数组；安卓在 SharedPreferences `trusted_devices`，默认名「其他设备 / Android 设备」。
+- 服务端收到 `pair_request` 时，若对方 `deviceId` 已在免密列表，跳过验证码与配对弹窗，直接回 `pair_result ok` 并建立会话（`addTrustedDevice` 会更新名称或移到列表末尾）。
+- 普通配对弹窗的「此后无需输入配对码」对应临时状态 `trustIncomingPair`，不持久化；仅验证码正确且勾选时才把对方加入免密列表。弹窗取消、配对失败或连接重置时清空该临时状态与免密列表的当前勾选。
+- 桌面端 `setIncomingTrust` 只在 `incomingPair != null` 时生效；远程配对不走免密检查（直接免码），两端 `Together`。
+- 桌面端入口：互联首页与已绑定页的「免密设备」，列表页可逐个「移除」；安卓在互联页「免密设备」层级，`removeTrustedDevice` 立即取消授权并持久化。
+
+## 数据文件与排查
+
+- 桌面数据目录：`%APPDATA%\Mizu`
+  - `interconnect.json`：`deviceId`（UUID，首次生成）、`boundPeer`、`mode`、`outputDeviceId`、`trustedDevices`；设备名取 `COMPUTERNAME` / hostname，兜底「Windows 设备」
+  - `interconnect_cache/`：远程歌曲文件缓存（`index.json` 索引 + `<SHA-256(key)>.<ext>` 文件 + `.part` 临时文件）
+  - `synced_files/`：整库同步收到的音频
+  - `sync_tmp/`：同步中的临时分块（`<syncId>/<fileId>.part`），完成后清理
+  - `online_matches.json`、`settings.json`、`library.json`、`playlists.json`
+  - `online_audio/`：纯网络歌曲下载缓存 `<source>_<id>.<ext>`（旧版只有 `wy_<id>.mp3`）
+  - `online_lyrics/`：在线歌词缓存 `<md5(song.key)>.lrc`
+  - `art/`：远程封面缓存 `<md5(封面URL)>`
+- 安卓数据：
+  - SharedPreferences `interconnect`：
+    - 绑定：`peer_id`、`peer_name`、`peer_host`、`peer_port`、`peer_is_client`、`peer_secret`、`mode`、`output_device`（`persistBinding` / `persistMode` / `clearBindingPrefs`）
+    - 免密：`trusted_devices`（JSON 数组）
+    - 远程：`remote_relay_nodes`（用户自定义节点）、`peer_remote`、`remote_network_name`、`remote_network_secret`、`remote_host_ip`、`remote_server_port`、`remote_relay_nodes_cache`（绑定时的节点快照，`persistRemoteBinding` / `clearRemoteBindingPrefs`）
+    - `device_id` 仅在 `Settings.Secure.ANDROID_ID` 为空时作为兜底；设备名由 `Build.MANUFACTURER` / `MODEL` 拼出，兜底「Android 设备」
+  - `filesDir/interconnect_cache/`：同桌面结构（含 `index.json`）；`filesDir/interconnect_debug.log` 调试日志
+  - `release()` 只在应用真正退出时调用：停服务端、取消所有 loop、停远程隧道 `stopNow`、清监听器；中途离开互联页只 `setDiscoverable(false)`，不会释放内存里的 `boundPeer`/会话。
+- 安卓调试日志：`context.filesDir/interconnect_debug.log`（`InterconnectDebug`），记录文件请求失败、在线解析失败、MediaPlayer 错误等。常见判断：
+  - `发送 file_request 失败: null` → 主线程写 socket，检查调用链是否切到 IO。
+  - `startRemoteLocal 无法获取歌曲文件` → 缓存与临时传输都失败，结合上一行判断是断连还是对方拒绝/文件不存在。
+  - `收到 file_request` 后没有 `serveFile 开始` → 对端 key 解析不到本地 URI 或远程绑定被拒绝（远程下 `serveFile 会直接回 file_error`）。
+- 安卓真机验证前先构建安装；桌面端日志目前直接看启动控制台输出。
+- 局域网双机联调、跨设备播放、远程连接和整库同步效果需真机实测，静态排查不要凭空推断。

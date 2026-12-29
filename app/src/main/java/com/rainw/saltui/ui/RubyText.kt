@@ -32,6 +32,20 @@ import kotlinx.coroutines.withContext
 import kotlin.math.max
 import kotlin.math.min
 
+/** 读取一行歌词的假名标注；手改标注后会自动重新取 */
+@Composable
+internal fun rememberFuriganaSpans(text: String): List<FuriganaEngine.Span>? {
+    val overrideVersion = FuriganaOverrides.version
+    val spans by produceState(
+        initialValue = FuriganaEngine.peek(text),
+        key1 = text,
+        key2 = overrideVersion
+    ) {
+        value = withContext(Dispatchers.Default) { FuriganaEngine.spans(text) }
+    }
+    return spans
+}
+
 /**
  * 带假名标注的歌词文本。
  * 汉字词上方画出小号假名，读音来自离线 Kuromoji；没有假名行（中文歌词）或解析失败时就是普通文本。
@@ -52,16 +66,7 @@ fun RubyText(
     rubyLineSpacingDp: Float,
     modifier: Modifier = Modifier
 ) {
-    // 保存手改标注后 version 自增，这一行会重新取标注
-    val overrideVersion = FuriganaOverrides.version
-    val spans by produceState(
-        initialValue = FuriganaEngine.peek(text),
-        key1 = text,
-        key2 = overrideVersion
-    ) {
-        value = withContext(Dispatchers.Default) { FuriganaEngine.spans(text) }
-    }
-    val list = spans.orEmpty()
+    val list = rememberFuriganaSpans(text).orEmpty()
     // 有译文才认为是日文歌词（中文歌一般没有译文），避免中文汉字被标假名
     val withRuby = hasTranslation && rubySizeSp > 0f && list.isNotEmpty()
     if (!withRuby) {

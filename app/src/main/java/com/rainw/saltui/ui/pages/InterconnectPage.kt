@@ -71,6 +71,8 @@ import com.rainw.saltui.data.LinkState
 import com.rainw.saltui.data.NeteaseTogetherSession
 import com.rainw.saltui.data.OutgoingPair
 import com.rainw.saltui.data.RemoteConnectLink
+import com.rainw.saltui.data.SyncFilePolicy
+import com.rainw.saltui.data.SyncProgress
 import com.rainw.saltui.ui.AppOptionDialog
 import com.rainw.saltui.ui.DialogActionButton
 import com.rainw.saltui.ui.Glyph
@@ -296,6 +298,7 @@ private fun BoundInterconnectView(
 ) {
     var modeDialogOpen by remember { mutableStateOf(false) }
     var outputDialogOpen by remember { mutableStateOf(false) }
+    var syncChoiceOpen by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -337,33 +340,21 @@ private fun BoundInterconnectView(
             }
         }
         item {
-            Box(modifier = Modifier.alpha(0.35f)) {
+            val canSync = manager.linkState == LinkState.Connected && !manager.isSyncing
+            RippleItem {
                 Item(
-                    onClick = {},
-                    text = "同步歌单",
-                    arrowType = ItemArrowType.Arrow
-                )
-            }
-        }
-        item {
-            Box(modifier = Modifier.alpha(0.35f)) {
-                Item(
-                    onClick = {},
-                    text = "同步本地音乐文件",
+                    onClick = { if (canSync) syncChoiceOpen = true },
+                    text = "同步全部数据",
+                    sub = when {
+                        manager.isSyncing -> "正在同步..."
+                        manager.linkState == LinkState.Connected -> "把本机全部歌单发送给「${peer.name}」"
+                        else -> "等待设备连接后可同步"
+                    },
                     arrowType = ItemArrowType.Arrow
                 )
             }
         }
         item { ItemSpacer() }
-        item {
-            RippleItem {
-                Item(
-                    onClick = { onRouteChange(InterconnectRoute.Together) },
-                    text = "加入网易云一起听",
-                    arrowType = ItemArrowType.Arrow
-                )
-            }
-        }
     }
 
     if (modeDialogOpen) {
@@ -394,6 +385,199 @@ private fun BoundInterconnectView(
                 manager.setOutputDevice(targetId)
             }
         )
+    }
+    if (syncChoiceOpen) {
+        SyncChoiceDialog(
+            peerName = peer.name,
+            onDismiss = { syncChoiceOpen = false },
+            onStart = { policy ->
+                syncChoiceOpen = false
+                manager.startSyncAll(policy)
+            }
+        )
+    }
+    manager.syncProgress?.let { progress ->
+        SyncProgressDialog(
+            progress = progress,
+            onDismiss = { manager.clearSyncProgress() }
+        )
+    }
+}
+
+/** 同步全部数据前的策略选择弹窗 */
+@Composable
+private fun SyncChoiceDialog(
+    peerName: String,
+    onDismiss: () -> Unit,
+    onStart: (SyncFilePolicy) -> Unit
+) {
+    var selected by remember { mutableStateOf(SyncFilePolicy.LinkOnly) }
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(SaltTheme.colors.popup)
+                .padding(20.dp)
+        ) {
+            Text(text = "同步全部数据", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "将本机全部歌单发送给「$peerName」，请选择有本地文件的歌曲如何处理：",
+                color = SaltTheme.colors.subText,
+                fontSize = 13.sp
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            SyncFilePolicy.entries.forEach { policy ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { selected = policy }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = policy.label,
+                            fontSize = 14.sp,
+                            color = if (selected == policy) SaltTheme.colors.highlight else SaltTheme.colors.text,
+                            fontWeight = if (selected == policy) FontWeight.Medium else FontWeight.Normal
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = policy.description,
+                            color = SaltTheme.colors.subText,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+                    if (selected == policy) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        GlyphIcon(
+                            glyph = Glyph.Check,
+                            color = SaltTheme.colors.highlight,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                DialogActionButton(
+                    text = "取消",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 15.sp,
+                    verticalPadding = 6,
+                    onClick = onDismiss
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                DialogActionButton(
+                    text = "开始同步",
+                    color = SaltTheme.colors.highlight,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 15.sp,
+                    verticalPadding = 6,
+                    onClick = { onStart(selected) }
+                )
+            }
+        }
+    }
+}
+
+/** 同步进度弹窗（歌单与文件传输进度） */
+@Composable
+private fun SyncProgressDialog(
+    progress: SyncProgress,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = { if (progress.finished) onDismiss() }) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(SaltTheme.colors.popup)
+                .padding(20.dp)
+        ) {
+            Text(
+                text = if (progress.sending) "同步全部数据" else "接收同步数据",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(SaltTheme.colors.subBackground)
+            ) {
+                val fraction = if (progress.finished && progress.success) 1f else progress.fraction
+                if (fraction > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(fraction)
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(
+                                if (progress.finished && !progress.success) {
+                                    Color(0xFFE5484D)
+                                } else {
+                                    SaltTheme.colors.highlight
+                                }
+                            )
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = progress.message,
+                color = if (progress.finished && !progress.success) {
+                    Color(0xFFE5484D)
+                } else {
+                    SaltTheme.colors.subText
+                },
+                fontSize = 13.sp
+            )
+            if (progress.totalFiles > 0) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "已传输 ${progress.filesDone} / ${progress.totalFiles} 个文件",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 12.sp
+                )
+            }
+            if (!progress.finished && progress.currentName.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = progress.currentName,
+                    color = SaltTheme.colors.subText,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                if (progress.finished) {
+                    DialogActionButton(
+                        text = "关闭",
+                        color = SaltTheme.colors.highlight,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp,
+                        verticalPadding = 6,
+                        onClick = onDismiss
+                    )
+                }
+            }
+        }
     }
 }
 

@@ -54,6 +54,7 @@ import com.rainw.saltui.data.OnlineSheet
 import com.rainw.saltui.data.Playlist
 import com.rainw.saltui.data.PlaylistStore
 import com.rainw.saltui.data.Song
+import com.rainw.saltui.data.stampAddedAt
 import com.rainw.saltui.ui.AlbumArtImage
 import com.rainw.saltui.ui.AppOptionDialog
 import com.rainw.saltui.ui.DialogActionButton
@@ -147,7 +148,8 @@ fun PlaylistsPage(
                 if (songs.isEmpty()) {
                     Toast.makeText(context, "这个歌单里没有可复制的歌曲", Toast.LENGTH_SHORT).show()
                 } else {
-                    val converted = songs.map { it.toSong() }
+                    val now = System.currentTimeMillis()
+                    val converted = songs.map { it.toSong().stampAddedAt(now) }
                     onAddOnlineToLibrary(converted)
                     store.createWithSongs(
                         title ?: sheet.name,
@@ -862,7 +864,8 @@ internal fun NeteaseImportDialog(
                 } else if (songs.isEmpty()) {
                     tip = "这个歌单没有可导入的歌曲（私密歌单无法导入）"
                 } else {
-                    val converted = songs.map { it.toSong() }
+                    val now = System.currentTimeMillis()
+                    val converted = songs.map { it.toSong().stampAddedAt(now) }
                     // 导入的歌单歌曲同时加入媒体库
                     onSongsImported(converted)
                     onImported(
