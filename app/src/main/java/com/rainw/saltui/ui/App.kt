@@ -1420,6 +1420,7 @@ fun App() {
                             },
                             sortSettings = sortSettings,
                             currentKey = player.current?.key,
+                            currentSong = player.current,
                             onPlay = { song, list -> player.play(song, list) },
                             onPlayNext = playNextWithToast,
                             onShowActions = { song, list ->

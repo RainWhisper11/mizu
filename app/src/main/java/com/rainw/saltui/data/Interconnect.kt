@@ -2328,6 +2328,33 @@ class InterconnectManager(context: Context, player: PlayerController) {
 
     // ---------------- 歌曲编解码 ----------------
 
+    /** 旧数据可能缺少插件原始条目：按 onlineId 与已有元数据补一份最小 remoteJson */
+    private fun synthesizeOnlineRaw(
+        onlineId: String,
+        title: String,
+        artist: String,
+        album: String,
+        artworkUrl: String?,
+        durationMs: Long
+    ): String {
+        val at = onlineId.indexOf('|')
+        val source = if (at > 0) onlineId.substring(0, at) else ""
+        val sourceId = if (at > 0 && at < onlineId.length - 1) onlineId.substring(at + 1) else onlineId
+        return JSONObject().apply {
+            put("id", onlineId)
+            put("platform", "蓝克音乐")
+            put("title", title)
+            put("artist", artist)
+            put("album", album)
+            put("artwork", artworkUrl.orEmpty())
+            put("duration", (durationMs / 1000L).toInt().coerceAtLeast(0))
+            put("source", source)
+            put("sourceId", sourceId)
+            put("singer", artist)
+            put("albumName", album)
+        }.toString()
+    }
+
     private fun encodeSong(song: Song): JSONObject {
         val o = JSONObject()
         val online = song.onlineId != null
@@ -2352,7 +2379,16 @@ class InterconnectManager(context: Context, player: PlayerController) {
             o.put("kind", "online")
             o.put("onlineId", song.onlineId)
             o.put("artworkUrl", song.artworkUrl ?: JSONObject.NULL)
-            o.put("remoteJson", song.remoteJson ?: JSONObject.NULL)
+            val remoteJson = song.remoteJson?.takeIf { it.isNotBlank() }
+                ?: synthesizeOnlineRaw(
+                    onlineId = song.onlineId,
+                    title = song.title,
+                    artist = song.artist,
+                    album = song.album,
+                    artworkUrl = song.artworkUrl,
+                    durationMs = song.durationMs
+                )
+            o.put("remoteJson", remoteJson)
         } else {
             o.put("kind", "local")
             o.put("ownerId", song.ownerId ?: deviceId)
@@ -2365,8 +2401,8 @@ class InterconnectManager(context: Context, player: PlayerController) {
     private fun decodeSong(o: JSONObject?): Song? {
         if (o == null) return null
         val key = o.optString("key")
-        val remoteJson = o.strOrNull("remoteJson")
-        val meta = remoteJson?.let { raw ->
+        val rawRemoteJson = o.strOrNull("remoteJson")?.takeIf { it.isNotBlank() }
+        val meta = rawRemoteJson?.let { raw ->
             runCatching { JSONObject(raw) }.getOrNull()
         }
         fun metaText(vararg names: String): String =
@@ -2385,6 +2421,14 @@ class InterconnectManager(context: Context, player: PlayerController) {
             val id = -onlineId.hashCode().toLong().let { if (it == 0L) -1L else it }
             val artworkUrl = o.strOrNull("artworkUrl")?.takeIf { it.isNotBlank() }
                 ?: metaText("artwork", "artworkUrl", "picUrl").takeIf { it.isNotBlank() }
+            val remoteJson = rawRemoteJson ?: synthesizeOnlineRaw(
+                onlineId = onlineId,
+                title = title,
+                artist = artist,
+                album = album,
+                artworkUrl = artworkUrl,
+                durationMs = durationMs
+            )
             return Song(
                 id = id,
                 title = title,
@@ -2963,7 +3007,9 @@ class InterconnectManager(context: Context, player: PlayerController) {
                                 artist = song.artist,
                                 album = song.album,
                                 durationMs = song.durationMs,
-                                artworkUrl = song.artworkUrl.orEmpty()
+                                artworkUrl = song.artworkUrl.orEmpty(),
+                                remoteJson = song.remoteJson.orEmpty(),
+                                addedAtMs = song.addedAtMs
                             ).put("key", song.key)
                         }
                     }
@@ -2982,7 +3028,9 @@ class InterconnectManager(context: Context, player: PlayerController) {
                                 artist = binding.artist,
                                 album = binding.album,
                                 durationMs = binding.durationSec * 1000L,
-                                artworkUrl = binding.artworkUrl
+                                artworkUrl = binding.artworkUrl,
+                                remoteJson = binding.rawJson,
+                                addedAtMs = song.addedAtMs
                             ).put("sourceKey", song.key)
                         }
                     }
@@ -3234,7 +3282,9 @@ class InterconnectManager(context: Context, player: PlayerController) {
         artist: String,
         album: String,
         durationMs: Long,
-        artworkUrl: String
+        artworkUrl: String,
+        remoteJson: String,
+        addedAtMs: Long = 0L
     ): JSONObject = JSONObject()
         .put("kind", "online")
         .put("onlineId", onlineId)
@@ -3243,6 +3293,12 @@ class InterconnectManager(context: Context, player: PlayerController) {
         .put("album", album)
         .put("durationMs", durationMs)
         .put("artworkUrl", artworkUrl)
+        .put(
+            "remoteJson",
+            remoteJson.takeIf { it.isNotBlank() }
+                ?: synthesizeOnlineRaw(onlineId, title, artist, album, artworkUrl, durationMs)
+        )
+        .put("addedAtMs", addedAtMs)
 
     /** 读取本地歌曲的文件大小与 MD5（用于同步去重），读取失败返回 null */
     private fun inspectLocalUri(uri: Uri): Pair<Long, String>? {

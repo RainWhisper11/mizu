@@ -163,6 +163,7 @@
 - **已绑定网络链接的本地歌曲**：安卓 `Song.onlineId == null`，绑定关系只在 `OnlineMatchStore`（`online_matches`）里。局域网 `isRemoteSyncMode() == false`，`mapSongForRemoteQueue` / `resolvePlayableSongForRemote` 直接返回原本地歌曲，`encodeSong` 发 `kind="local"` + `ownerId=<安卓 deviceId>`，和未绑定本地歌曲走同一套文件传输；只有远程中继（`boundRemote=true`）才会映射成在线歌曲。桌面端没有远程中继，不要套用远程映射。
 - **未绑定网络链接的本地歌曲**：同样发 `kind="local"`，并带上 `title/artist/album/durationMs/formatInfo/addedAtMs`（来自安卓媒体库）；电脑收到后通过 `file_request` 拉取音频文件。
 - **纯网络歌曲（本地无文件）**：安卓 `Song.onlineId` 非空（如 `wy|123`、`kw|456`），`encodeSong` 发 `kind="online"` + `onlineId/artworkUrl/remoteJson`；电脑没有 JS 插件，不能直接解析非网易云地址，需要向手机请求播放地址。
+  - **旧数据缺 `remoteJson` 的坑**：`%APPDATA%\Mizu\playlists.json` / 曲库里早期在线条目可能只有 `onlineId`、没有 `remoteJson`，桌面 `encodeSong` 会补一份最小插件条目（`id/platform/title/artist/album/artwork/duration/source/sourceId/singer/albumName`）；安卓 `PlayerController.startOnline` 也会用 `synthesizeOnlineRaw(song)` 兜底。否则会报 `startOnline 缺少在线歌曲信息`，表现为 Windows → 安卓流转时始终无法准备好。
 
 ### 2. 本地歌曲：文件传输后的元数据 / 封面 / 歌词
 
@@ -171,7 +172,7 @@
 3. 收到文件后在 `onSourcePrepared(song, audioFile, token, tag)` 把实际缓存文件回写到 `current`：
    - `current = song.copy(filePath = audioFile.absolutePath, ...)`，同时保留 `keyOverride` / `ownerId`；标签在 IO 线程通过 `TagReader.read(audioFile)` 读取，标题/歌手为「未知曲目 / 未知艺术家」或为空时用标签补全，专辑、时长、格式信息也做补齐。
    - **旧 bug 根因**：`startEngine` 只把 `song.copy(filePath=audioFile)` 传给 `PlaybackEngine`，但 `player.current` 仍是 `filePath=""` 的原始远端歌曲；结果能出声，但 `AlbumArt` 读 `TagReader.read(File(""))` 拿不到内嵌封面/标签，`LyricsLoader` 读不到同目录 `.lrc` 与内嵌歌词，表现为“能放但没有任何元数据”。现在 `current` 带真实缓存路径。
-4. 封面：`rememberAlbumArt(song)` 的 `produceState` key 是 `song.key to song.filePath`（不能只用 `song.key`，否则 key 不变但 filePath 从空变为缓存路径时不会重新加载）；`AlbumArt.load` 对 `filePath` 为空直接返回 null 且**不写入 `missing`**（避免提前把 key 永久标记为无封面），等 `filePath` 就绪后读内嵌封面，没有内嵌再查 `OnlineMatchStore` / 网易云匹配；磁盘封面缓存 `art/<md5(url)>`。
+4. 封面：`rememberAlbumArt(song)` 的 `produceState` key 是 `song.key to song.filePath`（不能只用 `song.key`，否则 key 不变但 filePath 从空变为缓存路径时不会重新加载）；`AlbumArt.load` 对远端歌曲在 `filePath` 为空时先查 `InterconnectFileCache.resolve(song.key)`（桌面端由 `InterconnectManager` 注入 `cacheFile`，`handleFileEnd` 成功后 `InterconnectFileCache.version++` 触发队列/列表重读；对应安卓的 `InterconnectFileCache.resolver` / `version`），都没有才返回 null 且**不写入 `missing`**（避免提前把 key 永久标记为无封面），文件就绪后读内嵌封面，没有内嵌再查 `OnlineMatchStore` / 网易云匹配；磁盘封面缓存 `art/<md5(url)>`。
 5. 歌词：`PlayerController` 监听 `player.current?.let { it.key to it.filePath }`（同样不能只听 key），先用 `LyricsLoader.load(song)` 读缓存文件同目录 `.lrc` 与内嵌歌词，失败再走 `OnlineLyrics.load(song)`。`LyricsLoader.load` 对 `filePath` 为空的歌曲应直接返回 null。
 6. 注意：`interconnect_cache` 解绑/断连会清空，缓存文件只在本次会话内可用；`current` 的 `key` 必须保持稳定，`encodeSong`/`syncKey` 依赖 `keyOverride` 与 `ownerId`。
 
@@ -213,10 +214,10 @@
   - 曲库：`library.songs`（本地 + `onlineStore.songs`）。
 - 绑定关系：`OnlineMatchStore.get(appContext, song.key)`；`LinkOnly` 没有缓存时调用 `OnlineMatcher.matchOne(song)` 并写回 `OnlineMatchStore.put`，失败计入 `skipped`。
 - 条目格式与桌面一致：
-  - 在线歌：`{kind:"online", onlineId, title, artist, album, durationMs, artworkUrl, key}`；`onlineId` 需为 `<source>|<id>` 形式，否则跳过。
-  - `LinkOnly` 本地歌转网络条目：`{kind:"online", onlineId, title, artist, album, durationMs, artworkUrl, sourceKey}`。
+  - 在线歌：`{kind:"online", onlineId, title, artist, album, durationMs, artworkUrl, remoteJson, addedAtMs, key}`；`onlineId` 需为 `<source>|<id>` 形式，否则跳过。桌面发送端同样带 `remoteJson/addedAtMs`；两端缺 `remoteJson` 时都会用 `synthesizeOnlineRaw` 生成最小插件条目，桌面接收端 `handleSyncEnd` 会存进歌曲，避免同步后在线歌曲无法解析播放地址。
+  - `LinkOnly` 本地歌转网络条目：`{kind:"online", onlineId, title, artist, album, durationMs, artworkUrl, remoteJson, addedAtMs, sourceKey}`（`remoteJson` 取绑定条目的 `rawJson`）。
   - `WithFiles` 本地歌：`{kind:"local", fileId, fileName, size, hash, sourceKey, title, artist, album, durationMs, formatInfo, addedAtMs}`。安卓没有桌面 `File` 字段，文件通过 `keyToLocalUri(song.uri.ifBlank { song.key })` 解析：`inspectLocalUri(uri)` 用 `ContentResolver.openAssetFileDescriptor` 取 `length`（无效时按实际读取字节数），同时用 `ContentResolver.openInputStream` 流式算 MD5，读取失败或空内容计入 `skipped`；`fileName` 优先 `OpenableColumns.DISPLAY_NAME` 查询，其次 `uri.lastPathSegment`，兜底清洗后的歌名 + `extensionForUri`。
-  - 桌面接收端只按 `kind/onlineId/fileId/hash/size/sourceKey/title/artist/album/durationMs/formatInfo/addedAtMs/fileName` 解析，不依赖安卓内部字段。
+  - 桌面接收端按 `kind/onlineId/fileId/hash/size/sourceKey/title/artist/album/durationMs/artworkUrl/remoteJson/formatInfo/addedAtMs/fileName` 解析，不依赖安卓内部字段；本地文件条目的标题/歌手等直接取条目字段，音频内嵌封面/歌词由接收后播放时从文件读取。
 - 发送流程（与桌面逐字段对齐）：
   1. 检查 `boundPeer`、`activeSession`，已有发送任务运行时提示「正在同步中，请等待本次同步完成」；生成 `syncId = UUID.randomUUID()`；准备条目并按身份去重（在线 `online:<onlineId>`，本地 `local:<key>`，同曲多歌单只准备一次）。
   2. 有本地文件条目时发 `sync_query {syncId, hashes:[{hash,size}]}`，等待 `sync_inventory`（30 秒超时）；命中 hash 的条目标记 `existing=true` 并移除 `fileId`。

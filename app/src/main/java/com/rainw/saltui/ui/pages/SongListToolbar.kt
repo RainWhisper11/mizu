@@ -29,6 +29,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moriafly.salt.ui.SaltTheme
@@ -76,7 +77,8 @@ internal fun AutoHideToolbar(
             lastOffset = offset
         }
     }
-    Box(modifier = modifier) {
+    // 裁剪到自身范围：顶栏收起向上滑出时不会画到上方选项卡栏上面
+    Box(modifier = modifier.clipToBounds()) {
         content()
         AnimatedVisibility(
             visible = visible,

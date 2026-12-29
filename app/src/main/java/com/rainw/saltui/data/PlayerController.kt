@@ -20,6 +20,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import kotlin.math.abs
 
 /** 播放模式：列表循环 / 单曲循环 / 列表随机 */
@@ -796,7 +797,7 @@ class PlayerController(private val context: Context) {
 
     /** 联网歌曲：并行解析播放地址与歌词，拿到地址后立刻开播 */
     private fun startOnline(song: Song, autoPlay: Boolean, startAtMs: Long) {
-        val raw = song.remoteJson
+        val raw = song.remoteJson?.takeIf { it.isNotBlank() } ?: synthesizeOnlineRaw(song)
         if (raw.isNullOrBlank()) {
             error = "缺少在线歌曲信息"
             Log.w("MizuPlayer", "startOnline 缺少在线歌曲信息 key=${song.key}")
@@ -838,6 +839,28 @@ class PlayerController(private val context: Context) {
             InterconnectDebug.log(context, "startOnline 解析成功 key=${song.key}")
             preparePlayer(song, autoPlay, startAtMs) { mp -> mp.setDataSource(url) }
         }
+    }
+
+    /** 旧版曲库 / 歌单里的在线歌曲可能缺少 remoteJson：按 onlineId 与元数据补最小原始条目 */
+    private fun synthesizeOnlineRaw(song: Song): String? {
+        val onlineId = song.onlineId?.takeIf { it.isNotBlank() } ?: return null
+        val at = onlineId.indexOf('|')
+        if (at <= 0 || at == onlineId.length - 1) return null
+        val source = onlineId.substring(0, at)
+        val sourceId = onlineId.substring(at + 1)
+        return JSONObject().apply {
+            put("id", onlineId)
+            put("platform", "蓝克音乐")
+            put("title", song.title)
+            put("artist", song.artist)
+            put("album", song.album)
+            put("artwork", song.artworkUrl.orEmpty())
+            put("duration", (song.durationMs / 1000L).toInt().coerceAtLeast(0))
+            put("source", source)
+            put("sourceId", sourceId)
+            put("singer", song.artist)
+            put("albumName", song.album)
+        }.toString()
     }
 
     /**

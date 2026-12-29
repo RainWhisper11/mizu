@@ -78,6 +78,7 @@ import androidx.compose.ui.window.Dialog
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.mizu.desktop.data.AlbumArt
+import com.rainw.mizu.desktop.data.InterconnectFileCache
 import com.rainw.mizu.desktop.data.Song
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -116,7 +117,9 @@ fun rememberAlbumArt(song: Song): ImageBitmap? {
     val art by produceState<ImageBitmap?>(
         initialValue = AlbumArt.cached(song),
         // 对端本地歌曲的 key 不变，但拿到缓存文件后 filePath 会从空变为真实路径，需要重新读取内嵌封面
-        key1 = song.key to song.filePath
+        key1 = song.key to song.filePath,
+        // 队列 / 列表里的远端歌曲不会回写 filePath，用缓存版本变化触发重读
+        key2 = if (song.ownerId != null) InterconnectFileCache.version else 0
     ) {
         value = AlbumArt.load(song)
     }

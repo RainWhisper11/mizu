@@ -25,11 +25,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -38,6 +38,7 @@ import androidx.compose.ui.window.Dialog
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.ArtistSongs
+import com.rainw.saltui.data.OnlineMatchStore
 import com.rainw.saltui.data.Song
 import com.rainw.saltui.data.SortSettings
 import com.rainw.saltui.data.sortSongs
@@ -56,7 +57,7 @@ private data class ArtistTab(
 )
 
 /**
- * 艺术家页：标题为歌手名，标签为本地 / 网易云 / QQ / 酷我，
+ * 艺术家页：标题为歌手名，标签为本地 / 网易云 / QQ / 酷我 / 酷狗，
  * 下面是该歌手参与演唱的歌曲，行样式与媒体库完全一致。
  */
 @Composable
@@ -65,13 +66,41 @@ fun ArtistPage(
     localSongs: List<Song>,
     sortSettings: SortSettings,
     currentKey: String?,
+    // 当前播放歌曲：打开页面时按它的来源自动选中对应标签
+    currentSong: Song? = null,
     onPlay: (Song, List<Song>) -> Unit,
     onPlayNext: (Song) -> Unit,
     onShowActions: (Song, List<Song>) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val tabs = remember { listOf("local" to "本地", "wy" to "网易云", "tx" to "QQ", "kw" to "酷我") }
-    var selected by rememberSaveable(artist) { mutableStateOf("local") }
+    val context = LocalContext.current
+    val tabs = remember {
+        listOf(
+            "local" to "本地",
+            "wy" to "网易云",
+            "tx" to "QQ",
+            "kw" to "酷我",
+            "kg" to "酷狗"
+        )
+    }
+    // 只在打开艺术家页时按当前歌曲来源决定初始标签：
+    // 网络歌曲取自身来源；本地歌曲若绑定了网络链接，优先跳到绑定链接的来源平台
+    val initialSource = remember(artist) {
+        val song = currentSong
+        val source = when {
+            song == null -> null
+            !song.onlineId.isNullOrBlank() -> {
+                OnlineMatchStore.onlineSongOf(song)?.source
+                    ?: song.onlineId.substringBefore('|')
+            }
+            else -> OnlineMatchStore.get(context, song.key)?.let { online ->
+                online.source.ifBlank { online.id.substringBefore('|') }
+            }
+        }
+        if (tabs.any { it.first == source }) source!! else "local"
+    }
+    // 不用 rememberSaveable：重新打开同一歌手页时也要按当前歌曲来源重新选中
+    var selected by remember(artist) { mutableStateOf(initialSource) }
     var states by remember(artist) { mutableStateOf<Map<String, ArtistTab>>(emptyMap()) }
     var sortOpen by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -148,6 +177,8 @@ fun ArtistPage(
                 )
             }
         }
+        // 顶栏收起后列表内容会贴到标签栏下方，底部留一点背景空白，避免挤在一起
+        Spacer(modifier = Modifier.height(8.dp))
         AutoHideToolbar(
             listState = listState,
             modifier = Modifier.weight(1f),

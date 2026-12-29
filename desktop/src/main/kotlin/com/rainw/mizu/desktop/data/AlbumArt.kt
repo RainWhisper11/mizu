@@ -1,5 +1,8 @@
 package com.rainw.mizu.desktop.data
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +18,16 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Collections
 import kotlin.math.roundToInt
+
+/** 对端本地歌曲的互联缓存文件查询（由 InterconnectManager 注入） */
+object InterconnectFileCache {
+    var resolver: ((String) -> File?)? = null
+
+    /** 缓存文件接收完成后递增，触发列表 / 队列里的远端歌曲封面重新读取 */
+    var version by mutableStateOf(0)
+
+    fun resolve(key: String): File? = resolver?.invoke(key)?.takeIf { it.isFile }
+}
 
 /** 专辑封面：从音频标签里取内嵌封面，按歌曲缓存 */
 object AlbumArt {
@@ -43,8 +56,8 @@ object AlbumArt {
 
     suspend fun load(song: Song): ImageBitmap? = withContext(Dispatchers.IO) {
         // 对端本地歌曲刚切歌时 filePath 还是空的：此时是“源还没准备好”，返回 null 但不写 missing，
-        // 等缓存文件就绪、current 带上真实 filePath 后还会重新读取内嵌封面
-        if (!song.isOnline && song.filePath.isBlank()) return@withContext null
+        // 等缓存文件就绪、current 带上真实 filePath 或 InterconnectFileCache 命中后还会重新读取内嵌封面
+        if (!song.isOnline && song.filePath.isBlank() && song.ownerId == null) return@withContext null
         cache[song.key]?.let { return@withContext it }
         if (song.key in missing) return@withContext null
         decodePermits.withPermit {
@@ -65,9 +78,13 @@ object AlbumArt {
                     if (remoteBytes != null) bitmap = decode(remoteBytes)
                 }
             } else {
-                val localBytes = runCatching {
-                    song.file.takeIf { it.isFile }?.let { TagReader.read(it)?.artwork }
-                }.getOrNull()
+                // 对端本地歌曲：current 以外的队列行没有 filePath，但缓存文件可能已经预取完成
+                val localFile = song.file.takeIf { it.isFile }
+                    ?: song.ownerId?.let { InterconnectFileCache.resolve(song.key) }
+                if (localFile == null && song.filePath.isBlank()) return@withPermit null
+                val localBytes = localFile?.let { file ->
+                    runCatching { TagReader.read(file)?.artwork }.getOrNull()
+                }
                 bitmap = localBytes?.let { decode(it) }
                 // 本地没有内嵌封面时，按网易云匹配结果下载封面（带磁盘缓存）
                 if (bitmap == null) {

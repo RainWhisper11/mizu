@@ -389,6 +389,7 @@ class InterconnectManager(
     init {
         cacheDir.mkdirs()
         loadCacheIndex()
+        InterconnectFileCache.resolver = { key -> cacheFile(key) }
         loadBinding()
         bindPlayer()
         if (boundPeer?.isClient == false) ensureServer()
@@ -1878,6 +1879,33 @@ class InterconnectManager(
 
     // ---------------- 播放同步协议编解码（与安卓端字段一致） ----------------
 
+    /** 旧数据可能缺少插件原始条目：按 onlineId 与已有元数据补一份最小 remoteJson */
+    private fun synthesizeOnlineRaw(
+        onlineId: String,
+        title: String,
+        artist: String,
+        album: String,
+        artworkUrl: String?,
+        durationMs: Long
+    ): String {
+        val parsed = parseOnlineId(onlineId)
+        val source = parsed?.first.orEmpty()
+        val sourceId = parsed?.second ?: onlineId
+        return JSONObject().apply {
+            put("id", onlineId)
+            put("platform", "蓝克音乐")
+            put("title", title)
+            put("artist", artist)
+            put("album", album)
+            put("artwork", artworkUrl.orEmpty())
+            put("duration", (durationMs / 1000L).toInt().coerceAtLeast(0))
+            put("source", source)
+            put("sourceId", sourceId)
+            put("singer", artist)
+            put("albumName", album)
+        }.toString()
+    }
+
     private fun encodeSong(song: Song): JSONObject {
         val o = JSONObject()
         o.put("key", syncKey(song))
@@ -1889,7 +1917,18 @@ class InterconnectManager(
             o.put("kind", "online")
             o.put("onlineId", song.onlineId)
             o.put("artworkUrl", song.artworkUrl ?: JSONObject.NULL)
-            o.put("remoteJson", song.remoteJson ?: JSONObject.NULL)
+            // 旧版曲库 / 歌单里的在线条目可能没有 remoteJson，补一份最小原始条目，
+            // 否则安卓 startOnline 会因缺少在线歌曲信息无法解析播放地址
+            val remoteJson = song.remoteJson?.takeIf { it.isNotBlank() }
+                ?: synthesizeOnlineRaw(
+                    onlineId = song.onlineId,
+                    title = song.title,
+                    artist = song.artist,
+                    album = song.album,
+                    artworkUrl = song.artworkUrl,
+                    durationMs = song.durationMs
+                )
+            o.put("remoteJson", remoteJson)
         } else {
             o.put("kind", "local")
             o.put("ownerId", song.ownerId ?: deviceId)
@@ -1902,9 +1941,9 @@ class InterconnectManager(
     private fun decodeSong(o: JSONObject?): Song? {
         if (o == null) return null
         val key = o.optString("key")
-        val remoteJson = o.strOrNull("remoteJson")
+        val rawRemoteJson = o.strOrNull("remoteJson")?.takeIf { it.isNotBlank() }
         // 在线歌曲的元数据优先取顶层字段，缺失时再解析 remoteJson（插件原始条目）
-        val meta = remoteJson?.let { raw ->
+        val meta = rawRemoteJson?.let { raw ->
             runCatching { JSONObject(raw) }.getOrNull()
         }
         fun metaText(vararg names: String): String =
@@ -1924,6 +1963,14 @@ class InterconnectManager(
             val id = -onlineId.hashCode().toLong().let { if (it == 0L) -1L else it }
             val artworkUrl = o.strOrNull("artworkUrl")?.takeIf { it.isNotBlank() }
                 ?: metaText("artwork", "artworkUrl", "picUrl").takeIf { it.isNotBlank() }
+            val remoteJson = rawRemoteJson ?: synthesizeOnlineRaw(
+                onlineId = onlineId,
+                title = title,
+                artist = artist,
+                album = album,
+                artworkUrl = artworkUrl,
+                durationMs = durationMs
+            )
             return Song(
                 id = id,
                 title = title,
@@ -2353,6 +2400,7 @@ class InterconnectManager(
                 true
             }
         }
+        if (ok) onMain { InterconnectFileCache.version++ }
         completePending(key, ok)
     }
 
@@ -2584,7 +2632,9 @@ class InterconnectManager(
                                 artist = song.artist,
                                 album = song.album,
                                 durationMs = song.durationMs,
-                                artworkUrl = song.artworkUrl.orEmpty()
+                                artworkUrl = song.artworkUrl.orEmpty(),
+                                remoteJson = song.remoteJson.orEmpty(),
+                                addedAtMs = song.addedAtMs
                             ).put("key", song.key)
                         }
                     }
@@ -2601,7 +2651,9 @@ class InterconnectManager(
                                 artist = binding.artist,
                                 album = binding.album,
                                 durationMs = binding.durationMs,
-                                artworkUrl = binding.artworkUrl
+                                artworkUrl = binding.artworkUrl,
+                                remoteJson = binding.rawJson,
+                                addedAtMs = song.addedAtMs
                             ).put("sourceKey", song.key)
                         }
                     }
@@ -2835,7 +2887,9 @@ class InterconnectManager(
         artist: String,
         album: String,
         durationMs: Long,
-        artworkUrl: String
+        artworkUrl: String,
+        remoteJson: String,
+        addedAtMs: Long = 0L
     ): JSONObject = JSONObject()
         .put("kind", "online")
         .put("onlineId", onlineId)
@@ -2844,6 +2898,12 @@ class InterconnectManager(
         .put("album", album)
         .put("durationMs", durationMs)
         .put("artworkUrl", artworkUrl)
+        .put(
+            "remoteJson",
+            remoteJson.takeIf { it.isNotBlank() }
+                ?: synthesizeOnlineRaw(onlineId, title, artist, album, artworkUrl, durationMs)
+        )
+        .put("addedAtMs", addedAtMs)
 
     /** 流式计算文件内容的 MD5，用于同步时判断两台设备是否已有同一文件 */
     private fun hashFile(file: File): String {
@@ -3193,18 +3253,25 @@ class InterconnectManager(
                         resolvedEntries[identity] = existing
                         return existing
                     }
+                    val title = entry.optString("title").ifBlank { "未知曲目" }
+                    val artist = entry.optString("artist").ifBlank { "未知艺术家" }
+                    val album = entry.optString("album")
+                    val durationMs = entry.optLong("durationMs", 0L)
                     val artwork = entry.strOrNull("artworkUrl")?.takeIf { it.isNotBlank() }
+                    val remoteJson = entry.strOrNull("remoteJson")?.takeIf { it.isNotBlank() }
+                        ?: synthesizeOnlineRaw(onlineId, title, artist, album, artwork, durationMs)
                     val song = Song(
                         id = -onlineId.hashCode().toLong().let { if (it == 0L) -1L else it },
-                        title = entry.optString("title").ifBlank { "未知曲目" },
-                        artist = entry.optString("artist").ifBlank { "未知艺术家" },
-                        album = entry.optString("album"),
-                        durationMs = entry.optLong("durationMs", 0L),
+                        title = title,
+                        artist = artist,
+                        album = album,
+                        durationMs = durationMs,
                         filePath = "",
                         formatInfo = "",
-                        addedAtMs = 0L,
+                        addedAtMs = entry.optLong("addedAtMs", 0L),
                         onlineId = onlineId,
-                        artworkUrl = artwork
+                        artworkUrl = artwork,
+                        remoteJson = remoteJson
                     )
                     existingOnline[onlineId] = song
                     if (addedLibraryKeys.add(identity)) {
@@ -3402,6 +3469,7 @@ class InterconnectManager(
         player.remoteSongResolver = null
         player.onlineUrlResolver = null
         OnlineLyrics.remoteLyricProvider = null
+        InterconnectFileCache.resolver = null
         player.autoAdvanceAllowed = null
         player.commandInterceptor = null
         player.setPlaybackSilent(false)
