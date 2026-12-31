@@ -12,8 +12,9 @@ kotlin {
 
 dependencies {
     implementation(compose.desktop.currentOs)
-    // 与手机端一致的图标集
-    implementation("org.jetbrains.compose.material:material-icons-extended:1.7.3")
+    // 图标：只打包 Glyphs.kt 用到的图标，避免 material-icons-extended 的 36MB 全量图标库撑大安装包
+    implementation("org.jetbrains.compose.material:material-icons-core:1.7.3")
+    implementation(files(layout.projectDirectory.file("libs/material-icons-selected.jar")))
     // 与手机端一致的 SaltUI 主题与组件（该库提供 desktop 目标）
     implementation("io.github.moriafly:salt-ui:2.8.6")
     // 音频标签读取（标题 / 歌手 / 专辑 / 封面 / 时长 / 码率）
