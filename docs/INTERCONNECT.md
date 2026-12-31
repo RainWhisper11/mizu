@@ -42,17 +42,22 @@
 
 - 发现：
   - 只有停在互联页才 `setDiscoverable(true)`：安卓此时才启动 UDP 应答（`startResponder`），并且 `boundPeer != null` 时不回应；桌面在 `discoverable` 为 true 时 `ensureServer()` + `startResponder()`。
-  - 搜索 `startSearching`：每 1.5 秒向 `255.255.255.255` 和各网卡广播地址发 `{"type":"discover","deviceId":...}`；对方回 `{"type":"offer","deviceId":...,"name":...,"port":45873}`。结果按名称排序，10 秒没再收到同设备 `offer` 判定过期移除。
+  - 例外：绑定了“我的设备”（`myDevice != null`）后，即使离开互联页（`setDiscoverable(false)`）也保留服务端与 UDP 应答（`startResponder` 循环条件为 `discoverable || myDevice != null`），但非 discoverable 时只回应 `senderId == myDevice.deviceId` 的 `discover`，且 `boundPeer != null` 时仍不回应。`setDiscoverable(false)` 会调用 `ensureServer()` 保证端口在监听。
+  - 搜索 `startSearching`：每 1.5 秒向 `255.255.255.255` 和各网卡广播地址发 `{"type":"discover","deviceId":...}`；另外每 4 秒用 `sendUnicastDiscovery` 向各非 loopback IPv4 网卡所在网段（/24 扫 1..254，排除本机 IP）发一轮单播 `discover`，兜底路由器隔离广播或设备带 VPN/虚拟网卡的情况；对方回 `{"type":"offer","deviceId":...,"name":...,"port":45873}`。结果按名称排序，10 秒没再收到同设备 `offer` 判定过期移除。
   - 安卓作为服务端初始化时就 `startServer()` 常驻监听 45873；桌面只在未绑定或作为服务端（`boundPeer?.isClient == false`）时 `ensureServer()`，客户端不占端口。
 - 配对（发起方 `requestPair`，服务端 `handlePairAsServer`）：
-  1. 发起方生成随机 `secret = UUID.randomUUID()`，TCP 连上后发 `pair_request {deviceId, name, port: 45873, secret}`。
-  2. 服务端若 `(!discoverable && !remoteHosting)` 或已绑定，回 `pair_result {ok:false, error:"declined"}` 并断开；`deviceId`/`secret` 为空直接断。
+  1. 发起方生成随机 `secret = UUID.randomUUID()`，TCP 连上后发 `pair_request {deviceId, name, port: 45873, secret, myDevice}`；`myDevice` 为布尔值，只有“我的设备”自动/手动连接时为 `true`，普通配对为 `false`。
+  2. 服务端若 `(!discoverable && !remoteHosting && !allowedByMyDevice)` 或已绑定，回 `pair_result {ok:false, error:"declined"}` 并断开；`deviceId`/`secret` 为空直接断。`allowedByMyDevice = myDevice != null && reqDeviceId == myDevice?.deviceId`。
+  2.1 “我的设备”免密：`wantsMyDevice = pair_request.myDevice`，`canBindMyDevice = wantsMyDevice && (myDevice == null || myDevice.deviceId == reqDeviceId)`；若对方已在 `trustedDevices` 或 `canBindMyDevice`，跳过验证码直接回 `pair_result ok` 并建会话；`canBindMyDevice` 时服务端同时写入 `myDevice = MyDevice(reqDeviceId, reqName, host, reqPort)`、持久化并 `startNetworkWatch()`。若发起方带了 `myDevice=true` 但服务端 `myDevice` 是别的设备（`canBindMyDevice == false` 且不在免密列表），走普通验证码流程（`pair_ready`）；发起方 `silent` 模式收到 `pair_ready` 会直接结束并提示「对方未允许免密连接」，不弹配对界面。
   3. 服务端生成 6 位验证码（`CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"`，无 `I/O/0/1`），回 `pair_ready`，界面弹 `IncomingPair(initiatorName, code)`；进入读循环最多 120 秒。
   4. 发起方收到 `pair_ready` 后界面可输入；`submitPairCode` 校验 6 位并转大写发 `pair_verify {code}`；验证码错服务端回 `pair_result {ok:false, error:"wrong_code"}` 但**保持连接可重输**；发起方界面显示「验证码不正确，请重新输入」。
   5. 验证码正确：服务端记录 `boundPeer(deviceId=请求方, name, host=socket 对端 IP, port=请求方声明的 45873, isClient=false, secret)`，回 `pair_result {ok:true, deviceId, name}`，`attachSession(clientSide=false)`；发起方收到 `ok` 后记录 `boundPeer(deviceId=服务端回传, host=socket 对端 IP, port=已发现端口, isClient=true, secret=自己生成的 secret)`，`attachSession(clientSide=true)`。
   6. 取消：发起方 `cancelOutgoingPair` 发 `pair_cancel` 并断开；服务端 `cancelIncomingPair` 或循环退出时回 `pair_result {ok:false, error:"cancelled"}` 并清理 `incomingPair`、`trustIncomingPair`。
 - 已绑定后的重连：客户端 `startReconnectLoop` → `tryConnect` 发 `hello {deviceId, secret}`；服务端 `handleHello` 校验 `boundPeer` 存在、`peer.isClient == false`、`senderId == peer.deviceId`、`secret == peer.secret`，失败回 `hello_fail` 并断开，成功回 `hello_ok` 后 `attachSession(clientSide=false)`。
 - 已知行为：**连接意外断开与对方主动解绑行为一致**——安卓 `onConnectionLost`、桌面 `readActiveLoop` 的 `finally` 都会调用 `resetBoundState` / `resetBoundStateSync(null)` 直接解除绑定并提示「连接已断开」。因此 `startReconnectLoop` 主要服务于「App/桌面重启后恢复客户端绑定」；已经建立过的会话一旦掉线会被解除，不会原地无限重连（远程中继也会一并停掉）。
+- 断开时的播放与页面行为：
+  - 两端 `resetBoundState` / `resetBoundStateSync` 在清理前先判断 `pauseOnDisconnect = activeSession != null && (mode == Flow || mode == Together)`；满足时调用本机 `player.pauseForSync()`，因此流转/一起听模式下无论是点「断开连接」发送 `unbind`、收到对方 `unbind`，还是心跳/连接意外断开，两侧都会各自暂停。`Independent` 模式不会触发暂停，互不干涉；`clearStaleBindingIfDisconnected` 这类没有活动会话（`activeSession == null`）的陈旧绑定清理不会误暂停。
+  - 桌面与安卓界面：连接成功后子路由归 `Home`；断开（`boundPeer == null`）时安卓 `App.kt` 用 `interconnectWasConnected` 记录「曾真正 Connected」，从连接态掉线/解绑时无条件把 `interconnectRouteName` 重置回 `Home`（选择模式首页），避免停在搜索/等待/远程等旧子页；桌面 `InterconnectPage.kt` 用 `LaunchedEffect(connected, peer)` 的 `wasConnected` 做同样处理，且未连接时不会把正在进行的搜索/等待发现页弹回。
 
 ## 远程互联（EasyTier 中继，仅安卓端）
 
@@ -80,11 +85,11 @@
 ## 播放同步时序与字段
 
 - 状态与持久化：`boundPeer`、`mode`、`outputDeviceId`、`linkState`；`linkLatencyMs` 为最近一次 `ping/pong` RTT（安卓用 `SystemClock.elapsedRealtime()`，桌面用 `System.currentTimeMillis()`；`seq` 与 `t` 都对上才计算，限 0..9999ms）。`chooseMode` / `setOutputDevice` 持久化后发消息；`mode != Flow` 时强制 `outputDeviceId=本机`；从别的模式切到 `Flow` 也会把 `outputDeviceId` 重置为本机。
-- 初始快照：`attachSession` 时重置 `lastRemoteRevision = -1`、清 `localReadyKey/peerReadyKey`、`protectedKey = player.current?.key`；谁发初始 `sync_state` 的判定 `send`：
-  - `Independent` 不发；
-  - `Flow` 当 `outputDeviceId == 本机` 发；
-  - `Together` 只有 `clientSide`（发起配对的一方）发。
-- `sync_state` 字段：`type/current/queue/isPlaying/positionMs/playMode/revision`。每次发送前 `revision = ++outgoingRevision`；接收端 `snapshot.revision <= lastRemoteRevision` 直接忽略。
+- 初始快照：`attachSession` 时重置 `lastRemoteRevision = -1`、清 `localReadyKey/peerReadyKey`、`protectedKey = player.current?.key`；`Flow` / `Together` 连接时**两端都发**初始 `sync_state`（带 `"initial": true`），`Independent` 不发也不应用。
+  - 接收端对 `initial` 快照按优先级比较：`(isPlaying, 有当前歌曲, 本端是否为该模式优选端)`，高者胜；优选端在 `Flow` 是输出端（`outputDeviceId == 本机`），在 `Together` 是客户端（`boundPeer.isClient == true`）。只有对端优先级更高才应用并更新 `lastRemoteRevision` / `schedulePrefetch`，否则忽略对端的初始快照。
+  - 效果：正在播放的一端连接后一定会把播放状态同步到另一端（`Flow` 中若输出端在播放则输出端胜出，非输出端只跟随静音；若输出端没在播放而非输出端在播放，则输出端接手该播放状态并实际发声；`Together` 谁在播放就采用谁的状态）；两端都没在播放时同步优选端（`Flow` 输出端 / `Together` 客户端）的当前歌曲与队列。两端同时播放时 `Flow` 输出端胜出、`Together` 客户端胜出，双方按同一规则比较因此不会互相覆盖。
+  - 已绑定的重连/重启恢复走同一逻辑，解决原先只有一端发快照导致另一端正在播放被空白快照清空的问题。
+- `sync_state` 字段：`type/current/queue/isPlaying/positionMs/playMode/revision`，初始快照额外带 `initial: true`（旧版忽略该字段，兼容）。每次发送前 `revision = ++outgoingRevision`；接收端 `snapshot.revision <= lastRemoteRevision` 直接忽略。
 - 发送时机：`player.stateChangeListener` 只在本机状态变化时触发（播放/暂停/切歌/seek/模式或队列变化等），**播放过程中不会周期性重发完整 `sync_state`**；连续进度靠 `sync_position`。
 - 歌曲编码 `encodeSong`：公共字段 `key/title/artist/album/durationMs`；在线 `kind="online"` + `onlineId/artworkUrl/remoteJson`；本地 `kind="local"` + `ownerId/formatInfo/addedAtMs`。本地 `key` 统一带所属设备前缀 `local:<ownerId>:<本机 key>`（自己的新歌补前缀，对端歌曲原样带回）。`decodeSong`：`owner == 自己` 去掉前缀还原本机 key（安卓 `file://`/`content://` 还原成 uri，`ms:<id>` 还原 id；桌面还原成 filePath），`owner` 为对端则保留 `local:<owner>:...` 并设 `ownerId`、id 取负；在线歌 `id` 用 `-onlineId.hashCode()`。在线歌的 `title/artist/album/durationMs/artworkUrl` 顶层字段为空时，两端 `decodeSong` 都会解析 `remoteJson` 的 `title/name`、`artist/singer`、`album/albumName`、`duration`（秒）与 `artwork/artworkUrl/picUrl` 兜底。
 - `playback_command` 字段：`action/from/to/positionMs`，可选 `song`、`songs`（同样走 `encodeSong`/`decodeSong`）。`Flow` 非输出端的本地播放操作会被 `commandInterceptor` 拦下（安卓 `ioScope.launch { sendCommand }`，桌面放 `commandQueue` + 后台循环消费）再发出去，本端不执行；输出端收到时只有 `activeSession` 是当前连接且 `mode == Flow && outputDeviceId == 本机` 才 `applyRemoteCommand`。
@@ -197,7 +202,7 @@
 
 ### 桌面端发送端与接收端协议
 
-1. 发送端 `startSyncAll(policy)`（`SyncFilePolicy.WithFiles` / `LinkOnly`）把歌单与曲库（`library.songs`）的歌曲按身份去重后准备条目：在线歌 `online:<onlineId>`；本地歌 `local:<key>`。`WithFiles` 为本地文件附 `fileId`、`size` 与流式 MD5 `hash`；`LinkOnly` 优先用 `OnlineMatchStore.get`，没有再 `OnlineMatcher.match`，未绑定的计入 `skipped`。`parseOnlineId` 失败的在线歌也计入跳过。
+1. 发送端 `startSyncAll(policy)`（`SyncFilePolicy`：`LinkOnly` 仅链接 / `LinkFirst` 有链接传链接、无链接传文件 / `WithFiles` 连文件一起传）把歌单与曲库（`library.songs`）的歌曲按身份去重后准备条目：在线歌 `online:<onlineId>`；本地歌 `local:<key>`。`WithFiles` 为本地文件附 `fileId`、`size` 与流式 MD5 `hash`（循环中检查协程取消）；`LinkOnly` 与 `LinkFirst` **只读取 `OnlineMatchStore` 已有绑定**，不再在整理阶段逐首调用 `OnlineMatcher` 搜索（旧实现会让“正在整理歌单与网络链接”卡很久）：有绑定就转成 `online` 链接条目（带 `sourceKey`），没有绑定时 `LinkOnly` 计入 `skipped`，`LinkFirst` 回退为传本地文件（条目字段与 `WithFiles` 相同，带齐标题/歌手/专辑/时长/格式/添加时间等元数据和属性）。`parseOnlineId` 失败的在线歌也计入跳过。两端进度弹窗在同步进行中都有「取消同步」按钮：`cancelSyncAll()` 取消 `syncJob`、发送 `sync_abort`，进度弹窗显示「同步已取消」。
 2. 发送 `sync_query {syncId, hashes:[{hash,size}]}`，接收端 `handleSyncQuery` 只对本机曲库与歌单中同大小的本地文件算 MD5，回 `sync_inventory {syncId, hashes:[...]}`。发送端等待上限 30 秒，超时按没有命中处理。
 3. 发送端把命中 hash 的条目标记 `existing: true` 并移除 `fileId`，不再传文件；歌单条目与库条目共用同一份 prepared entry（`preparedEntries`），重复歌曲只准备一次。
 4. `sync_begin {syncId, policy, playlists:[{id,name,songs:[...]}], songs:[...], skipped}` 后逐个发送 `sync_file_begin {syncId, fileId, size, name}` / `Chunk`（`sendFileChunk(fileId, ...)`，每 256KB 刷新一次 `SyncProgress`）/ `sync_file_end {syncId, fileId, size}`，最后 `sync_end {syncId}`，等待 `sync_result` 上限 60 秒。`sync_abort` 收到即 `abortIncomingSync("对方已取消同步")`（两端发送端都还没接出取消入口，仅协议支持）。
@@ -205,6 +210,10 @@
 6. 歌单并集 `playlists.applySynced(imported)`：同 id 歌单保留本机原有顺序，只追加本机缺失歌曲；曲库 `library.mergeSynced(added)` 合并并写回缓存。结果 `sync_result {syncId, ok, message, playlists, songs}`；提示文案统计新增 / 跳过已有 / 无法传输数量。
 7. 接收端进度条文件状态在 `IncomingFile` 里维护：`received < 0` 或长度不符计为未完成；只有 `completed` 的文件才会移动落盘。`abortIncomingSync(message)` 会关流、删 `sync_tmp/<syncId>`；`resetBoundStateSync` 时未完成的 `pendingSyncResult` / `pendingSyncInventory` 都会以失败完成，避免 UI 卡死在进度条。
 8. 新文件同步接收后只进曲库与歌单，不保证自动加入本地扫描文件夹；本地扫描范围由设置里的文件夹决定。
+
+- 歌单与曲库去重口径：桌面端 `PlaylistStore.applySynced` 与 `LibraryStore.mergeSynced` 除了按网络 `onlineId` / 本地 `key` 判重，还会用 `localOnlineSameSong`（标题归一化相同、时长差 ≤3 秒、歌手一致）把“本地一份 + 网络一份”视为同一首，保留本机已有条目（或先到条目），避免同步歌单后出现本地与网络重复。手动删除歌曲时 `PlaylistStore.removeKeys` 会同时清掉歌单里的本地与联网条目。
+- 桌面设置页「媒体文件夹」下方新增「去除重复歌曲」（从安卓调试页移植）：`LibraryStore.findDuplicates` 本地之间用 `strictSameSong`（标题、歌手、时长差 ≤2 秒），本地与联网条目之间用 `conservativeSameSong`（标题相同、时长差 ≤3 秒、歌手一致）；确认后 `applyDedupe` 删除冗余本地文件、移除重复联网条目并清理歌单。
+- 桌面歌单与媒体库关系对齐安卓：歌单里的歌曲必须存在于媒体库。加歌单前 `LibraryStore.ensureSongs` 先把歌曲加入媒体库（联网歌曲直接入库，本地歌曲要求文件存在）；媒体库删除、去重、重扫文件夹后调用 `PlaylistStore.retainSongs(library.songs)` 移除歌单里已不在媒体库的歌曲，并用媒体库中的最新歌曲对象刷新歌单条目；互联同步歌单时 `applySynced(imported, library.songs)` 也会把条目对齐到媒体库。
 
 ### 安卓发送端（已实现，按桌面接收端协议对齐）
 
@@ -215,8 +224,8 @@
 - 绑定关系：`OnlineMatchStore.get(appContext, song.key)`；`LinkOnly` 没有缓存时调用 `OnlineMatcher.matchOne(song)` 并写回 `OnlineMatchStore.put`，失败计入 `skipped`。
 - 条目格式与桌面一致：
   - 在线歌：`{kind:"online", onlineId, title, artist, album, durationMs, artworkUrl, remoteJson, addedAtMs, key}`；`onlineId` 需为 `<source>|<id>` 形式，否则跳过。桌面发送端同样带 `remoteJson/addedAtMs`；两端缺 `remoteJson` 时都会用 `synthesizeOnlineRaw` 生成最小插件条目，桌面接收端 `handleSyncEnd` 会存进歌曲，避免同步后在线歌曲无法解析播放地址。
-  - `LinkOnly` 本地歌转网络条目：`{kind:"online", onlineId, title, artist, album, durationMs, artworkUrl, remoteJson, addedAtMs, sourceKey}`（`remoteJson` 取绑定条目的 `rawJson`）。
-  - `WithFiles` 本地歌：`{kind:"local", fileId, fileName, size, hash, sourceKey, title, artist, album, durationMs, formatInfo, addedAtMs}`。安卓没有桌面 `File` 字段，文件通过 `keyToLocalUri(song.uri.ifBlank { song.key })` 解析：`inspectLocalUri(uri)` 用 `ContentResolver.openAssetFileDescriptor` 取 `length`（无效时按实际读取字节数），同时用 `ContentResolver.openInputStream` 流式算 MD5，读取失败或空内容计入 `skipped`；`fileName` 优先 `OpenableColumns.DISPLAY_NAME` 查询，其次 `uri.lastPathSegment`，兜底清洗后的歌名 + `extensionForUri`。
+  - `LinkOnly` / `LinkFirst` 已绑定本地歌转网络条目：`{kind:"online", onlineId, title, artist, album, durationMs, artworkUrl, remoteJson, addedAtMs, sourceKey}`（`remoteJson` 取绑定条目的 `rawJson`）。
+  - `WithFiles` 以及 `LinkFirst` 中未绑定的本地歌：`{kind:"local", fileId, fileName, size, hash, sourceKey, title, artist, album, durationMs, formatInfo, addedAtMs}`。安卓没有桌面 `File` 字段，文件通过 `keyToLocalUri(song.uri.ifBlank { song.key })` 解析：`inspectLocalUri(uri)` 用 `ContentResolver.openAssetFileDescriptor` 取 `length`（无效时按实际读取字节数），同时用 `ContentResolver.openInputStream` 流式算 MD5，读取失败或空内容计入 `skipped`；`fileName` 优先 `OpenableColumns.DISPLAY_NAME` 查询，其次 `uri.lastPathSegment`，兜底清洗后的歌名 + `extensionForUri`。
   - 桌面接收端按 `kind/onlineId/fileId/hash/size/sourceKey/title/artist/album/durationMs/artworkUrl/remoteJson/formatInfo/addedAtMs/fileName` 解析，不依赖安卓内部字段；本地文件条目的标题/歌手等直接取条目字段，音频内嵌封面/歌词由接收后播放时从文件读取。
 - 发送流程（与桌面逐字段对齐）：
   1. 检查 `boundPeer`、`activeSession`，已有发送任务运行时提示「正在同步中，请等待本次同步完成」；生成 `syncId = UUID.randomUUID()`；准备条目并按身份去重（在线 `online:<onlineId>`，本地 `local:<key>`，同曲多歌单只准备一次）。
@@ -226,13 +235,13 @@
 - `handleActiveMessage` 已接：`sync_inventory` → 完成 `pendingSyncInventory`；`sync_result` → 完成 `pendingSyncResult`；`sync_abort` → 以 `ok=false, message="对方已取消同步"` 完成 `pendingSyncResult`。
 - 断连清理：安卓 `resetBoundState` 与 `release` 会取消 `syncJob`、以失败完成 `pendingSyncInventory`/`pendingSyncResult`，`resetBoundState` 同时 `onMain { syncProgress = null }`，避免进度弹窗卡住；`finally` 里仅当仍是本次 deferred 时才清空 `pendingSyncResult`。
 - 线程：`runSyncAll` 在 `ioScope`（`Dispatchers.IO`）执行，socket 写入和文件哈希/读取都不在主线程。
-- 界面入口：`InterconnectPage.kt` 的 `BoundInterconnectView` 已删除两个置灰占位项与多余的「加入网易云一起听」，替换为「同步全部数据」入口（`sub` 显示同步状态/目标设备，`canSync = linkState == Connected && !isSyncing`）；点击弹出 `SyncChoiceDialog` 选择 `SyncFilePolicy.LinkOnly` / `WithFiles`（默认 `LinkOnly`），同步中/完成展示 `SyncProgressDialog`（进度条、文件计数、当前文件名、成功/失败文案与「关闭」）。
+- 界面入口：`InterconnectPage.kt` 的 `BoundInterconnectView` 已删除两个置灰占位项与多余的「加入网易云一起听」，替换为「同步全部数据」入口（`sub` 显示同步状态/目标设备，`canSync = linkState == Connected && !isSyncing`）；点击弹出 `SyncChoiceDialog` 选择 `SyncFilePolicy.LinkOnly` / `LinkFirst` / `WithFiles`（默认 `LinkOnly`），同步中/完成展示 `SyncProgressDialog`（进度条、文件计数、当前文件名、成功/失败文案与「关闭」）。「同步全部数据」入口只在局域网连接时显示，远程中继绑定（`manager.isRemoteConnection`，即 `boundRemote`）时隐藏。
 - 尚未实现接收端：安卓未实现 `handleSyncQuery/Begin/FileBegin/Chunk/FileEnd/End`，若以后要支持安卓 ↔ 安卓整库同步，需要把桌面接收端对应逻辑移植到安卓并接入 `PlaylistStore.applySynced`/`LibraryState.mergeSynced`。
 
 ## 页面入口约束（最近需求）
 
 - 「加入网易云一起听」只保留在互联首页（安卓 `HomeInterconnectView` / 桌面 `HomeInterconnectView`）；安卓 `BoundInterconnectView` 的多余入口已删除，连接后/已绑定页不再显示。
-- 桌面互联页「同步全部数据」入口在已绑定页；安卓 `BoundInterconnectView` 的置灰占位项已替换为真实「同步全部数据」入口，并带策略选择弹窗 `SyncChoiceDialog` 与进度弹窗 `SyncProgressDialog`。
+- 桌面互联页「同步全部数据」入口在已绑定页（桌面无远程中继，始终为局域网）；安卓 `BoundInterconnectView` 的「同步全部数据」入口带策略选择弹窗 `SyncChoiceDialog` 与进度弹窗 `SyncProgressDialog`，远程连接时入口隐藏。
 - 桌面多选操作栏 `SelectionBar` 已完成「匹配网络歌曲」（`onMatchOnline`/`matchOnlineEnabled`，图标 `Glyph.Link`），`LibraryPage`/`PlaylistDetailPage`/`HistoryPage` 均已接入 `App.kt` 的 `startAutoMatch`。
 
 ## 免密设备
@@ -241,12 +250,31 @@
 - 服务端收到 `pair_request` 时，若对方 `deviceId` 已在免密列表，跳过验证码与配对弹窗，直接回 `pair_result ok` 并建立会话（`addTrustedDevice` 会更新名称或移到列表末尾）。
 - 普通配对弹窗的「此后无需输入配对码」对应临时状态 `trustIncomingPair`，不持久化；仅验证码正确且勾选时才把对方加入免密列表。弹窗取消、配对失败或连接重置时清空该临时状态与免密列表的当前勾选。
 - 桌面端 `setIncomingTrust` 只在 `incomingPair != null` 时生效；远程配对不走免密检查（直接免码），两端 `Together`。
-- 桌面端入口：互联首页与已绑定页的「免密设备」，列表页可逐个「移除」；安卓在互联页「免密设备」层级，`removeTrustedDevice` 立即取消授权并持久化。
+- 免密设备列表交互（两端一致）：每行右侧显示横三点（`Glyph.More`），点击弹出中央菜单（桌面 `CenterOptionDialog` / 安卓 `AppOptionDialog`），选项为「重命名」「设为我的设备 / 取消设为我的设备」「取消免密」，当前已是我的设备时高亮该项。桌面入口在互联首页与已绑定页的「免密设备」，安卓在互联页「免密设备」层级。
+- 重命名：`TrustedDevice` 新增 `remark`（本地备注名，默认空，持久化字段 `remark`；安卓 `trusted_devices` 数组项同样含 `remark`）。`displayName = remark.ifBlank { name }`，列表、菜单标题、侧栏“我的设备”和 `myDevice.name` 都显示 `displayName`；`addTrustedDevice` 更新真实设备名时保留已有 `remark`，`renameTrustedDevice(deviceId, remark)` 只改本地备注并同步更新 `myDevice.name`，不通过网络发给对方。侧栏“我的设备”入口直接显示 `myDevice.name`，不加前缀。
+- `removeTrustedDevice(deviceId)`：从 `trustedDevices` 移除并持久化；若移除的正是当前 `myDevice`，同时清空 `myDevice`、停掉网络监听，并向仍连接的对方发 `my_device_clear`。
+
+### 我的设备（双向绑定）
+
+- 数据：`MyDevice {deviceId, name, host, port}`，两端同一时间只允许一个。桌面持久化在 `interconnect.json` 的 `myDevice` 对象；安卓在 SharedPreferences `interconnect` 的 `my_device`（JSON 字符串）。
+- 设为 / 取消：
+  - `setMyDevice(device)`：写入 `myDevice` 并持久化、启动网络监听、toast「已设为我的设备」；**不关闭现有连接**。若当前连接的正是该设备则发 `my_device_set {deviceId, name}`（本机 id/名称）；若当前没有任何连接则立刻 `connectMyDeviceNow(auto = false)` 尝试一次；若连接的是别的设备则只记录状态，不打断当前连接。
+  - `clearMyDevice()`：清空 `myDevice`、停网络监听、toast「已取消设为我的设备」；若当前连接的正是它则发 `my_device_clear {deviceId}`。
+- 双向同步（`handleActiveMessage`，只在 `activeSession === conn` 时生效）：
+  - `my_device_set {deviceId, name}`：把对方加入 `trustedDevices`；若本机 `myDevice == null` 或就是对方，则写入 `myDevice`（host/port 取当前 `boundPeer`，名称取消息里的 name）并启动网络监听。
+  - `my_device_clear {deviceId}`：若本机 `myDevice.deviceId == deviceId` 则清空并停网络监听。
+  - `attachSession` 建会话后：若 `boundPeer.deviceId == myDevice.deviceId`，更新 `myDevice` 的 host/port/name 并持久化，然后发送 `my_device_set`，保证双方状态一致。
+- 智能触发（不常驻扫描，节省资源）：
+  - 应用启动后延迟 1.5 秒 `connectMyDeviceNow(auto = true)`；
+  - 应用回到前台 / 桌面窗口重新获得焦点（安卓 `Lifecycle.Event.ON_START`，桌面 `LaunchedEffect` + `windowGainedFocus`）调用 `onAppForeground()` → `connectMyDeviceNow(auto = true)`；
+  - 网络变化监听 `startNetworkWatch()`：每 5 秒只比较 `localNetworkSignature()`（本机非 loopback IPv4 网卡 + IP 列表，不发任何网络包），签名变化才自动尝试连接；
+  - 侧栏底部入口：绑定后显示设备名字（`Glyph.Devices`，不显示“我的设备”前缀），点击 `connectMyDeviceNow(auto = false)` 立即尝试；右侧 8dp 状态圆点：绿色 `isMyDeviceConnected`（与 myDevice 处于 Connected），黄色 `myDeviceConnecting`（正在短时扫描/连接），灰色为未连接；点击时若 `hasActiveOrConnectingLink` 为真（已有会话、正在配对/连接）则不弹任何提示，直接跳到互联页；
+  - `connectMyDeviceNow`：已存在 `activeSession` / `outgoingPair` / `pairJob` 时直接返回（不打断现有连接）；自动触发 8 秒节流 `lastMyDeviceAutoAttemptAt`；若 `boundPeer` 是陈旧绑定先 `clearStaleBindingIfDisconnected()`；随后 `discoverMyDevice(target, timeoutMs)` 短时发 UDP `discover`（广播 + 若记录过 `host` 则单播到该地址，2.5s/4s 超时），只接受 `deviceId == target.deviceId` 的 `offer`，找到后再 `requestPair(found, asMyDevice = true, silent = auto)`。手动触发无响应时 toast「未找到「名称」，请确认两台设备在同一局域网」；自动触发静默失败。
 
 ## 数据文件与排查
 
 - 桌面数据目录：`%APPDATA%\Mizu`
-  - `interconnect.json`：`deviceId`（UUID，首次生成）、`boundPeer`、`mode`、`outputDeviceId`、`trustedDevices`；设备名取 `COMPUTERNAME` / hostname，兜底「Windows 设备」
+  - `interconnect.json`：`deviceId`（UUID，首次生成）、`boundPeer`、`mode`、`outputDeviceId`、`trustedDevices`、`myDevice`；设备名取 `COMPUTERNAME` / hostname，兜底「Windows 设备」
   - `interconnect_cache/`：远程歌曲文件缓存（`index.json` 索引 + `<SHA-256(key)>.<ext>` 文件 + `.part` 临时文件）
   - `synced_files/`：整库同步收到的音频
   - `sync_tmp/`：同步中的临时分块（`<syncId>/<fileId>.part`），完成后清理
@@ -258,11 +286,12 @@
   - SharedPreferences `interconnect`：
     - 绑定：`peer_id`、`peer_name`、`peer_host`、`peer_port`、`peer_is_client`、`peer_secret`、`mode`、`output_device`（`persistBinding` / `persistMode` / `clearBindingPrefs`）
     - 免密：`trusted_devices`（JSON 数组）
+    - 我的设备：`my_device`（JSON 对象 `{deviceId, name, host, port}`，`loadMyDevice` / `saveMyDevice`）
     - 远程：`remote_relay_nodes`（用户自定义节点）、`peer_remote`、`remote_network_name`、`remote_network_secret`、`remote_host_ip`、`remote_server_port`、`remote_relay_nodes_cache`（绑定时的节点快照，`persistRemoteBinding` / `clearRemoteBindingPrefs`）
     - `device_id` 仅在 `Settings.Secure.ANDROID_ID` 为空时作为兜底；设备名由 `Build.MANUFACTURER` / `MODEL` 拼出，兜底「Android 设备」
   - `filesDir/interconnect_cache/`：同桌面结构（含 `index.json`）；`filesDir/interconnect_debug.log` 调试日志
   - `release()` 只在应用真正退出时调用：停服务端、取消所有 loop、停远程隧道 `stopNow`、清监听器；中途离开互联页只 `setDiscoverable(false)`，不会释放内存里的 `boundPeer`/会话。
-- 安卓调试日志：`context.filesDir/interconnect_debug.log`（`InterconnectDebug`），记录文件请求失败、在线解析失败、MediaPlayer 错误等。常见判断：
+- 安卓调试日志：`context.filesDir/interconnect_debug.log`（`InterconnectDebug`），记录文件请求失败、在线解析失败、MediaPlayer 错误及初始 `sync_state` 比较（`初始 sync_state 比较 rev=... local=... remote=... mode=... preferred=...`）等；桌面日志在 `%APPDATA%\Mizu\interconnect_debug.log`（含 `sync_state initial compare ...` / `sync_state apply ...` 等）。发现相关日志以 `discover` / `discovery` 开头，记录 `setDiscoverable`、responder 绑定/收到 `discover`/被 `boundPeer` 或自身过滤/发出 `offer`、搜索目标地址、单播探测发送数与失败数、收到的 `offer`，用于判断是广播被隔离、端口被占用还是被旧绑定拦下。常见判断：
   - `发送 file_request 失败: null` → 主线程写 socket，检查调用链是否切到 IO。
   - `startRemoteLocal 无法获取歌曲文件` → 缓存与临时传输都失败，结合上一行判断是断连还是对方拒绝/文件不存在。
   - `收到 file_request` 后没有 `serveFile 开始` → 对端 key 解析不到本地 URI 或远程绑定被拒绝（远程下 `serveFile 会直接回 file_error`）。

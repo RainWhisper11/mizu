@@ -31,7 +31,7 @@ class PlayerController(val player: DesktopPlayer) {
     val queue: List<Song> get() = player.queue
     val isPlaying: Boolean get() = player.isPlaying
     val positionMs: Long get() = player.positionMs
-    val lyricPositionMs: Long get() = player.positionMs
+    val lyricPositionMs: Long get() = player.lyricPositionMs
     val durationMs: Long get() = player.durationMs
     val playMode: PlayMode get() = player.playMode
 
@@ -96,14 +96,26 @@ class PlayerController(val player: DesktopPlayer) {
     fun seekTo(ms: Long) = player.seekTo(ms)
     fun cyclePlayMode() = player.cyclePlayMode()
 
+    val heartbeatMode: Boolean get() = player.heartbeatMode
+    fun useHeartbeatMode(on: Boolean) = player.useHeartbeatMode(on)
+    fun replaceQueueKeepingCurrent(songs: List<Song>) = player.replaceQueueKeepingCurrent(songs)
+    fun clearQueue() = player.clearQueue()
+    fun playFromQueue(song: Song) = player.playFromQueue(song)
+    fun playAt(index: Int) = player.playAt(index)
+    fun moveInQueue(from: Int, to: Int) = player.moveInQueue(from, to)
+    fun removeFromQueue(index: Int) = player.removeFromQueue(index)
+    fun removeFromQueue(song: Song) = player.removeFromQueue(song)
+
     /** 当前正在唱的那一行（用于迷你播放条滚动歌词） */
-    fun currentLyricLine(leadMs: Long): String? {
+    fun currentLyric(leadMs: Long): com.rainw.mizu.desktop.data.LyricLine? {
         val data = lyrics ?: return null
         if (!data.synced) return null
-        val index = data.indexAt(positionMs + leadMs)
+        val index = data.indexAt(lyricPositionMs + leadMs)
         if (index < 0) return null
-        return data.lines.getOrNull(index)?.text?.takeIf { it.isNotBlank() }
+        return data.lines.getOrNull(index)?.takeIf { it.text.isNotBlank() }
     }
+
+    fun currentLyricLine(leadMs: Long): String? = currentLyric(leadMs)?.text
 
     /** 设置定时停止，extendToTrackEnd 为 true 时表示播完当前歌曲后停止 */
     fun setSleepTimer(minutes: Int, extendToTrackEnd: Boolean) {

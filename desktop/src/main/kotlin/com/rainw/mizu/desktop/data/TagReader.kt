@@ -20,7 +20,8 @@ data class TagInfo(
 object TagReader {
 
     fun read(file: File): TagInfo? = runCatching {
-        val audio = AudioFileIO.read(file)
+        // 扩展名与实际容器不一致时按文件头魔数兜底识别
+        val audio = runCatching { AudioFileIO.read(file) }.getOrElse { AudioFileIO.readMagic(file) }
         val tag = runCatching { audio.tag }.getOrNull()
         val header = runCatching { audio.audioHeader }.getOrNull()
         val title = runCatching { tag?.getFirst(FieldKey.TITLE) }.getOrNull()?.trim()?.ifBlank { null }

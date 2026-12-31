@@ -346,64 +346,177 @@ fun AppOptionDialog(
         }
     }
 
-    Dialog(onDismissRequest = { startFadeOut() }) {
-        Column(
+    Dialog(
+        onDismissRequest = { startFadeOut() },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        val view = LocalView.current
+        LaunchedEffect(view) {
+            val window = (view.parent as? DialogWindowProvider)?.window ?: return@LaunchedEffect
+            window.setLayout(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            window.setDimAmount(0f)
+        }
+        // 遮罩和弹窗共用同一个 progress，关闭时同步淡出，不会先等弹窗动画结束再收遮罩
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .graphicsLayer { alpha = progress }
-                .clip(RoundedCornerShape(20.dp))
-                .background(SaltTheme.colors.popup)
-                .padding(vertical = 12.dp)
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.32f * progress))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = { startFadeOut() }
+                ),
+            contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = title,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
-                fontSize = 17.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Box(
+            Column(
                 modifier = Modifier
+                    .padding(horizontal = 24.dp)
+                    .widthIn(max = 340.dp)
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .height(1.dp)
-                    .background(SaltTheme.colors.stroke)
-            )
-            if (!message.isNullOrBlank()) {
+                    .graphicsLayer { alpha = progress }
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(SaltTheme.colors.popup)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {}
+                    .padding(vertical = 12.dp)
+            ) {
                 Text(
-                    text = message,
-                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 10.dp),
-                    color = SaltTheme.colors.subText,
-                    fontSize = 13.sp
+                    text = title,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold
                 )
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-            // 居中弹窗没有滑出动画：选中后自己负责「弹窗淡完 → 执行选择 → 关闭」，
-            // 不能再让浮层的淡出逻辑提前关闭弹窗（会把还没执行的选择一起取消掉）
-            CompositionLocalProvider(LocalSheetFadeOut provides {}) {
-                options.forEach { (value, label) ->
-                    val picked = value == selected
-                    AppBottomSheetItem(
-                        actionDelayMs = 0L,
-                        onClick = {
-                            if (!closing) {
-                                closing = true
-                                scope.launch {
-                                    delay(SHEET_FADE_MS.toLong())
-                                    onPick(value)
-                                    onDismissRequest()
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .height(1.dp)
+                        .background(SaltTheme.colors.stroke)
+                )
+                if (!message.isNullOrBlank()) {
+                    Text(
+                        text = message,
+                        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 10.dp),
+                        color = SaltTheme.colors.subText,
+                        fontSize = 13.sp
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                // 居中弹窗没有滑出动画：选中后自己负责「弹窗淡完 → 执行选择 → 关闭」，
+                // 不能再让浮层的淡出逻辑提前关闭弹窗（会把还没执行的选择一起取消掉）
+                CompositionLocalProvider(LocalSheetFadeOut provides {}) {
+                    options.forEach { (value, label) ->
+                        val picked = value == selected
+                        AppBottomSheetItem(
+                            actionDelayMs = 0L,
+                            onClick = {
+                                if (!closing) {
+                                    closing = true
+                                    scope.launch {
+                                        delay(SHEET_FADE_MS.toLong())
+                                        onPick(value)
+                                        onDismissRequest()
+                                    }
                                 }
                             }
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (picked) SaltTheme.colors.highlight else SaltTheme.colors.text,
+                                fontSize = 15.sp
+                            )
                         }
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (picked) SaltTheme.colors.highlight else SaltTheme.colors.text,
-                            fontSize = 15.sp
-                        )
                     }
                 }
+                Spacer(modifier = Modifier.height(6.dp))
             }
-            Spacer(modifier = Modifier.height(6.dp))
+        }
+    }
+}
+
+/**
+ * 通用居中弹窗容器：遮罩、淡入淡出与轻微缩放统一在这里处理，
+ * 自定义内容弹窗（按键设置、提示等）直接复用，保证与选项弹窗动效一致。
+ * content 收到 close 回调：传入关闭后的动作，动画结束后执行再真正关闭。
+ */
+@Composable
+fun AppCenterDialog(
+    onDismissRequest: () -> Unit,
+    content: @Composable (close: (() -> Unit) -> Unit) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var closing by remember { mutableStateOf(false) }
+    val progress by animateFloatAsState(
+        targetValue = if (closing) 0f else 1f,
+        animationSpec = tween(SHEET_FADE_MS),
+        label = "centerDialogProgress"
+    )
+    val scale by animateFloatAsState(
+        targetValue = if (closing) 0.94f else 1f,
+        animationSpec = tween(200, easing = SheetSlideEasing),
+        label = "centerDialogScale"
+    )
+    fun close(after: () -> Unit) {
+        if (closing) return
+        closing = true
+        scope.launch {
+            delay(SHEET_FADE_MS.toLong())
+            after()
+            onDismissRequest()
+        }
+    }
+    Dialog(
+        onDismissRequest = { close {} },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        val view = LocalView.current
+        LaunchedEffect(view) {
+            val window = (view.parent as? DialogWindowProvider)?.window ?: return@LaunchedEffect
+            window.setLayout(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            window.setDimAmount(0f)
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.32f * progress))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = { close {} }
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .padding(horizontal = 24.dp)
+                    .widthIn(max = 340.dp)
+                    .fillMaxWidth()
+                    .graphicsLayer {
+                        alpha = progress
+                        scaleX = scale
+                        scaleY = scale
+                    }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {}
+            ) {
+                content(::close)
+            }
         }
     }
 }

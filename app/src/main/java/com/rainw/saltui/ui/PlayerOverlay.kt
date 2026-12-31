@@ -191,6 +191,7 @@ fun PlayerOverlay(
             else -> PlayerLayoutMode.PhonePortrait
         }
         val landscapePhone = layoutMode == PlayerLayoutMode.PhoneLandscape
+        val tablet = layoutMode == PlayerLayoutMode.Tablet
         // 手机横屏忽略左右安全区，按全屏宽度排布，队列页也与播放页右侧控件区对齐
         val landscapeContentWidth = screenWidth
 
@@ -295,6 +296,9 @@ fun PlayerOverlay(
                 // 流体背景在队列切换时保持不动，只有上层的页面内容在移动
                 .graphicsLayer { alpha = imageAlpha }
                 .clip(RoundedCornerShape(cornerDp * cornerFactor))
+                // 交叉淡入淡出期间两层半透明叠加，底下的浅色主题页面底色会透上来发白，
+                // 所以先垫一层深色底，保证换色过程只在暗色之间过渡
+                .background(FluidBaseColor)
         ) {
             Crossfade(
                 targetState = backdropArt,
@@ -325,8 +329,8 @@ fun PlayerOverlay(
                 .graphicsLayer {
                     alpha = contentAlpha
                     // 队列页在播放页下方：上滑时播放页整体上移出屏，队列从底部跟进；
-                    // 手机横屏只有右侧控件区移动（在 PlayerScreen 内处理），封面保持不动
-                    translationY = if (landscapePhone) surfaceTop else surfaceTop - queueProgress.value * screenHeight
+                    // 手机横屏 / 平板只有右侧区域移动（在 PlayerScreen 内处理），封面保持不动
+                    translationY = if (landscapePhone || tablet) surfaceTop else surfaceTop - queueProgress.value * screenHeight
                 }
                 .clip(RoundedCornerShape(cornerDp * cornerFactor))
                 // 手势挂在这一层：随面板移动，收起面板上方露出媒体库的区域不再拦截触摸
@@ -425,6 +429,17 @@ fun PlayerOverlay(
                     .offset {
                         IntOffset(
                             (landscapeContentWidth * PlayerLandscapeCoverWeight).roundToInt(),
+                            ((1f - queueProgress.value) * screenHeight).roundToInt()
+                        )
+                    }
+            } else if (tablet) {
+                // 平板队列只占右侧歌词区：封面区保持可见，列表从右侧面板底部滑入
+                Modifier
+                    .fillMaxHeight()
+                    .width(with(density) { (screenWidth * PlayerTabletRightWeight).toDp() })
+                    .offset {
+                        IntOffset(
+                            (screenWidth * PlayerTabletLeftWeight).roundToInt(),
                             ((1f - queueProgress.value) * screenHeight).roundToInt()
                         )
                     }

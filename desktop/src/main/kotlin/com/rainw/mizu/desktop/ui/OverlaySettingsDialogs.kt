@@ -65,7 +65,7 @@ private fun OverlaySettingsDialogFrame(
     onDismiss: () -> Unit,
     content: @Composable () -> Unit
 ) {
-    Dialog(onDismissRequest = onDismiss) {
+    AppDialog(onDismiss = onDismiss) { close ->
         Column(
             modifier = Modifier
                 .width(460.dp)
@@ -87,7 +87,7 @@ private fun OverlaySettingsDialogFrame(
                 )
                 GlyphButton(
                     glyph = Glyph.Close,
-                    onClick = onDismiss,
+                    onClick = close,
                     size = 36.dp,
                     iconSize = 18.dp,
                     tint = SaltTheme.colors.subText
@@ -114,12 +114,14 @@ fun ProgressBarDialog(
     val themeHighlight = SaltTheme.colors.highlight
     val effectiveColor = if (style.colorArgb == 0) themeHighlight else Color(style.colorArgb)
     var showColorDialog by remember { mutableStateOf(false) }
+    val scrollState = rememberScrollState()
 
     OverlaySettingsDialogFrame(title = "顶部进度条", onDismiss = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
+                .smoothScroll(scrollState)
+                .verticalScroll(scrollState)
                 .padding(bottom = 16.dp)
         ) {
             ItemSwitcher(
@@ -191,12 +193,14 @@ fun LyricOverlayDialog(
     val effectiveColor = if (style.colorArgb == 0) themeHighlight else Color(style.colorArgb)
     var showColorDialog by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
+    val scrollState = rememberScrollState()
 
     OverlaySettingsDialogFrame(title = "悬浮窗歌词", onDismiss = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
+                .smoothScroll(scrollState)
+                .verticalScroll(scrollState)
                 .padding(bottom = 16.dp)
         ) {
             ItemSwitcher(
@@ -433,7 +437,7 @@ fun OverlayColorDialog(
         hex = String.format("#%06X", 0xFFFFFF and Color.hsv(h, s, v).toArgb())
     }
 
-    Dialog(onDismissRequest = onDismiss) {
+    AppDialog(onDismiss = onDismiss) { close ->
         Column(
             modifier = Modifier
                 .width(300.dp)
@@ -493,10 +497,11 @@ fun OverlayColorDialog(
                             } else {
                                 SaltTheme.colors.subText
                             },
-                            fontSize = 15.sp
+                            fontSize = 15.sp,
+                            fontFamily = AppFontFamily
                         ),
                         cursorBrush = SolidColor(SaltTheme.colors.highlight),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().trackTextInputFocus()
                     )
                 }
             }
@@ -536,7 +541,7 @@ fun OverlayColorDialog(
                 DialogActionButton(
                     text = "取消",
                     color = SaltTheme.colors.subText,
-                    onClick = onDismiss
+                    onClick = close
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 DialogActionButton(

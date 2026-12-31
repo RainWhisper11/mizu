@@ -15,8 +15,8 @@ android {
         applicationId = "com.rainw.rainwy"
         minSdk = 29
         targetSdk = 36
-        versionCode = 25
-        versionName = "0.4.7"
+        versionCode = 26
+        versionName = "0.5.0"
 
         ndk {
             // 远程互联内置的 EasyTier 原生库只有 arm64 版本
@@ -73,6 +73,8 @@ dependencies {
     implementation("org.mozilla:rhino:1.7.15")
     // 离线假名标注：纯 Java 形态素分析 + IPADIC 词典（Apache-2.0）
     implementation("com.atilika.kuromoji:kuromoji-ipadic:0.9.0")
+    // 实验性播放器背景取色：Google Material Color Utilities（KMP 移植版，Apache-2.0 / MIT）
+    implementation("com.materialkolor:material-color-utilities-android:4.1.1")
     implementation("io.github.moriafly:salt-ui:2.8.6")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.material:material-icons-extended:1.7.8")

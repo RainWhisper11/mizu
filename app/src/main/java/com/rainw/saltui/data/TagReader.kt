@@ -325,8 +325,17 @@ object TagReader {
                 val limit = min(bytes.size - 12, index + 4096)
                 while (cursor < limit) {
                     if (matches(bytes, cursor, DATA_MARKER)) {
+                        // 按 data box 自身长度截取正文，避免把后面其它 atom 的二进制数据当成歌词尾部
+                        val boxSize = beInt(bytes, cursor - 4)
                         val start = cursor + 12
-                        val text = String(bytes, start, limit - start, Charsets.UTF_8)
+                        val payload = boxSize - 16
+                        if (payload <= 0) break
+                        val end = min(bytes.size, start + payload)
+                        if (end <= start) break
+                        // data box 的 type indicator：1 = UTF-8，2 = UTF-16BE
+                        val textType = beInt(bytes, cursor + 4) and 0xFFFFFF
+                        val charset = if (textType == 2) Charsets.UTF_16BE else Charsets.UTF_8
+                        val text = String(bytes, start, end - start, charset)
                             .replace("\u0000", "")
                             .trim()
                         if (text.isNotEmpty()) return text

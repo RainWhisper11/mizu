@@ -1,6 +1,7 @@
 package com.rainw.mizu.desktop.ui
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -41,6 +42,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
@@ -51,10 +53,21 @@ import com.moriafly.salt.ui.Text
 import com.sun.jna.Library
 import com.sun.jna.Memory
 import com.sun.jna.Native
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.swing.Swing
 import java.awt.Frame
+import java.awt.GraphicsEnvironment
 import java.awt.MouseInfo
+import java.awt.Rectangle
 import java.awt.Toolkit
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
 import java.awt.event.WindowStateListener
+import kotlin.math.roundToInt
 
 /** 自绘标题栏高度 */
 val TitleBarHeight = 40.dp
@@ -73,13 +86,13 @@ private val dwmApi: DwmApi? by lazy {
     runCatching { Native.load("dwmapi", DwmApi::class.java) }.getOrNull()
 }
 
-/** 让 Windows 11 为无边框窗口绘制系统圆角与投影；旧系统不支持时静默忽略 */
-fun applyRoundedWindowCorners(window: ComposeWindow) {
+/** 切换无边框窗口的 DWM 圆角偏好：2 = 圆角，1 = 直角（最大化时使用） */
+private fun setWindowCornerPreference(window: ComposeWindow, preference: Int) {
     val handle = window.windowHandle
     if (handle == 0L) return
     val api = dwmApi ?: return
     runCatching {
-        val value = Memory(4).apply { setInt(0, 2) } // 2 = DWMWCP_ROUND
+        val value = Memory(4).apply { setInt(0, preference) }
         try {
             // 33 = DWMWA_WINDOW_CORNER_PREFERENCE
             api.DwmSetWindowAttribute(handle, 33, value, 4)
@@ -89,32 +102,201 @@ fun applyRoundedWindowCorners(window: ComposeWindow) {
     }
 }
 
+/** 让 Windows 11 为无边框窗口绘制系统圆角与投影；旧系统不支持时静默忽略 */
+fun applyRoundedWindowCorners(window: ComposeWindow) {
+    setWindowCornerPreference(window, 2) // 2 = DWMWCP_ROUND
+}
+
+private val WindowBoundsEasing = CubicBezierEasing(0.2f, 0.9f, 0.25f, 1f)
+
 private fun isWindowMaximized(window: ComposeWindow): Boolean {
-    if ((window.extendedState and Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH) return true
-    return false
+    return (window.extendedState and Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH
+}
+
+/**
+ * 自绘标题栏的最大化/还原控制。
+ * Windows 上由 NativeWindowFrame 补齐标题栏样式位后，直接走系统原生最大化和还原动画，
+ * 最大化的位置与大小由 WM_GETMINMAXINFO 限制在显示器工作区内；
+ * 非 Windows 或原生安装失败时，回退到手动工作区边界动画。
+ */
+class WindowMaximizeController internal constructor(
+    private val window: ComposeWindow,
+    private val scope: CoroutineScope
+) {
+    var maximized by mutableStateOf(isWindowMaximized(window))
+        private set
+    private var normalBounds: Rectangle? = null
+    private var animationJob: Job? = null
+    private var transitionResetJob: Job? = null
+    private var animating = false
+
+    private val stateListener = WindowStateListener { event ->
+        val nowMaximized = (event.newState and Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH
+        maximized = nowMaximized
+        setWindowCornerPreference(window, if (nowMaximized) 1 else 2)
+        if (!nowMaximized && !animating) normalBounds = null
+    }
+
+    private val componentListener = object : ComponentAdapter() {
+        override fun componentMoved(e: ComponentEvent) {
+            updateNormalBounds()
+        }
+
+        override fun componentResized(e: ComponentEvent) {
+            updateNormalBounds()
+        }
+    }
+
+    private fun updateNormalBounds() {
+        if (!maximized && !animating && !isWindowMaximized(window) &&
+            (window.extendedState and Frame.ICONIFIED) == 0 && window.isVisible
+        ) {
+            normalBounds = Rectangle(window.bounds)
+        }
+    }
+
+    init {
+        window.addWindowStateListener(stateListener)
+        window.addComponentListener(componentListener)
+    }
+
+    private fun workArea(): Rectangle {
+        val gc = window.graphicsConfiguration
+            ?: return GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
+        val screen = gc.bounds
+        val insets = Toolkit.getDefaultToolkit().getScreenInsets(gc)
+        return Rectangle(
+            screen.x + insets.left,
+            screen.y + insets.top,
+            (screen.width - insets.left - insets.right).coerceAtLeast(1),
+            (screen.height - insets.top - insets.bottom).coerceAtLeast(1)
+        )
+    }
+
+    fun toggle() {
+        if (NativeWindowFrame.isInstalled(window.windowHandle)) {
+            animationJob?.cancel()
+            animationJob = null
+            animating = false
+            val maximizing = !isWindowMaximized(window)
+            if (maximizing) normalBounds = Rectangle(window.bounds)
+            maximized = maximizing
+            window.extendedState = if (maximizing) {
+                window.extendedState or Frame.MAXIMIZED_BOTH
+            } else {
+                window.extendedState and Frame.MAXIMIZED_BOTH.inv()
+            }
+            return
+        }
+        if (maximized) restoreAnimated() else maximizeAnimated()
+    }
+
+    private fun maximizeAnimated() {
+        animationJob?.cancel()
+        val from = Rectangle(window.bounds)
+        // 还原动画中途再次最大化时沿用原来的普通窗口边界
+        val targetNormal = normalBounds ?: from
+        normalBounds = targetNormal
+        maximized = true
+        animateBounds(from, workArea()) {
+            // 最大化后去掉圆角，避免四角露出桌面
+            setWindowCornerPreference(window, 1)
+        }
+    }
+
+    private fun restoreAnimated() {
+        animationJob?.cancel()
+        val target = normalBounds
+        if (target == null) {
+            maximized = false
+            return
+        }
+        val from = Rectangle(window.bounds)
+        maximized = false
+        animateBounds(from, target) {
+            normalBounds = null
+            setWindowCornerPreference(window, 2)
+        }
+    }
+
+    /** 最大化状态下拖动标题栏：取消动画并立刻回到普通窗口尺寸，由标题栏继续拖动 */
+    fun restoreForDrag(): Boolean {
+        if (!isWindowMaximized(window) && !maximized) return false
+        animationJob?.cancel()
+        animationJob = null
+        animating = false
+        val target = normalBounds
+        maximized = false
+        val hwnd = window.windowHandle
+        val native = NativeWindowFrame.isInstalled(hwnd)
+        if (native) {
+            // 直接切换为普通窗口，不播放系统还原动画，随后由拖动逻辑接管窗口位置
+            transitionResetJob?.cancel()
+            NativeWindowFrame.setTransitionsDisabled(hwnd, true)
+            window.extendedState = window.extendedState and Frame.MAXIMIZED_BOTH.inv()
+        }
+        if (target != null) window.bounds = target
+        normalBounds = target
+        setWindowCornerPreference(window, 2)
+        if (native) {
+            transitionResetJob = scope.launch {
+                delay(250)
+                NativeWindowFrame.setTransitionsDisabled(hwnd, false)
+            }
+        }
+        return true
+    }
+
+    private fun animateBounds(from: Rectangle, to: Rectangle, onEnd: (() -> Unit)? = null) {
+        if (from == to) {
+            onEnd?.invoke()
+            return
+        }
+        animating = true
+        animationJob = scope.launch(Dispatchers.Swing) {
+            val durationMs = 220L
+            val start = System.nanoTime()
+            while (true) {
+                val elapsed = (System.nanoTime() - start) / 1_000_000.0
+                val fraction = (elapsed / durationMs).coerceIn(0.0, 1.0)
+                val t = WindowBoundsEasing.transform(fraction.toFloat())
+                if (fraction >= 1.0) {
+                    window.bounds = to
+                    break
+                }
+                window.bounds = Rectangle(
+                    (from.x + (to.x - from.x) * t).roundToInt(),
+                    (from.y + (to.y - from.y) * t).roundToInt(),
+                    (from.width + (to.width - from.width) * t).roundToInt(),
+                    (from.height + (to.height - from.height) * t).roundToInt()
+                )
+                delay(15)
+            }
+            animating = false
+            onEnd?.invoke()
+        }
+    }
+
+    fun dispose() {
+        animationJob?.cancel()
+        transitionResetJob?.cancel()
+        window.removeWindowStateListener(stateListener)
+        window.removeComponentListener(componentListener)
+    }
 }
 
 @Composable
-fun rememberWindowMaximized(window: ComposeWindow): Boolean {
-    var maximized by remember(window) { mutableStateOf(isWindowMaximized(window)) }
-    DisposableEffect(window) {
-        val listener = WindowStateListener { maximized = isWindowMaximized(window) }
-        window.addWindowStateListener(listener)
-        onDispose { window.removeWindowStateListener(listener) }
-    }
-    return maximized
+fun rememberWindowMaximizeController(
+    window: ComposeWindow,
+    scope: CoroutineScope
+): WindowMaximizeController {
+    val controller = remember(window, scope) { WindowMaximizeController(window, scope) }
+    DisposableEffect(controller) { onDispose { controller.dispose() } }
+    return controller
 }
 
 fun minimizeWindow(window: ComposeWindow) {
     window.extendedState = window.extendedState or Frame.ICONIFIED
-}
-
-fun toggleMaximizeWindow(window: ComposeWindow) {
-    window.extendedState = if (isWindowMaximized(window)) {
-        window.extendedState and Frame.MAXIMIZED_BOTH.inv()
-    } else {
-        window.extendedState or Frame.MAXIMIZED_BOTH
-    }
 }
 
 /** 自绘标题栏：左侧留空作为拖动区域，右侧最小化 / 最大化 / 关闭，底部一条淡灰分割线 */
@@ -124,9 +306,12 @@ fun DesktopTitleBar(
     maximized: Boolean,
     onMinimize: () -> Unit,
     onToggleMaximize: () -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onRestoreForDrag: () -> Boolean = { false }
 ) {
     val currentToggleMaximize by rememberUpdatedState(onToggleMaximize)
+    val currentMaximized by rememberUpdatedState(maximized)
+    val currentRestoreForDrag by rememberUpdatedState(onRestoreForDrag)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -170,7 +355,7 @@ fun DesktopTitleBar(
                             } else {
                                 val startMouse = MouseInfo.getPointerInfo()?.location
                                 if (startMouse != null) {
-                                    var restored = !isWindowMaximized(window)
+                                    var restored = !currentMaximized
                                     var originMouseX = startMouse.x
                                     var originMouseY = startMouse.y
                                     var originWindowX = window.x
@@ -191,8 +376,7 @@ fun DesktopTitleBar(
                                             if (moved) {
                                                 if (!restored) {
                                                     // 最大化状态下拖动：先还原窗口，再以当前位置为基准移动
-                                                    window.extendedState =
-                                                        window.extendedState and Frame.MAXIMIZED_BOTH.inv()
+                                                    currentRestoreForDrag()
                                                     restored = true
                                                     originMouseX = mouse.x
                                                     originMouseY = mouse.y
@@ -230,20 +414,12 @@ fun DesktopTitleBar(
                     maxLines = 1
                 )
             }
-            TitleBarButton(
-                icon = TitleBarIcon.Minimize,
-                onClick = onMinimize
+            DesktopWindowControls(
+                maximized = maximized,
+                onMinimize = onMinimize,
+                onToggleMaximize = onToggleMaximize,
+                onClose = onClose
             )
-            TitleBarButton(
-                icon = if (maximized) TitleBarIcon.Restore else TitleBarIcon.Maximize,
-                onClick = onToggleMaximize
-            )
-            TitleBarButton(
-                icon = TitleBarIcon.Close,
-                isClose = true,
-                onClick = onClose
-            )
-            Spacer(modifier = Modifier.width(6.dp))
         }
         Box(
             modifier = Modifier
@@ -254,22 +430,66 @@ fun DesktopTitleBar(
     }
 }
 
+/** 最小化 / 最大化 / 关闭三个窗口控制键；播放页展开时也复用这套布局浮在右上角 */
+@Composable
+fun DesktopWindowControls(
+    maximized: Boolean,
+    onMinimize: () -> Unit,
+    onToggleMaximize: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+    onDarkBackground: Boolean = false,
+    alpha: Float = 1f,
+    interactive: Boolean = true
+) {
+    Row(
+        modifier = modifier
+            .height(TitleBarHeight)
+            .graphicsLayer { this.alpha = alpha },
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        TitleBarButton(
+            icon = TitleBarIcon.Minimize,
+            onClick = onMinimize,
+            onDarkBackground = onDarkBackground,
+            enabled = interactive
+        )
+        TitleBarButton(
+            icon = if (maximized) TitleBarIcon.Restore else TitleBarIcon.Maximize,
+            onClick = onToggleMaximize,
+            onDarkBackground = onDarkBackground,
+            enabled = interactive
+        )
+        TitleBarButton(
+            icon = TitleBarIcon.Close,
+            onClick = onClose,
+            onDarkBackground = onDarkBackground,
+            enabled = interactive
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+    }
+}
+
 @Composable
 private fun TitleBarButton(
     icon: TitleBarIcon,
     onClick: () -> Unit,
-    isClose: Boolean = false
+    onDarkBackground: Boolean = false,
+    enabled: Boolean = true
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val light = isLightTheme()
     val targetBackground = when {
         !hovered -> Color.Transparent
-        isClose -> Color(0xFFE5484D).copy(alpha = 0.55f)
+        onDarkBackground -> Color(0x1FFFFFFF)
         light -> Color(0x14000000)
         else -> Color(0x1FFFFFFF)
     }
-    val targetTint = if (hovered && isClose) Color.White else SaltTheme.colors.text
+    val targetTint = when {
+        onDarkBackground -> Color.White.copy(alpha = 0.9f)
+        else -> SaltTheme.colors.text
+    }
     val background by animateColorAsState(
         targetValue = targetBackground,
         animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
@@ -280,18 +500,24 @@ private fun TitleBarButton(
         animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
         label = "标题栏按钮图标"
     )
+    val pointerModifier = if (enabled) {
+        Modifier
+            .hoverable(interaction)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick
+            )
+    } else {
+        Modifier
+    }
     Box(
         modifier = Modifier
             .padding(horizontal = 2.dp)
             .size(width = 38.dp, height = 28.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(background)
-            .hoverable(interaction)
-            .clickable(
-                interactionSource = interaction,
-                indication = null,
-                onClick = onClick
-            ),
+            .then(pointerModifier),
         contentAlignment = Alignment.Center
     ) {
         TitleBarIconView(icon = icon, color = tint)

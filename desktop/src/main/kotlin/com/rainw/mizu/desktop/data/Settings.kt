@@ -23,10 +23,12 @@ object AppPaths {
     val libraryCacheFile: File get() = File(dataDir, "library.json")
     val playlistsFile: File get() = File(dataDir, "playlists.json")
     val historyFile: File get() = File(dataDir, "history.json")
+    val playbackSessionFile: File get() = File(dataDir, "playback_session.json")
     val onlineMatchesFile: File get() = File(dataDir, "online_matches.json")
     val onlineLyricsDir: File get() = File(dataDir, "online_lyrics").apply { mkdirs() }
     val neteaseAccountFile: File get() = File(dataDir, "netease_account.json")
     val interconnectFile: File get() = File(dataDir, "interconnect.json")
+    val sidebarKeysFile: File get() = File(dataDir, "sidebar_keys.json")
     val progressBarFile: File get() = File(dataDir, "progress_bar.json")
     val lyricOverlayFile: File get() = File(dataDir, "lyric_overlay.json")
     val onlineAudioDir: File get() = File(dataDir, "online_audio").apply { mkdirs() }
@@ -48,6 +50,12 @@ enum class PlayerBackground(val label: String) {
     Blur("模糊")
 }
 
+/** 关闭主窗口时的行为：保留任务栏托盘继续播放，或直接退出进程 */
+enum class CloseBehavior(val label: String) {
+    Tray("保留任务栏托盘"),
+    Quit("关闭进程")
+}
+
 /** 应用设置，保存在 settings.json */
 class SettingsStore {
     var folders by mutableStateOf<List<String>>(emptyList())
@@ -58,7 +66,9 @@ class SettingsStore {
         private set
     var playMode by mutableStateOf(PlayMode.ListRepeat)
         private set
-    var playerBackground by mutableStateOf(PlayerBackground.Blur)
+    var playerBackground by mutableStateOf(PlayerBackground.Fluid)
+        private set
+    var closeBehavior by mutableStateOf(CloseBehavior.Tray)
         private set
     /** 播放页歌词译文开关，与手机端一样长期记住 */
     var lyricTranslation by mutableStateOf(true)
@@ -68,6 +78,27 @@ class SettingsStore {
         private set
     /** 侧栏签名：显示在侧栏底部的自定义文本 */
     var signature by mutableStateOf("")
+        private set
+    /** 媒体列表排序方式，长期记住 */
+    var librarySort by mutableStateOf(LibraryStore.Sort.Title)
+        private set
+    /** 联网歌词优先源：auto / wy / kw / tx / kg */
+    var lyricSource by mutableStateOf("wy")
+        private set
+    /** 点搜索时是否直接进入联网搜索 */
+    var defaultOnlineSearch by mutableStateOf(false)
+        private set
+    /** 自动检查更新，默认打开 */
+    var autoCheckUpdate by mutableStateOf(true)
+        private set
+    /** 心动模式开关：关闭后隐藏播放队列下方的心动模式键 */
+    var heartbeatEnabled by mutableStateOf(true)
+        private set
+    /** 心动模式去重：适量去除歌单里已有的歌 */
+    var heartbeatDedupe by mutableStateOf(false)
+        private set
+    /** 功能调试：实验性播放器背景优化 */
+    var experimentalPlayerBackground by mutableStateOf(false)
         private set
 
     val accentCustomized: Boolean get() = accentColor != 0
@@ -90,10 +121,22 @@ class SettingsStore {
                 ?: PlayMode.ListRepeat
             playerBackground = PlayerBackground.entries
                 .firstOrNull { it.name == json.optString("playerBackground") }
-                ?: PlayerBackground.Blur
+                ?: PlayerBackground.Fluid
+            closeBehavior = CloseBehavior.entries
+                .firstOrNull { it.name == json.optString("closeBehavior") }
+                ?: CloseBehavior.Tray
             lyricTranslation = json.optBoolean("lyricTranslation", true)
             accentColor = json.optInt("accentColor", 0)
             signature = json.optString("signature", "")
+            librarySort = LibraryStore.Sort.entries
+                .firstOrNull { it.name == json.optString("librarySort") }
+                ?: LibraryStore.Sort.Title
+            lyricSource = json.optString("lyricSource", "wy").ifBlank { "wy" }
+            defaultOnlineSearch = json.optBoolean("defaultOnlineSearch", false)
+            autoCheckUpdate = json.optBoolean("autoCheckUpdate", true)
+            heartbeatEnabled = json.optBoolean("heartbeatEnabled", true)
+            heartbeatDedupe = json.optBoolean("heartbeatDedupe", false)
+            experimentalPlayerBackground = json.optBoolean("experimentalPlayerBackground", false)
         }
     }
 
@@ -105,9 +148,17 @@ class SettingsStore {
                 .put("volume", volume.toDouble())
                 .put("playMode", playMode.name)
                 .put("playerBackground", playerBackground.name)
+                .put("closeBehavior", closeBehavior.name)
                 .put("lyricTranslation", lyricTranslation)
                 .put("accentColor", accentColor)
                 .put("signature", signature)
+                .put("librarySort", librarySort.name)
+                .put("lyricSource", lyricSource)
+                .put("defaultOnlineSearch", defaultOnlineSearch)
+                .put("autoCheckUpdate", autoCheckUpdate)
+                .put("heartbeatEnabled", heartbeatEnabled)
+                .put("heartbeatDedupe", heartbeatDedupe)
+                .put("experimentalPlayerBackground", experimentalPlayerBackground)
             AppPaths.settingsFile.writeText(json.toString(), Charsets.UTF_8)
         }
     }
@@ -145,6 +196,11 @@ class SettingsStore {
         save()
     }
 
+    fun updateCloseBehavior(behavior: CloseBehavior) {
+        closeBehavior = behavior
+        save()
+    }
+
     fun updateLyricTranslation(enabled: Boolean) {
         lyricTranslation = enabled
         save()
@@ -158,6 +214,41 @@ class SettingsStore {
 
     fun updateSignature(text: String) {
         signature = text
+        save()
+    }
+
+    fun updateLibrarySort(value: LibraryStore.Sort) {
+        librarySort = value
+        save()
+    }
+
+    fun updateLyricSource(value: String) {
+        lyricSource = value.ifBlank { "wy" }
+        save()
+    }
+
+    fun updateDefaultOnlineSearch(enabled: Boolean) {
+        defaultOnlineSearch = enabled
+        save()
+    }
+
+    fun updateAutoCheckUpdate(enabled: Boolean) {
+        autoCheckUpdate = enabled
+        save()
+    }
+
+    fun updateHeartbeatEnabled(enabled: Boolean) {
+        heartbeatEnabled = enabled
+        save()
+    }
+
+    fun updateHeartbeatDedupe(enabled: Boolean) {
+        heartbeatDedupe = enabled
+        save()
+    }
+
+    fun updateExperimentalPlayerBackground(enabled: Boolean) {
+        experimentalPlayerBackground = enabled
         save()
     }
 }

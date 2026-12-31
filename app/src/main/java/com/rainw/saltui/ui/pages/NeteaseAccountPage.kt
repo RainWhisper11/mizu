@@ -1,5 +1,9 @@
 package com.rainw.saltui.ui.pages
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyColumn
@@ -17,6 +21,7 @@ import com.moriafly.salt.ui.ItemButton
 import com.moriafly.salt.ui.ItemSpacer
 import com.moriafly.salt.ui.ItemSwitcher
 import com.moriafly.salt.ui.UnstableSaltUiApi
+import com.rainw.saltui.data.NeteaseAccountStore
 import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.ui.PressRippleArea
 
@@ -68,6 +73,23 @@ fun NeteaseAccountPage(
                     ItemButton(
                         onClick = onLogout,
                         text = "退出登录"
+                    )
+                }
+            }
+            item {
+                PressRippleArea {
+                    ItemButton(
+                        onClick = {
+                            val cookie = NeteaseAccountStore.cookie(context)
+                            if (cookie.isBlank()) {
+                                Toast.makeText(context, "当前没有可复制的 Cookie", Toast.LENGTH_SHORT).show()
+                            } else {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                clipboard.setPrimaryClip(ClipData.newPlainText("netease_cookie", cookie))
+                                Toast.makeText(context, "已复制 Cookie", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        text = "复制 Cookie"
                     )
                 }
             }

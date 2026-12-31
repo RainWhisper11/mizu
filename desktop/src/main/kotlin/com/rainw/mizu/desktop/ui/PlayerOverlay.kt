@@ -40,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -77,6 +78,8 @@ import com.moriafly.salt.ui.Text
 import com.rainw.mizu.desktop.data.PlayerBackground
 import com.rainw.mizu.desktop.data.Song
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.FilterTileMode
 import org.jetbrains.skia.Image as SkiaImage
@@ -176,7 +179,19 @@ internal fun overlayPanelTop(barTop: Float, progress: Float): Float {
     return barTop * (1f - smoothstep(0f, 0.9f, progress))
 }
 
+// 队列页动画：整体提速，起步迅速、结尾干脆（末端斜率大，不再拖尾）
+private val QueueOpenSpec = tween<Float>(
+    durationMillis = 340,
+    easing = CubicBezierEasing(0.12f, 0.80f, 0.20f, 1f)
+)
+private val QueueCloseSpec = tween<Float>(
+    durationMillis = 280,
+    easing = CubicBezierEasing(0.20f, 0.75f, 0.25f, 1f)
+)
+
 /** 迷你播放条切换歌词行的动画 */
+private data class MiniLyricState(val text: String, val japanese: Boolean)
+
 private const val LyricSwitchMs = 450
 private val LyricSwitchEasing = CubicBezierEasing(0.42f, 0f, 0.2f, 1f)
 
@@ -231,9 +246,12 @@ fun PlayerOverlay(
     onToggleLyricTranslation: (Boolean) -> Unit,
     onClose: () -> Unit,
     onOpen: () -> Unit,
-    onQueue: () -> Unit,
     onMore: () -> Unit,
     onArtistClick: () -> Unit = {},
+    onOpenComments: () -> Unit = {},
+    onOpenLyricStyle: () -> Unit = {},
+    heartbeatEnabled: Boolean = true,
+    heartbeatDedupe: Boolean = false,
     onDragStart: () -> Unit,
     onDrag: (Float) -> Unit,
     onDragEnd: (Float) -> Unit
@@ -243,18 +261,38 @@ fun PlayerOverlay(
         LaunchedEffect(Unit) { onClose() }
         return
     }
-    var lyricStyleOpen by remember { mutableStateOf(false) }
+    // 定时停止底部菜单挂到浮层根节点全屏渲染，避免放进平板左列底部时被局部高度裁切
+    var sleepTimerOpen by remember { mutableStateOf(false) }
+
+    // 播放队列：位于播放页下方的一页，和播放页展开/收起共用同一套拖动逻辑
+    val queueProgress = remember { Animatable(0f) }
+    val queueScope = rememberCoroutineScope()
+    val queueVisible = queueProgress.value > 0.001f
+    var queueDragFrom by remember { mutableFloatStateOf(0f) }
+    var queueSettled by remember { mutableStateOf(true) }
+    var queueJob by remember { mutableStateOf<Job?>(null) }
+    val openQueue: () -> Unit = {
+        queueDragFrom = 1f
+        queueSettled = true
+        queueJob?.cancel()
+        queueJob = queueScope.launch { queueProgress.animateTo(1f, QueueOpenSpec) }
+    }
+    val closeQueue: () -> Unit = {
+        queueDragFrom = 0f
+        queueSettled = true
+        queueJob?.cancel()
+        queueJob = queueScope.launch { queueProgress.animateTo(0f, QueueCloseSpec) }
+    }
+    // 收起播放页时队列一起消失
+    LaunchedEffect(progress.value) {
+        if (progress.value < 0.99f) queueProgress.snapTo(0f)
+    }
 
     val art = rememberAlbumArt(song)
-    val backdrop = rememberBlurredBackdrop(song, art)
+    // 只有模糊背景才需要离屏模糊封面；流光模式不计算，避免首次展开时卡顿
+    val backdrop = if (background == PlayerBackground.Blur) rememberBlurredBackdrop(song, art) else null
     val density = LocalDensity.current
-    val dragState = rememberDraggableState { delta -> onDrag(delta) }
-    val dragModifier = Modifier.draggable(
-        state = dragState,
-        orientation = Orientation.Vertical,
-        onDragStarted = { onDragStart() },
-        onDragStopped = { velocity -> onDragEnd(velocity) }
-    )
+    val barDragState = rememberDraggableState { delta -> onDrag(delta) }
     // 只控制底栏副本的挂载阈值，避免进度每帧变化触发整棵界面重组；拖动期间保持挂载，防止手势中途被移除
     val barCopyThreshold by remember {
         derivedStateOf { progress.value < 0.28f }
@@ -268,6 +306,66 @@ fun PlayerOverlay(
     ) {
         val screenHeight = constraints.maxHeight.toFloat()
         val panelOffset = { p: Float -> IntOffset(0, overlayPanelTop(barTop, p).roundToInt()) }
+
+        // 队列页手势：1:1 跟手，松手时按速度或已滑动的距离决定完成还是回退
+        var queueDragValue by remember { mutableFloatStateOf(-1f) }
+        val queueDrag: (Float) -> Unit = { delta ->
+            if (queueDragValue < 0f) queueDragValue = queueProgress.value
+            queueDragValue = (queueDragValue - delta / screenHeight).coerceIn(0f, 1f)
+            val target = queueDragValue
+            queueSettled = false
+            queueJob?.cancel()
+            queueJob = queueScope.launch { queueProgress.snapTo(target) }
+        }
+        val queueSettle: (Float) -> Unit = settle@{ velocity ->
+            if (queueSettled) return@settle
+            queueSettled = true
+            val currentValue = if (queueDragValue >= 0f) queueDragValue else queueProgress.value
+            val moved = currentValue - queueDragFrom
+            val target = when {
+                velocity > 600f -> 0f
+                velocity < -600f -> 1f
+                moved > 0.12f -> 1f
+                moved < -0.22f -> 0f
+                queueDragFrom >= 0.5f -> 1f
+                else -> 0f
+            }
+            queueDragFrom = target
+            queueDragValue = -1f
+            queueJob?.cancel()
+            queueJob = queueScope.launch {
+                queueProgress.animateTo(
+                    targetValue = target,
+                    animationSpec = if (target > 0f) QueueOpenSpec else QueueCloseSpec
+                )
+            }
+        }
+        // 0 未定，1 播放页（展开/收起），2 队列页
+        var dragMode by remember { mutableIntStateOf(0) }
+        val dragState = rememberDraggableState { delta ->
+            if (dragMode == 0 && delta != 0f) {
+                dragMode = if (queueProgress.value > 0.001f ||
+                    (delta < 0f && progress.value > 0.995f)
+                ) {
+                    2
+                } else {
+                    1
+                }
+                if (dragMode == 1) onDragStart()
+                queueDragFrom = queueProgress.value
+                queueDragValue = -1f
+                queueSettled = false
+            }
+            if (dragMode == 2) queueDrag(delta) else onDrag(delta)
+        }
+        val dragModifier = Modifier.draggable(
+            state = dragState,
+            orientation = Orientation.Vertical,
+            onDragStopped = { velocity ->
+                if (dragMode == 2) queueSettle(velocity) else onDragEnd(velocity)
+                dragMode = 0
+            }
+        )
 
         // 面板底色：始终不透明，从底栏顶边向上长出来
         Box(
@@ -310,22 +408,21 @@ fun PlayerOverlay(
                     }
                 }
                 PlayerBackground.Fluid -> {
-                    // 流光背景预留：等与安卓端流光样式同步后再启用此分支
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color(0xFF15151C))
+                    FluidBackdrop(
+                        image = art,
+                        modifier = Modifier.fillMaxSize()
                     )
                 }
             }
+            val fluid = background == PlayerBackground.Fluid
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
-                            0f to Color(0xFF15151C).copy(alpha = 0.62f),
-                            0.5f to Color(0xFF0C0C12).copy(alpha = 0.72f),
-                            1f to Color(0xFF050508).copy(alpha = 0.88f)
+                            0f to Color(0xFF15151C).copy(alpha = if (fluid) 0.18f else 0.62f),
+                            0.5f to Color(0xFF0C0C12).copy(alpha = if (fluid) 0.28f else 0.72f),
+                            1f to Color(0xFF050508).copy(alpha = if (fluid) 0.50f else 0.88f)
                         )
                     )
             )
@@ -336,7 +433,12 @@ fun PlayerOverlay(
             modifier = Modifier
                 .fillMaxSize()
                 .offset { panelOffset(progress.value) }
-                .graphicsLayer { alpha = smoothstep(0.42f, 0.80f, progress.value) }
+                .graphicsLayer {
+                    alpha = smoothstep(0.42f, 0.80f, progress.value)
+                    // 队列页在播放页下方：上滑时播放页整体上移出屏，队列从底部跟进；
+                    // 平板布局只有右侧歌词区移动（在 PadPlayerScreen 内处理），左侧封面保持不动
+                    translationY = 0f
+                }
                 .then(dragModifier)
         ) {
             PlayerScreen(
@@ -344,16 +446,51 @@ fun PlayerOverlay(
                 controller = controller,
                 page = 0,
                 onPageChange = {},
-                onOpenQueue = onQueue,
+                onOpenQueue = openQueue,
                 onMore = onMore,
                 onArtistClick = onArtistClick,
-                onOpenLyricStyle = { lyricStyleOpen = true },
+                onOpenLyricStyle = onOpenLyricStyle,
+                onOpenComments = onOpenComments,
+                onOpenSleepTimer = { sleepTimerOpen = true },
                 showLyricTranslation = showLyricTranslation,
                 onToggleLyricTranslation = { onToggleLyricTranslation(!showLyricTranslation) },
                 layoutMode = PlayerLayoutMode.Tablet,
                 onClose = onClose,
                 lyricDragModifier = dragModifier,
-                modifier = Modifier.fillMaxSize()
+                queueProgress = { queueProgress.value },
+                // 播放页铺满整个窗口后四周留出一点内边距，避免标题和控件贴边
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(start = 8.dp, end = 8.dp, top = 14.dp, bottom = 8.dp)
+            )
+        }
+
+        // 播放队列：播放器下方的独立页面，上滑时跟随鼠标 1:1 从底部推入
+        if (queueVisible) {
+            // 与 PlayerScreen 在播放页内的左右 8dp 内边距对齐，避免队列与右侧歌词区错位
+            val queueContentWidth = maxWidth - 16.dp
+            PlayerQueuePage(
+                controller = controller,
+                heartbeatEnabled = heartbeatEnabled,
+                heartbeatDedupe = heartbeatDedupe,
+                onDragStarted = {
+                    queueDragFrom = queueProgress.value
+                    queueDragValue = -1f
+                    queueSettled = false
+                },
+                onVerticalDrag = queueDrag,
+                onDragEnd = queueSettle,
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .width(queueContentWidth * PlayerTabletRightWeight)
+                    .offset {
+                        IntOffset(
+                            with(density) {
+                                (8.dp + queueContentWidth * PlayerTabletLeftWeight).roundToPx()
+                            },
+                            ((1f - queueProgress.value) * screenHeight).roundToInt()
+                        )
+                    }
             )
         }
 
@@ -371,7 +508,7 @@ fun PlayerOverlay(
                     modifier = Modifier
                         .fillMaxWidth()
                         .draggable(
-                            state = dragState,
+                            state = barDragState,
                             orientation = Orientation.Vertical,
                             onDragStarted = { onDragStart() },
                             onDragStopped = { velocity -> onDragEnd(velocity) }
@@ -391,11 +528,12 @@ fun PlayerOverlay(
                 }
             }
         }
+
+        if (sleepTimerOpen) {
+            SleepTimerSheet(controller = controller, onDismiss = { sleepTimerOpen = false })
+        }
     }
 
-    if (lyricStyleOpen) {
-        LyricStyleDialog(onDismiss = { lyricStyleOpen = false })
-    }
 }
 
 /** 底部迷你播放条：与手机端一致，第二行显示当前歌词，支持鼠标上拖展开播放页 */
@@ -419,9 +557,13 @@ fun MiniPlayerBar(
     } else {
         0f
     }
-    val subtitle = controller.currentLyricLine(LyricStyleHolder.style.leadMs)
+    val lyricLine = controller.currentLyric(LyricStyleHolder.style.leadMs)
+    val subtitle = lyricLine?.text
         ?: song?.artist
         ?: "从媒体库选择歌曲开始播放"
+    val subtitleJapanese = lyricLine != null &&
+        isJapaneseLyric(lyricLine.text, !lyricLine.translation.isNullOrBlank())
+    val subtitleState = MiniLyricState(subtitle, subtitleJapanese)
     val light = isLightTheme()
     val barColor = if (light) Color(0xFFF9F9F9) else SaltTheme.colors.subBackground
     val hasSong = song != null
@@ -506,7 +648,7 @@ fun MiniPlayerBar(
                         contentAlignment = Alignment.CenterStart
                     ) {
                         AnimatedContent(
-                            targetState = subtitle,
+                            targetState = subtitleState,
                             transitionSpec = {
                                 (
                                     slideInVertically(
@@ -521,11 +663,18 @@ fun MiniPlayerBar(
                                     )
                             },
                             label = "miniLyric"
-                        ) { text ->
+                        ) { entry ->
+                            val mainStyle = SaltTheme.textStyles.main
                             Text(
-                                text = text,
+                                text = entry.text,
                                 color = SaltTheme.colors.subText,
                                 fontSize = 12.sp,
+                                fontFamily = if (entry.japanese) JapaneseLyricFontFamily else null,
+                                style = if (entry.japanese) {
+                                    mainStyle.copy(localeList = JapaneseLocale)
+                                } else {
+                                    mainStyle
+                                },
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )

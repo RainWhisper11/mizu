@@ -11,6 +11,14 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 
+/** 去重结果：冗余的本地文件条目 + 与本地重复的联网条目 */
+data class DedupeReport(
+    val localDuplicates: List<Song> = emptyList(),
+    val onlineDuplicates: List<Song> = emptyList()
+) {
+    val isEmpty: Boolean get() = localDuplicates.isEmpty() && onlineDuplicates.isEmpty()
+}
+
 /** 本地曲库：扫描设置里勾选的文件夹，读取标签并缓存结果 */
 class LibraryStore(private val settings: SettingsStore) {
 
@@ -36,7 +44,7 @@ class LibraryStore(private val settings: SettingsStore) {
         AddedAt("添加时间")
     }
 
-    var sort by mutableStateOf(Sort.Title)
+    var sort by mutableStateOf(settings.librarySort)
         private set
 
     init {
@@ -45,6 +53,7 @@ class LibraryStore(private val settings: SettingsStore) {
 
     fun updateSort(value: Sort) {
         sort = value
+        settings.updateLibrarySort(value)
     }
 
     private var sortedCacheKey: Pair<List<Song>, Sort>? = null
@@ -119,7 +128,10 @@ class LibraryStore(private val settings: SettingsStore) {
                     .distinctBy { it.filePath }
                     .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
             }
-            songs = result
+            // 扫描只负责本地文件夹，重新扫描时保留媒体库里的网络歌曲 / 互联同步条目，
+            // 否则只有网络歌曲的曲库会在刷新后整库消失
+            val preserved = songs.filter { it.filePath.isBlank() }
+            songs = (result + preserved).distinctBy { it.key }
             withContext(Dispatchers.IO) { saveCache() }
         } catch (e: Exception) {
             error = e.message ?: "扫描失败"
@@ -168,6 +180,31 @@ class LibraryStore(private val settings: SettingsStore) {
     fun find(key: String): Song? = songs.firstOrNull { it.key == key }
 
     /**
+     * 确保这些歌曲已经进入媒体库（歌单里的歌曲必须都能在媒体库里找到），
+     * 返回媒体库中对应的歌曲实体；不存在的本地文件不会加入。
+     */
+    fun ensureSongs(targets: List<Song>): List<Song> {
+        if (targets.isEmpty()) return emptyList()
+        val all = songs.toMutableList()
+        val existingKeys = all.map { it.key }.toMutableSet()
+        var changed = false
+        for (song in targets) {
+            if (song.key in existingKeys) continue
+            val canAdd = if (song.isOnline) true else song.file.isFile
+            if (!canAdd) continue
+            all += song
+            existingKeys += song.key
+            changed = true
+        }
+        if (changed) {
+            songs = all
+            saveCache()
+        }
+        val byKey = songs.associateBy { it.key }
+        return targets.mapNotNull { byKey[it.key] }
+    }
+
+    /**
      * 永久删除选中的歌曲：本地歌曲会删除音频文件，联网条目只从曲库移除。
      * 返回删除失败的文件数量。
      */
@@ -190,26 +227,60 @@ class LibraryStore(private val settings: SettingsStore) {
     }
 
     /**
-     * 合并互联同步收到的歌曲：本机已有的歌曲（按网络 id 或本地 key 判断）保留原条目，
+     * 找出重复歌曲：本地之间按元数据严格匹配；联网条目与本地之间略微保守。
+     * 只做查找，真正的删除交给 [applyDedupe]，方便先弹确认框。
+     */
+    fun findDuplicates(): DedupeReport {
+        val kept = ArrayList<Song>()
+        val localDuplicates = ArrayList<Song>()
+        songs.filter { !it.isOnline }
+            .sortedWith(compareBy({ it.addedAtMs }, { it.filePath }))
+            .forEach { song ->
+                if (kept.any { strictSameSong(it, song) }) localDuplicates += song else kept += song
+            }
+        val onlineDuplicates = songs.filter { it.isOnline }.filter { online ->
+            kept.any { conservativeSameSong(it, online) }
+        }
+        return DedupeReport(localDuplicates, onlineDuplicates)
+    }
+
+    /** 按 [findDuplicates] 的结果清理：删掉冗余本地文件、移除重复的联网条目，返回删除失败的文件数 */
+    suspend fun applyDedupe(report: DedupeReport): Int {
+        val onlineKeys = report.onlineDuplicates.map { it.key }.toSet()
+        if (onlineKeys.isNotEmpty()) {
+            songs = songs.filterNot { it.key in onlineKeys }
+            saveCache()
+        }
+        if (report.localDuplicates.isEmpty()) return 0
+        return deleteSongs(report.localDuplicates)
+    }
+
+    /**
+     * 合并互联同步收到的歌曲：本机已有的歌曲（按网络 id、本地 key，或本地/网络同一首歌）保留原条目，
      * 只把本机缺少的歌曲追加进曲库，返回实际新增数量。
      */
     fun mergeSynced(incoming: List<Song>): Int {
         if (incoming.isEmpty()) return 0
         val existingKeys = songs.map { it.key }.toMutableSet()
         val existingOnline = songs.mapNotNull { it.onlineId }.toMutableSet()
+        val allSongs = songs.toMutableList()
         val added = ArrayList<Song>()
         for (song in incoming) {
             if (song.isOnline) {
                 val onlineId = song.onlineId ?: continue
                 if (onlineId in existingOnline || song.key in existingKeys) continue
+                if (allSongs.any { !it.isOnline && conservativeSameSong(it, song) }) continue
                 existingOnline += onlineId
                 existingKeys += song.key
                 added += song
+                allSongs += song
             } else {
                 if (song.key in existingKeys) continue
                 if (!File(song.filePath).isFile) continue
+                if (allSongs.any { it.isOnline && conservativeSameSong(song, it) }) continue
                 existingKeys += song.key
                 added += song
+                allSongs += song
             }
         }
         if (added.isNotEmpty()) {

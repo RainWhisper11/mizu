@@ -2,6 +2,16 @@
 
 package com.rainw.mizu.desktop.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -20,6 +30,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -36,6 +47,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,6 +60,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -55,6 +68,9 @@ import com.moriafly.salt.ui.ItemSwitcher
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.mizu.desktop.data.AppPaths
+import com.rainw.mizu.desktop.data.CloseBehavior
+import com.rainw.mizu.desktop.data.DesktopNeteasePlaylists
+import com.rainw.mizu.desktop.data.DesktopNeteaseSheet
 import com.rainw.mizu.desktop.data.DesktopPlayer
 import com.rainw.mizu.desktop.data.LibraryStore
 import com.rainw.mizu.desktop.data.NeteaseAccount
@@ -64,11 +80,60 @@ import com.rainw.mizu.desktop.data.Playlist
 import com.rainw.mizu.desktop.data.SettingsStore
 import com.rainw.mizu.desktop.data.Song
 import com.rainw.mizu.desktop.data.ThemeMode
+import com.rainw.mizu.desktop.data.UpdateManager
 import com.rainw.mizu.desktop.data.formatDuration
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.awt.Desktop
 import kotlin.math.roundToInt
+
+/**
+ * 侧栏切页时页面内容仍保持原有上下位移，标题栏通过反向补偿位移实现「原地淡入淡出」：
+ * 父级页面向上/下移动多少，这里就反向移动多少，视觉上标题栏不位移、只跟随淡入淡出。
+ */
+@Composable
+fun Modifier.pageTitleTransition(): Modifier {
+    val transition = LocalPageTitleTransition.current
+    val density = LocalDensity.current
+    val shiftPx = with(density) { 24.dp.toPx() }
+    var offsetY by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(transition?.navId, transition?.currentNavId, transition?.sidebarDown) {
+        val t = transition
+        val down = t?.sidebarDown
+        if (t == null || down == null) {
+            offsetY = 0f
+            return@LaunchedEffect
+        }
+        val sign = if (down) 1f else -1f
+        val entering = t.navId == t.currentNavId
+        val anim = Animatable(0f)
+        if (entering) {
+            anim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = 190,
+                    delayMillis = 45,
+                    easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                )
+            ) {
+                offsetY = -sign * shiftPx * (1f - value)
+            }
+        } else {
+            anim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = 120,
+                    easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                )
+            ) {
+                offsetY = sign * shiftPx * value
+            }
+        }
+        offsetY = 0f
+    }
+    return this.graphicsLayer { translationY = offsetY }
+}
 
 /** 页面顶部工具栏：标题 + 数量 + 右侧操作 */
 @Composable
@@ -82,6 +147,7 @@ fun PageToolbar(
         modifier = Modifier
             .fillMaxWidth()
             .height(60.dp)
+            .pageTitleTransition()
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -91,23 +157,29 @@ fun PageToolbar(
         } else {
             Spacer(modifier = Modifier.width(10.dp))
         }
-        Text(
-            text = title,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false)
-        )
-        if (count != null) {
-            Spacer(modifier = Modifier.width(8.dp))
+        // 标题与数量整体占满左侧剩余宽度，保证右侧操作区始终贴边；
+        // 之前用两个 weight 平分宽度，标题 fill=false 时会留下空隙，导致操作按钮停在偏中央的位置
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Text(
-                text = "$count 首",
-                color = SaltTheme.colors.subText,
-                fontSize = 13.sp
+                text = title,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
+            if (count != null) {
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "$count 首",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 13.sp
+                )
+            }
         }
-        Spacer(modifier = Modifier.weight(1f))
         Row(verticalAlignment = Alignment.CenterVertically) {
             actions()
         }
@@ -195,9 +267,13 @@ fun SearchField(
                     value = value,
                     onValueChange = onChange,
                     singleLine = true,
-                    textStyle = TextStyle(color = SaltTheme.colors.text, fontSize = 13.sp),
+                    textStyle = TextStyle(
+                        color = SaltTheme.colors.text,
+                        fontSize = 13.sp,
+                        fontFamily = AppFontFamily
+                    ),
                     cursorBrush = SolidColor(SaltTheme.colors.highlight),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().trackTextInputFocus()
                 )
             }
             if (value.isNotEmpty()) {
@@ -258,22 +334,22 @@ fun LibraryPage(
     val toolbar: @Composable () -> Unit = {
         PageToolbar(title = "媒体库", count = all.size) {
             if (selectionMode) {
-                ToolbarButton(
+                GlyphButton(
                     glyph = Glyph.Check,
-                    text = if (allSelected) "取消全选" else "全选",
-                    enabled = songs.isNotEmpty(),
                     onClick = {
                         selectedKeys = if (allSelected) {
                             emptySet()
                         } else {
                             songs.map { it.key }.toSet()
                         }
-                    }
+                    },
+                    enabled = songs.isNotEmpty(),
+                    tint = if (allSelected) SaltTheme.colors.highlight else SaltTheme.colors.subText
                 )
-                ToolbarButton(
+                GlyphButton(
                     glyph = Glyph.Close,
-                    text = "取消",
-                    onClick = exitSelection
+                    onClick = exitSelection,
+                    tint = SaltTheme.colors.subText
                 )
             } else {
                 SearchField(
@@ -282,36 +358,30 @@ fun LibraryPage(
                     modifier = Modifier.width(230.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                ToolbarButton(
-                    glyph = Glyph.Play,
-                    text = "全部播放",
-                    enabled = songs.isNotEmpty(),
-                    onClick = { if (songs.isNotEmpty()) onPlay(songs.first(), songs) }
-                )
-                ToolbarButton(
+                GlyphButton(
                     glyph = Glyph.Shuffle,
-                    text = "随机播放",
-                    enabled = songs.isNotEmpty(),
                     onClick = {
                         if (songs.isNotEmpty()) {
                             val shuffled = songs.shuffled()
                             onPlay(shuffled.first(), shuffled)
                         }
-                    }
-                )
-                ToolbarButton(
-                    glyph = Glyph.Sort,
-                    text = library.sort.label,
-                    onClick = { sortOpen = true }
-                )
-                ToolbarButton(
-                    glyph = Glyph.Checklist,
-                    text = "多选",
+                    },
                     enabled = songs.isNotEmpty(),
+                    tint = SaltTheme.colors.subText
+                )
+                GlyphButton(
+                    glyph = Glyph.Sort,
+                    onClick = { sortOpen = true },
+                    tint = SaltTheme.colors.subText
+                )
+                GlyphButton(
+                    glyph = Glyph.Checklist,
                     onClick = {
                         selectionMode = true
                         selectedKeys = emptySet()
-                    }
+                    },
+                    enabled = songs.isNotEmpty(),
+                    tint = SaltTheme.colors.subText
                 )
                 GlyphButton(
                     glyph = Glyph.Refresh,
@@ -331,7 +401,7 @@ fun LibraryPage(
                 toolbar()
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxSize().weight(1f),
+                    modifier = Modifier.fillMaxSize().weight(1f).smoothScroll(listState),
                     contentPadding = PaddingValues(
                         start = 10.dp,
                         end = 10.dp,
@@ -470,47 +540,209 @@ fun LibraryPage(
     }
 }
 
-/** 歌单列表页 */
+/** 歌单列表页：顶部与安卓端一致分为本地 / 网易云两类 */
 @Composable
 fun PlaylistsPage(
     playlists: List<Playlist>,
+    currentKey: String? = null,
     onOpen: (Playlist) -> Unit,
     onCreate: () -> Unit,
     onRename: (Playlist) -> Unit,
-    onDelete: (Playlist) -> Unit
+    onDelete: (Playlist) -> Unit,
+    onPlay: (Song, List<Song>) -> Unit = { _, _ -> },
+    onPlayNext: (Song) -> Unit = {},
+    onShowActions: (Song, List<Song>) -> Unit = { _, _ -> }
 ) {
+    val scope = rememberCoroutineScope()
     var actionPlaylist by remember { mutableStateOf<Playlist?>(null) }
+    var neteaseTab by remember { mutableStateOf(false) }
+    var openedSheet by remember { mutableStateOf<DesktopNeteaseSheet?>(null) }
+    var sheetSongs by remember { mutableStateOf<List<Song>?>(null) }
+    var sheetLoading by remember { mutableStateOf(false) }
+    var sheetError by remember { mutableStateOf<String?>(null) }
+    val listState = rememberLazyListState()
+    val neteaseListState = rememberLazyListState()
+
+    LaunchedEffect(neteaseTab, NeteaseAccount.loggedIn) {
+        if (!NeteaseAccount.loggedIn) {
+            DesktopNeteasePlaylists.clear()
+        } else if (neteaseTab && !DesktopNeteasePlaylists.loaded) {
+            DesktopNeteasePlaylists.refresh()
+        }
+    }
+
+    fun openNeteaseSheet(sheet: DesktopNeteaseSheet) {
+        openedSheet = sheet
+        sheetSongs = null
+        sheetError = null
+        sheetLoading = true
+        scope.launch {
+            val result = runCatching { DesktopNeteasePlaylists.songs(sheet.id) }
+            sheetLoading = false
+            result
+                .onSuccess { sheetSongs = it }
+                .onFailure { sheetError = it.message ?: "读取歌单失败" }
+        }
+    }
+
+    val opened = openedSheet
+    if (opened != null) {
+        NeteasePlaylistDetailPage(
+            sheet = opened,
+            songs = sheetSongs,
+            loading = sheetLoading,
+            error = sheetError,
+            currentKey = currentKey,
+            onBack = { openedSheet = null },
+            onRetry = { openNeteaseSheet(opened) },
+            onPlay = onPlay,
+            onPlayNext = onPlayNext,
+            onShowActions = onShowActions
+        )
+        return
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
-        PageToolbar(title = "歌单", count = null) {
-            ToolbarButton(
-                glyph = Glyph.Plus,
-                text = "新建歌单",
-                onClick = onCreate,
-                tint = SaltTheme.colors.highlight
+        PageToolbar(title = "歌单", count = if (neteaseTab) null else playlists.size) {
+            if (neteaseTab) {
+                GlyphButton(
+                    glyph = Glyph.Refresh,
+                    onClick = {
+                        if (!DesktopNeteasePlaylists.loading) {
+                            scope.launch { DesktopNeteasePlaylists.refresh() }
+                        }
+                    },
+                    enabled = !DesktopNeteasePlaylists.loading,
+                    tint = SaltTheme.colors.subText
+                )
+            } else {
+                ToolbarButton(
+                    glyph = Glyph.Plus,
+                    text = "新建歌单",
+                    onClick = onCreate,
+                    tint = SaltTheme.colors.highlight
+                )
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp)
+                .padding(top = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PlatformTab(
+                text = "本地",
+                selected = !neteaseTab,
+                onClick = { if (neteaseTab) neteaseTab = false }
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            PlatformTab(
+                text = "网易云",
+                selected = neteaseTab,
+                onClick = { if (!neteaseTab) neteaseTab = true }
             )
         }
-        if (playlists.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(text = "还没有歌单", color = SaltTheme.colors.subText)
-                    Spacer(modifier = Modifier.height(10.dp))
-                    EmptyHintLink(text = "新建歌单", onClick = onCreate)
+        Spacer(modifier = Modifier.height(6.dp))
+        if (neteaseTab) {
+            val sheets = DesktopNeteasePlaylists.items
+            when {
+                !NeteaseAccount.loggedIn -> Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "还没登录网易云账号，在设置 → 网易云账号里登录后即可查看网络歌单",
+                        color = SaltTheme.colors.subText,
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(horizontal = 32.dp)
+                    )
+                }
+                DesktopNeteasePlaylists.loading && sheets.isEmpty() -> Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(text = "正在加载歌单…", color = SaltTheme.colors.subText, fontSize = 14.sp)
+                }
+                DesktopNeteasePlaylists.error != null && sheets.isEmpty() -> Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = DesktopNeteasePlaylists.error.orEmpty(),
+                            color = SaltTheme.colors.subText,
+                            fontSize = 14.sp
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        EmptyHintLink(
+                            text = "重试",
+                            onClick = { scope.launch { DesktopNeteasePlaylists.refresh() } }
+                        )
+                    }
+                }
+                sheets.isEmpty() -> Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(text = "账号里还没有歌单", color = SaltTheme.colors.subText, fontSize = 14.sp)
+                }
+                else -> LazyColumn(
+                    state = neteaseListState,
+                    modifier = Modifier.fillMaxSize().smoothScroll(neteaseListState),
+                    contentPadding = PaddingValues(bottom = 16.dp)
+                ) {
+                    item {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${sheets.size} 个歌单",
+                                color = SaltTheme.colors.subText,
+                                style = SaltTheme.textStyles.sub,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    itemsIndexed(
+                        items = sheets,
+                        key = { _, sheet -> sheet.id }
+                    ) { _, sheet ->
+                        NeteasePlaylistRow(
+                            sheet = sheet,
+                            onClick = { openNeteaseSheet(sheet) }
+                        )
+                    }
                 }
             }
         } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 16.dp)
-            ) {
-                itemsIndexed(
-                    items = playlists,
-                    key = { _, playlist -> playlist.id }
-                ) { _, playlist ->
-                    PlaylistRow(
-                        playlist = playlist,
-                        onClick = { onOpen(playlist) },
-                        onMore = { actionPlaylist = playlist }
-                    )
+            if (playlists.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(text = "还没有歌单", color = SaltTheme.colors.subText)
+                        Spacer(modifier = Modifier.height(10.dp))
+                        EmptyHintLink(text = "新建歌单", onClick = onCreate)
+                    }
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize().smoothScroll(listState),
+                    contentPadding = PaddingValues(bottom = 16.dp)
+                ) {
+                    itemsIndexed(
+                        items = playlists,
+                        key = { _, playlist -> playlist.id }
+                    ) { _, playlist ->
+                        PlaylistRow(
+                            playlist = playlist,
+                            onClick = { onOpen(playlist) },
+                            onMore = { actionPlaylist = playlist }
+                        )
+                    }
                 }
             }
         }
@@ -557,7 +789,6 @@ private fun PlaylistRow(
             .fillMaxWidth()
             .padding(horizontal = 6.dp)
             .height(71.dp)
-            .clip(RoundedCornerShape(10.dp))
             .hoverable(interactionSource = interaction)
             .clickable(
                 interactionSource = interaction,
@@ -617,6 +848,192 @@ private fun PlaylistRow(
     }
 }
 
+/** 网易云歌单行：封面取歌单封面地址，点击后进入只读歌曲列表 */
+@Composable
+private fun NeteasePlaylistRow(
+    sheet: DesktopNeteaseSheet,
+    onClick: () -> Unit
+) {
+    val coverSong = remember(sheet.id, sheet.coverUrl) {
+        Song(
+            id = -sheet.id,
+            title = sheet.name,
+            artist = "",
+            album = "",
+            durationMs = 0L,
+            filePath = "",
+            onlineId = "wy|${sheet.id}",
+            artworkUrl = sheet.coverUrl.takeIf { it.isNotBlank() }
+        )
+    }
+    val art = rememberAlbumArt(coverSong)
+    val light = isLightTheme()
+    val rippleColor = if (light) RippleColorLight else RippleColorDark
+    val hoverColor = hoverFill(light)
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val hoverAlpha by animateFloatAsState(
+        targetValue = if (hovered) 1f else 0f,
+        animationSpec = tween(HoverFadeMs),
+        label = "neteasePlaylistRowHover"
+    )
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 6.dp)
+            .height(71.dp)
+            .hoverable(interactionSource = interaction)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick
+            )
+    ) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(hoverColor.copy(alpha = hoverAlpha))
+        )
+        PressRipple(
+            interactionSource = interaction,
+            color = rippleColor,
+            modifier = Modifier.matchParentSize()
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(71.dp)
+                .padding(start = 10.dp, end = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(50.dp)
+                    .clip(RoundedCornerShape(5.dp))
+            ) {
+                AlbumArtImage(art = art, modifier = Modifier.size(50.dp))
+            }
+            Spacer(modifier = Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = sheet.name,
+                    fontSize = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = "${sheet.trackCount} 首",
+                    color = SaltTheme.colors.subText,
+                    style = SaltTheme.textStyles.sub,
+                    maxLines = 1
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            GlyphIcon(
+                glyph = Glyph.Chevron,
+                color = SaltTheme.colors.subText,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+/** 网易云歌单详情页：只读展示歌单歌曲，支持播放、下一首播放与操作菜单 */
+@Composable
+private fun NeteasePlaylistDetailPage(
+    sheet: DesktopNeteaseSheet,
+    songs: List<Song>?,
+    loading: Boolean,
+    error: String?,
+    currentKey: String?,
+    onBack: () -> Unit,
+    onRetry: () -> Unit,
+    onPlay: (Song, List<Song>) -> Unit,
+    onPlayNext: (Song) -> Unit,
+    onShowActions: (Song, List<Song>) -> Unit
+) {
+    val listState = rememberLazyListState()
+    var sort by remember(sheet.id) { mutableStateOf<LibraryStore.Sort?>(null) }
+    var sortOpen by remember(sheet.id) { mutableStateOf(false) }
+    val sortedSongs = remember(songs, sort) { songs?.let { sortSongsForList(it, sort) } }
+    Column(modifier = Modifier.fillMaxSize()) {
+        PageToolbar(title = sheet.name, count = songs?.size, onBack = onBack) {
+            GlyphButton(
+                glyph = Glyph.Shuffle,
+                onClick = {
+                    val list = songs?.takeIf { it.isNotEmpty() } ?: return@GlyphButton
+                    val shuffled = list.shuffled()
+                    onPlay(shuffled.first(), shuffled)
+                },
+                enabled = !songs.isNullOrEmpty(),
+                tint = SaltTheme.colors.subText
+            )
+            GlyphButton(
+                glyph = Glyph.Sort,
+                onClick = { sortOpen = true },
+                tint = SaltTheme.colors.subText
+            )
+        }
+        when {
+            loading && songs == null -> Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(text = "正在加载歌曲…", color = SaltTheme.colors.subText, fontSize = 14.sp)
+            }
+            error != null && songs == null -> Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(text = error, color = SaltTheme.colors.subText, fontSize = 14.sp)
+                    Spacer(modifier = Modifier.height(10.dp))
+                    EmptyHintLink(text = "重试", onClick = onRetry)
+                }
+            }
+            songs.isNullOrEmpty() -> Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(text = "这个歌单里还没有歌曲", color = SaltTheme.colors.subText, fontSize = 14.sp)
+            }
+            else -> LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize().weight(1f).smoothScroll(listState),
+                contentPadding = PaddingValues(start = 10.dp, end = 10.dp, bottom = 16.dp)
+            ) {
+                val displaySongs = sortedSongs ?: songs.orEmpty()
+                itemsIndexed(
+                    items = displaySongs,
+                    key = { _, song -> song.key }
+                ) { _, song ->
+                    SongRow(
+                        song = song,
+                        selected = song.key == currentKey,
+                        onClick = { onPlay(song, displaySongs) },
+                        onPlayNext = { onPlayNext(song) },
+                        onMore = { onShowActions(song, displaySongs) }
+                    )
+                }
+            }
+        }
+    }
+    if (sortOpen) {
+        OptionSheet(
+            title = "排序方式",
+            options = listOf("Default" to "默认顺序") +
+                LibraryStore.Sort.entries.map { it.name to it.label },
+            selected = sort?.name ?: "Default",
+            onPick = { value ->
+                sort = LibraryStore.Sort.entries.firstOrNull { it.name == value }
+                sortOpen = false
+            },
+            onDismiss = { sortOpen = false }
+        )
+    }
+}
+
 /** 歌单详情页 */
 @Composable
 fun PlaylistDetailPage(
@@ -635,6 +1052,9 @@ fun PlaylistDetailPage(
     onDelete: () -> Unit
 ) {
     val songs = playlist.songs
+    var sort by remember(playlist.id) { mutableStateOf<LibraryStore.Sort?>(null) }
+    var sortOpen by remember(playlist.id) { mutableStateOf(false) }
+    val sortedSongs = remember(songs, sort) { sortSongsForList(songs, sort) }
     var selectionMode by remember(playlist.id) { mutableStateOf(false) }
     var selectedKeys by remember(playlist.id) { mutableStateOf(setOf<String>()) }
     val selectedSongs = remember(songs, selectedKeys) {
@@ -649,44 +1069,43 @@ fun PlaylistDetailPage(
     val toolbar: @Composable () -> Unit = {
         PageToolbar(title = playlist.name, count = songs.size, onBack = onBack) {
             if (selectionMode) {
-                ToolbarButton(
+                GlyphButton(
                     glyph = Glyph.Check,
-                    text = if (allSelected) "取消全选" else "全选",
-                    enabled = songs.isNotEmpty(),
                     onClick = {
                         selectedKeys = if (allSelected) {
                             emptySet()
                         } else {
                             songs.map { it.key }.toSet()
                         }
-                    }
+                    },
+                    enabled = songs.isNotEmpty(),
+                    tint = if (allSelected) SaltTheme.colors.highlight else SaltTheme.colors.subText
                 )
-                ToolbarButton(
+                GlyphButton(
                     glyph = Glyph.Close,
-                    text = "取消",
-                    onClick = exitSelection
+                    onClick = exitSelection,
+                    tint = SaltTheme.colors.subText
                 )
             } else {
-                ToolbarButton(
-                    glyph = Glyph.Play,
-                    text = "播放全部",
-                    enabled = songs.isNotEmpty(),
-                    onClick = onPlayAll
-                )
-                ToolbarButton(
+                GlyphButton(
                     glyph = Glyph.Shuffle,
-                    text = "随机播放",
+                    onClick = onPlayShuffle,
                     enabled = songs.isNotEmpty(),
-                    onClick = onPlayShuffle
+                    tint = SaltTheme.colors.subText
                 )
-                ToolbarButton(
+                GlyphButton(
+                    glyph = Glyph.Sort,
+                    onClick = { sortOpen = true },
+                    tint = SaltTheme.colors.subText
+                )
+                GlyphButton(
                     glyph = Glyph.Checklist,
-                    text = "多选",
-                    enabled = songs.isNotEmpty(),
                     onClick = {
                         selectionMode = true
                         selectedKeys = emptySet()
-                    }
+                    },
+                    enabled = songs.isNotEmpty(),
+                    tint = SaltTheme.colors.subText
                 )
                 GlyphButton(
                     glyph = Glyph.Edit,
@@ -722,7 +1141,7 @@ fun PlaylistDetailPage(
                 toolbar()
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxSize().weight(1f),
+                    modifier = Modifier.fillMaxSize().weight(1f).smoothScroll(listState),
                     contentPadding = PaddingValues(
                         start = 10.dp,
                         end = 10.dp,
@@ -730,7 +1149,7 @@ fun PlaylistDetailPage(
                     )
                 ) {
                     itemsIndexed(
-                        items = songs,
+                        items = sortedSongs,
                         key = { _, song -> song.key }
                     ) { _, song ->
                         SongRow(
@@ -746,11 +1165,11 @@ fun PlaylistDetailPage(
                                         selectedKeys + song.key
                                     }
                                 } else {
-                                    onPlay(song, songs)
+                                    onPlay(song, sortedSongs)
                                 }
                             },
                             onPlayNext = { onPlayNext(song) },
-                            onMore = { onShowActions(song, songs) }
+                            onMore = { onShowActions(song, sortedSongs) }
                         )
                     }
                 }
@@ -792,6 +1211,36 @@ fun PlaylistDetailPage(
             }
         }
     }
+    if (sortOpen) {
+        OptionSheet(
+            title = "排序方式",
+            options = listOf("Default" to "默认顺序") +
+                LibraryStore.Sort.entries.map { it.name to it.label },
+            selected = sort?.name ?: "Default",
+            onPick = { value ->
+                sort = LibraryStore.Sort.entries.firstOrNull { it.name == value }
+                sortOpen = false
+            },
+            onDismiss = { sortOpen = false }
+        )
+    }
+}
+
+/** 歌单内歌曲排序：与媒体库使用同一套排序规则 */
+private fun sortSongsForList(songs: List<Song>, sort: LibraryStore.Sort?): List<Song> = when (sort) {
+    null -> songs
+    LibraryStore.Sort.Title -> songs.sortedWith(
+        compareBy<Song, String>(String.CASE_INSENSITIVE_ORDER) { it.title }
+    )
+    LibraryStore.Sort.Artist -> songs.sortedWith(
+        compareBy<Song, String>(String.CASE_INSENSITIVE_ORDER) { it.artist }
+            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
+    )
+    LibraryStore.Sort.Album -> songs.sortedWith(
+        compareBy<Song, String>(String.CASE_INSENSITIVE_ORDER) { it.album }
+            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
+    )
+    LibraryStore.Sort.AddedAt -> songs.sortedByDescending { it.addedAtMs }
 }
 
 /** 播放记录页 */
@@ -818,7 +1267,7 @@ fun HistoryPage(
     }
     val listState = rememberLazyListState()
     val toolbar: @Composable () -> Unit = {
-        PageToolbar(title = "播放记录", count = songs.size) {
+        PageToolbar(title = "历史", count = songs.size) {
             if (selectionMode) {
                 ToolbarButton(
                     glyph = Glyph.Check,
@@ -869,7 +1318,7 @@ fun HistoryPage(
                 toolbar()
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxSize().weight(1f),
+                    modifier = Modifier.fillMaxSize().weight(1f).smoothScroll(listState),
                     contentPadding = PaddingValues(
                         start = 10.dp,
                         end = 10.dp,
@@ -939,15 +1388,23 @@ fun QueuePage(
 ) {
     val queue = player.queue
     val currentKey = player.current?.key
-    val listState = rememberLazyListState()
     val currentIndex = queue.indexOfFirst { it.key == currentKey }
+    // 进入队列页时直接定位到当前歌曲，不再播放一次「从顶部滚到当前行」的动画，
+    // 避免切换页面时出现额外的向上位移；之后当前歌曲变化才跟随滚动
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = currentIndex.coerceIn(0, (queue.size - 1).coerceAtLeast(0))
+    )
     val rowHeightPx = with(LocalDensity.current) { QueueRowHeight.toPx() }
     var dragIndex by remember { mutableIntStateOf(-1) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
+    var lastScrolledKey by remember { mutableStateOf(currentKey) }
 
     LaunchedEffect(currentKey) {
-        if (currentIndex >= 0) {
-            runCatching { listState.animateScrollToItem(currentIndex) }
+        if (currentKey != lastScrolledKey) {
+            lastScrolledKey = currentKey
+            if (currentIndex >= 0) {
+                runCatching { listState.animateScrollToItem(currentIndex) }
+            }
         }
     }
 
@@ -960,15 +1417,15 @@ fun QueuePage(
             if (item != null) {
                 val visualTop = item.offset + dragOffset
                 val visualBottom = visualTop + item.size
-                val edge = rowHeightPx * 0.7f
+                val edge = rowHeightPx * 1.1f
                 val scroll = when {
                     visualTop < info.viewportStartOffset + edge ->
-                        -((info.viewportStartOffset + edge - visualTop) / 6f)
-                            .coerceIn(-rowHeightPx * 0.5f, 0f)
+                        -((info.viewportStartOffset + edge - visualTop) / 4f)
+                            .coerceIn(-rowHeightPx * 0.8f, 0f)
 
                     visualBottom > info.viewportEndOffset - edge ->
-                        ((visualBottom - info.viewportEndOffset + edge) / 6f)
-                            .coerceIn(0f, rowHeightPx * 0.5f)
+                        ((visualBottom - info.viewportEndOffset + edge) / 4f)
+                            .coerceIn(0f, rowHeightPx * 0.8f)
 
                     else -> 0f
                 }
@@ -997,7 +1454,7 @@ fun QueuePage(
         } else {
             LazyColumn(
                 state = listState,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().smoothScroll(listState),
                 contentPadding = PaddingValues(start = 10.dp, end = 10.dp, bottom = 16.dp)
             ) {
                 itemsIndexed(
@@ -1060,26 +1517,84 @@ fun SettingsPage(
     settings: SettingsStore,
     library: LibraryStore,
     player: DesktopPlayer,
+    subPage: DesktopSettingsSub?,
+    onOpenSubPage: (DesktopSettingsSub) -> Unit,
+    onBackSub: () -> Unit,
     onAddFolder: () -> Unit,
     onRemoveFolder: (String) -> Unit,
     onRescan: () -> Unit,
     onEditSignature: () -> Unit,
-    onOpenNeteaseAccount: () -> Unit
+    onOpenNeteaseAccount: () -> Unit,
+    onDedupeSongs: () -> Unit,
+    onClearPlayback: () -> Unit,
+    onMessage: (String) -> Unit
 ) {
+    // 与歌单详情一致的子页过渡：进入子页从右滑入，返回向左滑出
+    AnimatedContent(
+        targetState = subPage,
+        modifier = Modifier.fillMaxSize(),
+        transitionSpec = {
+            val forward = targetState != null && initialState == null
+            val dir = if (forward) 1 else -1
+            val spec = tween<IntOffset>(
+                durationMillis = 320,
+                easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+            )
+            (slideInHorizontally(spec) { dir * it } + fadeIn(tween(220))) togetherWith
+                (slideOutHorizontally(spec) { -dir * it } + fadeOut(tween(220)))
+        },
+        label = "settingsSubPage"
+    ) { currentSub ->
+    if (currentSub != null) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            PageToolbar(title = currentSub.title, onBack = onBackSub)
+            when (currentSub) {
+                DesktopSettingsSub.Netease -> NeteaseAccountSubPage(settings, player, onMessage)
+                DesktopSettingsSub.LyricStyle -> LyricStylePageContent(Modifier.fillMaxSize())
+                DesktopSettingsSub.SidebarKeys -> SidebarKeysSubPage()
+                DesktopSettingsSub.About -> AboutPageContent()
+                DesktopSettingsSub.Debug -> DebugSubPage(
+                    settings = settings,
+                    onTriggerUpdate = {
+                        UpdateManager.check(
+                            manual = true,
+                            ignoreWindowsPackage = true
+                        ) { message -> message?.let(onMessage) }
+                    },
+                    onClearPlayback = onClearPlayback,
+                    onDedupeSongs = onDedupeSongs
+                )
+            }
+        }
+    } else {
     var themeOpen by remember { mutableStateOf(false) }
     var accentColorOpen by remember { mutableStateOf(false) }
-    var playModeOpen by remember { mutableStateOf(false) }
     var playerBackgroundOpen by remember { mutableStateOf(false) }
-    var lyricStyleOpen by remember { mutableStateOf(false) }
-    // 播放器背景设置：入口代码已预留，等安卓端流光样式同步后再显示
-    val showPlayerBackgroundSetting = false
+    var closeBehaviorOpen by remember { mutableStateOf(false) }
+    var lyricSourceOpen by remember { mutableStateOf(false) }
+    var updateChecking by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
 
     Column(modifier = Modifier.fillMaxSize()) {
         PageToolbar(title = "设置")
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            state = listState,
+            modifier = Modifier.fillMaxSize().smoothScroll(listState),
             contentPadding = PaddingValues(bottom = 24.dp)
         ) {
+            item { SectionTitle(text = "账号") }
+            item {
+                val nickname = NeteaseAccount.profile?.nickname?.takeIf { it.isNotBlank() }
+                SettingRow(
+                    title = "网易云",
+                    sub = if (NeteaseAccount.loggedIn) {
+                        "已登录" + (nickname?.let { " · $it" } ?: "")
+                    } else {
+                        "未登录"
+                    },
+                    onClick = { onOpenSubPage(DesktopSettingsSub.Netease) }
+                )
+            }
             item { SectionTitle(text = "外观") }
             item {
                 SettingRow(
@@ -1106,16 +1621,28 @@ fun SettingsPage(
                     onClick = onEditSignature
                 )
             }
-            if (showPlayerBackgroundSetting) {
-                item {
-                    SettingRow(
-                        title = "播放器背景",
-                        sub = settings.playerBackground.label,
-                        onClick = { playerBackgroundOpen = true }
-                    )
-                }
+            item {
+                SettingRow(
+                    title = "播放器背景",
+                    sub = settings.playerBackground.label,
+                    onClick = { playerBackgroundOpen = true }
+                )
             }
-            item { SectionTitle(text = "媒体文件夹") }
+            item {
+                SettingRow(
+                    title = "关闭键行为",
+                    sub = settings.closeBehavior.label,
+                    onClick = { closeBehaviorOpen = true }
+                )
+            }
+            item {
+                SettingRow(
+                    title = "自定义侧栏按键",
+                    sub = "排序、改名、隐藏与收起",
+                    onClick = { onOpenSubPage(DesktopSettingsSub.SidebarKeys) }
+                )
+            }
+            item { SectionTitle(text = "媒体文件夹（白名单）") }
             if (library.folders.isEmpty()) {
                 item {
                     SettingTip(text = "还没有添加音乐文件夹。桌面版会递归扫描文件夹里的 MP3 / FLAC / WAV / AIFF 音频文件。")
@@ -1145,7 +1672,8 @@ fun SettingsPage(
                 SettingRow(
                     title = "添加文件夹",
                     onClick = onAddFolder,
-                    trailing = { GlyphIcon(glyph = Glyph.Plus, color = SaltTheme.colors.highlight, modifier = Modifier.size(20.dp)) }
+                    titleColor = SaltTheme.colors.highlight,
+                    showArrow = false
                 )
             }
             item {
@@ -1166,78 +1694,6 @@ fun SettingsPage(
                     }
                 )
             }
-            item { SectionTitle(text = "播放") }
-            item {
-                SettingRow(
-                    title = "播放模式",
-                    sub = player.playMode.label,
-                    onClick = { playModeOpen = true }
-                )
-            }
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 18.dp, vertical = 10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(text = "音量", fontSize = 15.sp, modifier = Modifier.weight(1f))
-                        Text(
-                            text = "${(player.volume * 100).toInt()}%",
-                            color = SaltTheme.colors.subText,
-                            fontSize = 12.sp
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    DragSlider(
-                        value = player.volume,
-                        onValueChange = { player.setVolume(it) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-            item {
-                SettingTip(text = "快捷键：Ctrl + ← / → 上一首 / 下一首，Ctrl + ↑ / ↓ 调节音量。")
-            }
-            item { SectionTitle(text = "歌词") }
-            item {
-                SettingRow(
-                    title = "歌词样式",
-                    sub = "字号、行距、按压动画",
-                    onClick = { lyricStyleOpen = true }
-                )
-            }
-            item {
-                ItemSwitcher(
-                    state = settings.lyricTranslation,
-                    onChange = { settings.updateLyricTranslation(it) },
-                    text = "显示歌词译文"
-                )
-            }
-            item { SectionTitle(text = "账号") }
-            item {
-                val nickname = NeteaseAccount.profile?.nickname?.takeIf { it.isNotBlank() }
-                SettingRow(
-                    title = "网易云账号",
-                    sub = if (NeteaseAccount.loggedIn) {
-                        "已登录" + (nickname?.let { " · $it" } ?: " · 点击查看")
-                    } else {
-                        "未登录 · 点击扫码登录"
-                    },
-                    onClick = onOpenNeteaseAccount
-                )
-            }
-            item { SectionTitle(text = "关于") }
-            item {
-                SettingRow(
-                    title = "版本",
-                    sub = "Mizu 桌面版 0.4.5（Windows 预览）",
-                    onClick = null
-                )
-            }
             item {
                 SettingRow(
                     title = "数据目录",
@@ -1252,24 +1708,81 @@ fun SettingsPage(
                     }
                 )
             }
-            item { SectionTitle(text = "说明") }
+            item { SectionTitle(text = "播放") }
             item {
-                SettingTip(
-                    text = "桌面版当前支持本地媒体库、歌单、播放记录、播放队列、歌词显示与网易云扫码登录。" +
-                        "悬浮窗歌词、顶部进度条与在线搜索暂未移植。"
+                SettingTip(text = "快捷键：Ctrl + ← / → 上一首 / 下一首，Ctrl + ↑ / ↓ 调节音量；空格键暂停 / 播放。")
+            }
+            item { SectionTitle(text = "歌词") }
+            item {
+                SettingRow(
+                    title = "歌词样式",
+                    sub = "字号、行距、按压动画",
+                    onClick = { onOpenSubPage(DesktopSettingsSub.LyricStyle) }
+                )
+            }
+            item {
+                SettingRow(
+                    title = "联网歌词优先源",
+                    sub = desktopLyricSourceLabel(settings.lyricSource),
+                    onClick = { lyricSourceOpen = true }
+                )
+            }
+            item { SectionTitle(text = "搜索") }
+            item {
+                SettingSwitcherRow(
+                    state = settings.defaultOnlineSearch,
+                    onChange = { settings.updateDefaultOnlineSearch(it) },
+                    text = "默认使用联网搜索"
+                )
+            }
+            item { SectionTitle(text = "更新") }
+            item {
+                SettingSwitcherRow(
+                    state = settings.autoCheckUpdate,
+                    onChange = { settings.updateAutoCheckUpdate(it) },
+                    text = "自动检查更新"
+                )
+            }
+            item {
+                SettingRow(
+                    title = "立即检查更新",
+                    sub = if (updateChecking) "正在检查…" else "当前版本 ${UpdateManager.CURRENT_VERSION}",
+                    onClick = {
+                        if (!updateChecking) {
+                            updateChecking = true
+                            UpdateManager.check(manual = true) { message ->
+                                updateChecking = false
+                                message?.let(onMessage)
+                            }
+                        }
+                    }
+                )
+            }
+            item { SectionTitle(text = "调试") }
+            item {
+                SettingRow(
+                    title = "功能调试",
+                    onClick = { onOpenSubPage(DesktopSettingsSub.Debug) }
+                )
+            }
+            item { SectionTitle(text = "关于") }
+            item {
+                SettingRow(
+                    title = "关于",
+                    sub = "Mizu 桌面版 ${UpdateManager.CURRENT_VERSION}",
+                    onClick = { onOpenSubPage(DesktopSettingsSub.About) }
                 )
             }
         }
     }
 
     if (themeOpen) {
-        OptionSheet(
+        CenterOptionDialog(
             title = "主题模式",
             options = ThemeMode.entries.map { it.name to it.label },
             selected = settings.themeMode.name,
             onPick = { value ->
                 ThemeMode.entries.firstOrNull { it.name == value }?.let(settings::updateThemeMode)
-                themeOpen = false
             },
             onDismiss = { themeOpen = false }
         )
@@ -1294,7 +1807,7 @@ fun SettingsPage(
         )
     }
 
-    if (playerBackgroundOpen && showPlayerBackgroundSetting) {
+    if (playerBackgroundOpen) {
         OptionSheet(
             title = "播放器背景",
             options = PlayerBackground.entries.map { it.name to it.label },
@@ -1308,22 +1821,48 @@ fun SettingsPage(
         )
     }
 
-    if (playModeOpen) {
-        OptionSheet(
-            title = "播放模式",
-            options = PlayMode.entries.map { it.name to it.label },
-            selected = player.playMode.name,
+    if (closeBehaviorOpen) {
+        CenterOptionDialog(
+            title = "关闭键行为",
+            options = CloseBehavior.entries.map { it.name to it.label },
+            selected = settings.closeBehavior.name,
             onPick = { value ->
-                PlayMode.entries.firstOrNull { it.name == value }?.let(player::setPlayMode)
-                playModeOpen = false
+                CloseBehavior.entries.firstOrNull { it.name == value }
+                    ?.let(settings::updateCloseBehavior)
             },
-            onDismiss = { playModeOpen = false }
+            onDismiss = { closeBehaviorOpen = false }
         )
     }
 
-    if (lyricStyleOpen) {
-        LyricStyleDialog(onDismiss = { lyricStyleOpen = false })
+    if (lyricSourceOpen) {
+        OptionSheet(
+            title = "联网歌词优先源",
+            options = listOf(
+                "auto" to "自动",
+                "wy" to "网易云（推荐）",
+                "kw" to "酷我",
+                "tx" to "QQ音乐",
+                "kg" to "酷狗"
+            ),
+            selected = settings.lyricSource,
+            onPick = { value ->
+                settings.updateLyricSource(value)
+                lyricSourceOpen = false
+            },
+            onDismiss = { lyricSourceOpen = false }
+        )
     }
+    }
+    }
+}
+
+/** 歌词优先源的显示名 */
+private fun desktopLyricSourceLabel(value: String): String = when (value) {
+    "wy" -> "网易云（推荐）"
+    "kw" -> "酷我"
+    "tx" -> "QQ音乐"
+    "kg" -> "酷狗"
+    else -> "自动（跟歌曲原平台）"
 }
 
 /** 设置项：标题 + 副标题 + 右侧内容 */
@@ -1332,23 +1871,30 @@ fun SettingRow(
     title: String,
     sub: String? = null,
     onClick: (() -> Unit)? = null,
-    trailing: (@Composable () -> Unit)? = null
+    trailing: (@Composable () -> Unit)? = null,
+    titleColor: Color? = null,
+    showArrow: Boolean = true
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
     val light = isLightTheme()
     val hoverAlpha by animateFloatAsState(
-        targetValue = if (hovered && onClick != null) 1f else 0f,
+        targetValue = if (hovered && !pressed && onClick != null) 1f else 0f,
         animationSpec = tween(HoverFadeMs),
         label = "settingRowHover"
+    )
+    val pressAlpha by animateFloatAsState(
+        targetValue = if (pressed && onClick != null) 1f else 0f,
+        animationSpec = tween(HoverFadeMs),
+        label = "settingRowPress"
     )
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(58.dp)
-            .padding(horizontal = 10.dp)
-            .clip(RoundedCornerShape(12.dp))
             .background(hoverFill(light).copy(alpha = hoverAlpha))
+            .background(pressFill(light).copy(alpha = pressAlpha))
             .hoverable(interactionSource = interaction, enabled = onClick != null)
             .then(
                 if (onClick != null) {
@@ -1361,12 +1907,13 @@ fun SettingRow(
                     Modifier
                 }
             )
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = 18.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
+                color = titleColor ?: SaltTheme.colors.text,
                 fontSize = 15.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -1384,12 +1931,83 @@ fun SettingRow(
         if (trailing != null) {
             Spacer(modifier = Modifier.width(8.dp))
             trailing()
-        } else if (onClick != null) {
+        } else if (onClick != null && showArrow) {
             Spacer(modifier = Modifier.width(8.dp))
             GlyphIcon(
                 glyph = Glyph.Chevron,
                 color = SaltTheme.colors.subText,
                 modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+/** 设置页开关行：整行矩形悬停 / 按压底色，与 SettingRow 保持一致 */
+@Composable
+fun SettingSwitcherRow(
+    state: Boolean,
+    onChange: (Boolean) -> Unit,
+    text: String,
+    sub: String? = null
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val light = isLightTheme()
+    val hoverAlpha by animateFloatAsState(
+        targetValue = if (hovered && !pressed) 1f else 0f,
+        animationSpec = tween(HoverFadeMs),
+        label = "settingSwitchHover"
+    )
+    val pressAlpha by animateFloatAsState(
+        targetValue = if (pressed) 1f else 0f,
+        animationSpec = tween(HoverFadeMs),
+        label = "settingSwitchPress"
+    )
+    val thumbOffset by animateDpAsState(
+        targetValue = if (state) 22.dp else 2.dp,
+        animationSpec = tween(HoverFadeMs),
+        label = "settingSwitchThumb"
+    )
+    val trackColor by animateColorAsState(
+        targetValue = if (state) SaltTheme.colors.highlight else SaltTheme.colors.stroke,
+        animationSpec = tween(HoverFadeMs),
+        label = "settingSwitchTrack"
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(58.dp)
+            .background(hoverFill(light).copy(alpha = hoverAlpha))
+            .background(pressFill(light).copy(alpha = pressAlpha))
+            .hoverable(interactionSource = interaction)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = { onChange(!state) }
+            )
+            .padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = text, fontSize = 15.sp)
+            if (!sub.isNullOrBlank()) {
+                Text(text = sub, color = SaltTheme.colors.subText, fontSize = 12.sp)
+            }
+        }
+        Box(
+            modifier = Modifier
+                .size(width = 44.dp, height = 24.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(trackColor)
+        ) {
+            Box(
+                modifier = Modifier
+                    .offset(x = thumbOffset)
+                    .padding(top = 2.dp)
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
             )
         }
     }

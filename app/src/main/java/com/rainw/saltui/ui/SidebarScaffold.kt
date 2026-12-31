@@ -2,6 +2,10 @@
 
 package com.rainw.saltui.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -128,6 +132,11 @@ fun SidebarScaffold(
     scrimScale: Float = 1f,
     // 侧栏构建号上方的一行自定义文字
     signature: String = "",
+    // 绑定的“我的设备”名称：非空时在侧栏底部显示入口，点击立即尝试连接
+    myDeviceName: String? = null,
+    myDeviceConnected: Boolean = false,
+    myDeviceConnecting: Boolean = false,
+    onConnectMyDevice: () -> Unit = {},
     // 被收起到“更多”菜单里的按键：moreEntry 为空时不显示“更多”键
     moreEntry: NavEntry? = null,
     moreEntries: List<NavEntry> = emptyList(),
@@ -154,6 +163,10 @@ fun SidebarScaffold(
                             selectedIndex = selectedIndex,
                             onSelect = onSelect,
                             signature = signature,
+                            myDeviceName = myDeviceName,
+                            myDeviceConnected = myDeviceConnected,
+                            myDeviceConnecting = myDeviceConnecting,
+                            onConnectMyDevice = onConnectMyDevice,
                             moreEntry = moreEntry,
                             moreEntries = moreEntries,
                             onSelectMore = onSelectMore,
@@ -240,6 +253,10 @@ fun SidebarScaffold(
                         close()
                     },
                     signature = signature,
+                    myDeviceName = myDeviceName,
+                    myDeviceConnected = myDeviceConnected,
+                    myDeviceConnecting = myDeviceConnecting,
+                    onConnectMyDevice = onConnectMyDevice,
                     moreEntry = moreEntry,
                     moreEntries = moreEntries,
                     onSelectMore = { index ->
@@ -367,30 +384,62 @@ private fun TopBar(
             onBack != null -> GlyphButton(glyph = Glyph.Back, onClick = onBack)
             onMenu != null -> GlyphButton(glyph = Glyph.Menu, onClick = onMenu)
         }
-        Text(
-            text = title,
-            modifier = Modifier
-                .weight(1f)
-                .padding(horizontal = 6.dp),
-            fontSize = 19.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+        // 标题与右侧按键只做淡入淡出、不做位移：切页时页面内容照旧滑动，标题栏独立交叉淡入淡出
+        val contentState = TopBarContentState(
+            title = title,
+            showSearch = showSearch,
+            showRefresh = onRefresh != null,
+            showExport = onExport != null,
+            showMore = onMore != null,
+            moreGlyph = moreGlyph
         )
-        if (showSearch) {
-            GlyphButton(glyph = Glyph.Search, onClick = onSearch, indication = null)
-        }
-        if (onRefresh != null) {
-            GlyphButton(glyph = Glyph.Refresh, onClick = onRefresh, indication = null)
-        }
-        if (onExport != null) {
-            GlyphButton(glyph = Glyph.Download, onClick = onExport, indication = null)
-        }
-        if (onMore != null) {
-            GlyphButton(glyph = moreGlyph, onClick = onMore, indication = null)
+        AnimatedContent(
+            targetState = contentState,
+            modifier = Modifier.weight(1f),
+            transitionSpec = {
+                fadeIn(tween(160)) togetherWith fadeOut(tween(100))
+            },
+            label = "topBarContent"
+        ) { state ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = state.title,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 6.dp),
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (state.showSearch) {
+                    GlyphButton(glyph = Glyph.Search, onClick = onSearch, indication = null)
+                }
+                if (state.showRefresh) {
+                    GlyphButton(glyph = Glyph.Refresh, onClick = { onRefresh?.invoke() }, indication = null)
+                }
+                if (state.showExport) {
+                    GlyphButton(glyph = Glyph.Download, onClick = { onExport?.invoke() }, indication = null)
+                }
+                if (state.showMore) {
+                    GlyphButton(glyph = state.moreGlyph, onClick = { onMore?.invoke() }, indication = null)
+                }
+            }
         }
     }
 }
+
+private data class TopBarContentState(
+    val title: String,
+    val showSearch: Boolean,
+    val showRefresh: Boolean,
+    val showExport: Boolean,
+    val showMore: Boolean,
+    val moreGlyph: Glyph
+)
 
 @Composable
 fun GlyphButton(
@@ -421,6 +470,10 @@ private fun SidebarPanel(
     onSelect: (Int) -> Unit,
     signature: String,
     modifier: Modifier = Modifier,
+    myDeviceName: String? = null,
+    myDeviceConnected: Boolean = false,
+    myDeviceConnecting: Boolean = false,
+    onConnectMyDevice: () -> Unit = {},
     moreEntry: NavEntry? = null,
     moreEntries: List<NavEntry> = emptyList(),
     onSelectMore: (Int) -> Unit = {},
@@ -527,6 +580,49 @@ private fun SidebarPanel(
                 )
                 .padding(start = 22.dp, end = 22.dp, top = 22.dp, bottom = 18.dp)
         ) {
+            if (myDeviceName != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { onConnectMyDevice() }
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    GlyphIcon(
+                        glyph = Glyph.Devices,
+                        color = SaltTheme.colors.subText,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = myDeviceName,
+                        modifier = Modifier.weight(1f),
+                        color = SaltTheme.colors.subText,
+                        style = SaltTheme.textStyles.sub,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    // 连接状态圆点：绿色已连接、黄色正在扫描、灰色未连接
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .background(
+                                color = when {
+                                    myDeviceConnecting -> Color(0xFFF2B84B)
+                                    myDeviceConnected -> Color(0xFF4CD964)
+                                    else -> SaltTheme.colors.subText.copy(alpha = 0.4f)
+                                },
+                                shape = CircleShape
+                            )
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+            }
             if (signature.isNotBlank()) {
                 Text(
                     text = signature,
@@ -538,7 +634,7 @@ private fun SidebarPanel(
                 Spacer(modifier = Modifier.height(6.dp))
             }
             Text(
-                text = "phase 2 · build 0.4",
+                text = "phase 3 · build 0.5",
                 color = SaltTheme.colors.subText,
                 style = SaltTheme.textStyles.sub,
                 modifier = if (onOpenSettings != null) {
@@ -661,7 +757,8 @@ private fun SidebarRow(
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val pressAlpha by animateFloatAsState(
-        targetValue = if (pressed) 1f else 0f,
+        // 已选中的页面保持蓝色高亮，按压不再叠加灰色反馈
+        targetValue = if (!selected && pressed) 1f else 0f,
         // 按下淡入稍慢，松手淡出保持轻快
         animationSpec = tween(if (pressed) 240 else 180),
         label = "sidebarPress"

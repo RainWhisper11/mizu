@@ -73,9 +73,11 @@ import com.rainw.saltui.data.OutgoingPair
 import com.rainw.saltui.data.RemoteConnectLink
 import com.rainw.saltui.data.SyncFilePolicy
 import com.rainw.saltui.data.SyncProgress
+import com.rainw.saltui.data.TrustedDevice
 import com.rainw.saltui.ui.AppOptionDialog
 import com.rainw.saltui.ui.DialogActionButton
 import com.rainw.saltui.ui.Glyph
+import com.rainw.saltui.ui.GlyphButton
 import com.rainw.saltui.ui.GlyphIcon
 import com.rainw.saltui.ui.PressRippleArea
 import com.rainw.saltui.ui.QrScannerDialog
@@ -105,7 +107,8 @@ fun InterconnectPage(
             onOpenNeteaseLogin = onOpenNeteaseLogin
         )
         route == InterconnectRoute.Trusted -> TrustedDevicesView(manager)
-        peer != null -> BoundInterconnectView(manager, peer, onRouteChange)
+        peer != null && manager.linkState == LinkState.Connected ->
+            BoundInterconnectView(manager, peer, onRouteChange)
         route == InterconnectRoute.Search -> SearchInterconnectView(manager)
         route == InterconnectRoute.Waiting -> WaitingInterconnectView(manager)
         route == InterconnectRoute.Remote -> RemoteInterconnectView(manager)
@@ -240,10 +243,12 @@ private fun WaitingInterconnectView(manager: InterconnectManager) {
     }
 }
 
-/** 免密设备列表页：展示允许免密连接的设备，可逐个移除授权 */
+/** 免密设备列表页：展示允许免密连接的设备，横三点菜单可取消免密或设为我的设备 */
 @Composable
 private fun TrustedDevicesView(manager: InterconnectManager) {
     val devices = manager.trustedDevices
+    var menuDevice by remember { mutableStateOf<TrustedDevice?>(null) }
+    var renamingDevice by remember { mutableStateOf<TrustedDevice?>(null) }
     if (devices.isEmpty()) {
         Box(
             modifier = Modifier.fillMaxSize(),
@@ -264,28 +269,56 @@ private fun TrustedDevicesView(manager: InterconnectManager) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 16.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+                        .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = device.name,
+                        text = device.displayName,
                         color = SaltTheme.colors.text,
                         fontSize = 16.sp,
                         modifier = Modifier.weight(1f)
                     )
-                    Text(
-                        text = "移除",
-                        color = SaltTheme.colors.highlight,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { manager.removeTrustedDevice(device.deviceId) }
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    GlyphButton(
+                        glyph = Glyph.More,
+                        onClick = { menuDevice = device }
                     )
                 }
             }
         }
+    }
+    menuDevice?.let { device ->
+        val isMyDevice = manager.myDevice?.deviceId == device.deviceId
+        AppOptionDialog(
+            title = device.displayName,
+            options = listOf(
+                "rename" to "重命名",
+                "my" to if (isMyDevice) "取消设为我的设备" else "设为我的设备",
+                "remove" to "取消免密"
+            ),
+            selected = if (isMyDevice) "my" else null,
+            onDismissRequest = { menuDevice = null },
+            onPick = { value ->
+                menuDevice = null
+                when (value) {
+                    "rename" -> renamingDevice = device
+                    "remove" -> manager.removeTrustedDevice(device.deviceId)
+                    "my" -> if (isMyDevice) manager.clearMyDevice() else manager.setMyDevice(device)
+                }
+            }
+        )
+    }
+    renamingDevice?.let { device ->
+        TextInputDialog(
+            title = "重命名设备",
+            hint = "输入备注名",
+            initial = device.remark,
+            description = "备注仅在本机显示",
+            onDismiss = { renamingDevice = null },
+            onConfirm = { remark ->
+                manager.renameTrustedDevice(device.deviceId, remark)
+                renamingDevice = null
+            }
+        )
     }
 }
 
@@ -339,19 +372,21 @@ private fun BoundInterconnectView(
                 }
             }
         }
-        item {
-            val canSync = manager.linkState == LinkState.Connected && !manager.isSyncing
-            RippleItem {
-                Item(
-                    onClick = { if (canSync) syncChoiceOpen = true },
-                    text = "同步全部数据",
-                    sub = when {
-                        manager.isSyncing -> "正在同步..."
-                        manager.linkState == LinkState.Connected -> "把本机全部歌单发送给「${peer.name}」"
-                        else -> "等待设备连接后可同步"
-                    },
-                    arrowType = ItemArrowType.Arrow
-                )
+        if (!manager.isRemoteConnection) {
+            item {
+                val canSync = manager.linkState == LinkState.Connected && !manager.isSyncing
+                RippleItem {
+                    Item(
+                        onClick = { if (canSync) syncChoiceOpen = true },
+                        text = "同步全部数据",
+                        sub = when {
+                            manager.isSyncing -> "正在同步..."
+                            manager.linkState == LinkState.Connected -> "把本机全部歌单发送给「${peer.name}」"
+                            else -> "等待设备连接后可同步"
+                        },
+                        arrowType = ItemArrowType.Arrow
+                    )
+                }
             }
         }
         item { ItemSpacer() }
@@ -399,7 +434,8 @@ private fun BoundInterconnectView(
     manager.syncProgress?.let { progress ->
         SyncProgressDialog(
             progress = progress,
-            onDismiss = { manager.clearSyncProgress() }
+            onDismiss = { manager.clearSyncProgress() },
+            onCancel = { manager.cancelSyncAll() }
         )
     }
 }
@@ -493,7 +529,8 @@ private fun SyncChoiceDialog(
 @Composable
 private fun SyncProgressDialog(
     progress: SyncProgress,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onCancel: () -> Unit
 ) {
     Dialog(onDismissRequest = { if (progress.finished) onDismiss() }) {
         Column(
@@ -574,6 +611,15 @@ private fun SyncProgressDialog(
                         fontSize = 15.sp,
                         verticalPadding = 6,
                         onClick = onDismiss
+                    )
+                } else {
+                    DialogActionButton(
+                        text = "取消同步",
+                        color = SaltTheme.colors.subText,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp,
+                        verticalPadding = 6,
+                        onClick = onCancel
                     )
                 }
             }

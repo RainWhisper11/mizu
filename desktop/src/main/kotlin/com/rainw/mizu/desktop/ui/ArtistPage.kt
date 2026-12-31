@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -118,6 +119,7 @@ fun ArtistPage(
     }
 
     val tab = states[selected]
+    val listState = rememberLazyListState()
     val songs = when (selected) {
         "local" -> remember(localSongs, library.sort) {
             sortArtistSongs(localSongs, library.sort)
@@ -182,7 +184,8 @@ fun ArtistPage(
                 if (selected == "local") "本地没有这位歌手的歌曲" else "没有找到这位歌手的歌曲"
             )
             else -> LazyColumn(
-                modifier = Modifier.fillMaxSize().weight(1f),
+                state = listState,
+                modifier = Modifier.fillMaxSize().weight(1f).smoothScroll(listState),
                 contentPadding = PaddingValues(start = 10.dp, end = 10.dp, bottom = 16.dp)
             ) {
                 itemsIndexed(
@@ -280,7 +283,7 @@ fun ArtistChoiceDialog(
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    Dialog(onDismissRequest = onDismiss) {
+    AppDialog(onDismiss = onDismiss) { _ ->
         Column(
             modifier = Modifier
                 .width(300.dp)

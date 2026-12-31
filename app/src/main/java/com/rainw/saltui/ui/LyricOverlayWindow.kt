@@ -365,6 +365,7 @@ private fun OverlayLyricContent(
                         IntOffset(0, (fadePx + top + scroll.value).roundToInt())
                     }
             ) {
+                val originalJapanese = isJapaneseLyric(item.text, !item.translation.isNullOrBlank())
                 BasicText(
                     text = item.text,
                     style = TextStyle(
@@ -372,7 +373,7 @@ private fun OverlayLyricContent(
                         fontSize = style.originalSizeSp.sp,
                         lineHeight = (style.originalSizeSp * 1.45f).sp,
                         textAlign = textAlign
-                    ),
+                    ).asJapaneseLyric(originalJapanese),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.fillMaxWidth()

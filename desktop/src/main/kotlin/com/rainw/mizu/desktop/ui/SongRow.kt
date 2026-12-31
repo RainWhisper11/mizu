@@ -92,7 +92,6 @@ fun SongRow(
         modifier = Modifier
             .fillMaxWidth()
             .height(71.dp)
-            .clip(androidx.compose.foundation.shape.RoundedCornerShape(10.dp))
             .hoverable(interactionSource = interaction)
             .combinedClickable(
                 interactionSource = interaction,
@@ -261,7 +260,6 @@ fun QueueRow(
             .fillMaxWidth()
             .height(60.dp)
             .padding(horizontal = 6.dp, vertical = 2.dp)
-            .clip(androidx.compose.foundation.shape.RoundedCornerShape(12.dp))
             .background(accent.copy(alpha = 0.10f * selectAlpha))
             .background(hoverFill(light).copy(alpha = hoverAlpha))
             .hoverable(interactionSource = interaction)
@@ -293,7 +291,7 @@ fun QueueRow(
             .then(
                 if (onDragStart != null && onDrag != null && onDragEnd != null) {
                     Modifier.pointerInput(song.key) {
-                        detectDragGesturesAfterLongPress(
+                        detectShortLongPressDrag(
                             onDragStart = { onDragStart() },
                             onDrag = { change, amount ->
                                 change.consume()

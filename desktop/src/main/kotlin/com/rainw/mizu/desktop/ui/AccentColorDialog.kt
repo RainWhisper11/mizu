@@ -81,7 +81,7 @@ fun AccentColorDialog(
         hex = String.format("#%06X", 0xFFFFFF and Color.hsv(h, s, v).toArgb())
     }
 
-    Dialog(onDismissRequest = onDismiss) {
+    AppDialog(onDismiss = onDismiss) { close ->
         Column(
             modifier = Modifier
                 .width(300.dp)
@@ -141,10 +141,11 @@ fun AccentColorDialog(
                             } else {
                                 SaltTheme.colors.subText
                             },
-                            fontSize = 15.sp
+                            fontSize = 15.sp,
+                            fontFamily = AppFontFamily
                         ),
                         cursorBrush = SolidColor(SaltTheme.colors.highlight),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().trackTextInputFocus()
                     )
                 }
             }
@@ -169,7 +170,7 @@ fun AccentColorDialog(
                 DialogActionButton(
                     text = "取消",
                     color = SaltTheme.colors.subText,
-                    onClick = onDismiss
+                    onClick = close
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 DialogActionButton(

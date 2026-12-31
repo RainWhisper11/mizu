@@ -49,6 +49,8 @@ import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.PlayerController
 
 /** 底栏歌词切换动画时长与曲线（与播放页歌词滚动保持一致） */
+private data class MiniLyricState(val text: String, val japanese: Boolean)
+
 private const val LyricSwitchMs = 450
 private val LyricSwitchEasing = CubicBezierEasing(0.42f, 0f, 0.2f, 1f)
 
@@ -79,8 +81,12 @@ fun MiniPlayerBar(
         0f
     }
     // 与播放页共用同一个"提前过渡"时长，切行时机保持一致
-    val subtitle = controller.currentLyricLine(LyricStyleHolder.style.leadMs)
+    val lyricLine = controller.currentLyric(LyricStyleHolder.style.leadMs)
+    val subtitle = lyricLine?.text
         ?: song?.artist ?: "点击列表中选择歌曲"
+    val subtitleJapanese = lyricLine != null &&
+        isJapaneseLyric(lyricLine.text, !lyricLine.translation.isNullOrBlank())
+    val subtitleState = MiniLyricState(subtitle, subtitleJapanese)
 
     // 浅色主题下底栏用更亮的 #F9F9F9，与 #F3F3F3 页面背景形成层次
     val lightTheme = SaltTheme.colors.background.luminance() > 0.5f
@@ -173,7 +179,7 @@ fun MiniPlayerBar(
                     contentAlignment = Alignment.CenterStart
                 ) {
                     AnimatedContent(
-                        targetState = subtitle,
+                        targetState = subtitleState,
                         transitionSpec = {
                             (
                                 slideInVertically(
@@ -188,11 +194,12 @@ fun MiniPlayerBar(
                                 )
                         },
                         label = "miniLyric"
-                    ) { text ->
+                    ) { entry ->
                         Text(
-                            text = text,
+                            text = entry.text,
                             color = SaltTheme.colors.subText,
                             fontSize = 12.sp,
+                            style = SaltTheme.textStyles.main.asJapaneseLyric(entry.japanese),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )

@@ -52,6 +52,7 @@ import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.moriafly.salt.ui.UnstableSaltUiApi
 import com.rainw.saltui.data.SidebarKeyStore
+import com.rainw.saltui.ui.AppCenterDialog
 import com.rainw.saltui.ui.DialogActionButton
 import com.rainw.saltui.ui.Glyph
 import com.rainw.saltui.ui.GlyphIcon
@@ -114,15 +115,15 @@ fun SidebarKeysPage() {
             if (item != null) {
                 val visualTop = item.offset + dragOffset
                 val visualBottom = visualTop + item.size
-                val edge = rowHeightPx * 0.7f
+                val edge = rowHeightPx * 1.1f
                 val scroll = when {
                     visualTop < info.viewportStartOffset + edge ->
-                        -((info.viewportStartOffset + edge - visualTop) / 6f)
-                            .coerceIn(-rowHeightPx * 0.5f, 0f)
+                        -((info.viewportStartOffset + edge - visualTop) / 4f)
+                            .coerceIn(-rowHeightPx * 0.8f, 0f)
 
                     visualBottom > info.viewportEndOffset - edge ->
-                        ((visualBottom - info.viewportEndOffset + edge) / 6f)
-                            .coerceIn(0f, rowHeightPx * 0.5f)
+                        ((visualBottom - info.viewportEndOffset + edge) / 4f)
+                            .coerceIn(0f, rowHeightPx * 0.8f)
 
                     else -> 0f
                 }
@@ -192,6 +193,7 @@ fun SidebarKeysPage() {
                     onDragStart = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         dragIndex = index
+                        dragOffset = 0f
                     },
                     onDrag = { dragOffset += it },
                     onDragEnd = {
@@ -350,7 +352,7 @@ private fun SidebarKeyDetailDialog(
     var hiddenState by remember(item.id) { mutableStateOf(hidden) }
     var collapsedState by remember(item.id) { mutableStateOf(collapsed) }
     var showSettingsReminder by remember { mutableStateOf(false) }
-    Dialog(onDismissRequest = onDismiss) {
+    AppCenterDialog(onDismissRequest = onDismiss) { close ->
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -428,20 +430,20 @@ private fun SidebarKeyDetailDialog(
                     text = "取消",
                     color = SaltTheme.colors.subText,
                     fontSize = 15.sp,
-                    onClick = onDismiss
+                    onClick = { close {} }
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 DialogActionButton(
                     text = "确定",
                     color = SaltTheme.colors.highlight,
                     fontSize = 15.sp,
-                    onClick = { onConfirm(labelInput, hiddenState, collapsedState) }
+                    onClick = { close { onConfirm(labelInput, hiddenState, collapsedState) } }
                 )
             }
         }
     }
     if (showSettingsReminder) {
-        Dialog(onDismissRequest = { showSettingsReminder = false }) {
+        AppCenterDialog(onDismissRequest = { showSettingsReminder = false }) { close ->
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -475,7 +477,7 @@ private fun SidebarKeyDetailDialog(
                         text = "知道了",
                         color = SaltTheme.colors.highlight,
                         fontSize = 15.sp,
-                        onClick = { showSettingsReminder = false }
+                        onClick = { close {} }
                     )
                 }
             }

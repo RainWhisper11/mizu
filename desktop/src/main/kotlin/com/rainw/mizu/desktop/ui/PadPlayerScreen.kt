@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.gestures.animateScrollBy
@@ -47,6 +48,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -89,6 +91,8 @@ import com.rainw.mizu.desktop.data.PlayMode
 import com.rainw.mizu.desktop.data.Song
 import com.rainw.mizu.desktop.data.formatDuration
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
@@ -119,7 +123,7 @@ data class LyricStyle(
     val sidePadding: Float = 24f,
     val leadMs: Long = 550L,
     // 隐藏开关：关闭后歌词行按下不再有任何点击动画（既不显示波浪，也不恢复旧的矩形）
-    val pressWave: Boolean = false
+    val pressWave: Boolean = true
 )
 
 object LyricStyleHolder {
@@ -143,7 +147,7 @@ object LyricStyleHolder {
             sidePadding = p.optDouble("side_padding", 24.0).toFloat(),
             // 660 是旧的默认值，读到它时视为没改过，一并迁移到新的默认 550
             leadMs = p.optLong("lead_ms", 550L).let { if (it == 660L) 550L else it },
-            pressWave = p.optBoolean("press_wave", false)
+            pressWave = p.optBoolean("press_wave", true)
         )
     }
 
@@ -203,14 +207,91 @@ private fun Modifier.spacingHeight(gapDp: Float): Modifier = layout { measurable
 /**
  * 按进度收缩高度：先用不限高的约束量出自然高度，再按 progress 占位，
  * 内容本身完整绘制（配合 clipToBounds 做平滑收起），不会因为父约束变小而反复重排。
+ * progress 只在布局阶段读取，动画时不会触发歌词行重组；
+ * 量出的自然高度通过 onNaturalHeight 回调给歌词页，用来估算高亮行的居中补偿。
  */
-private fun Modifier.collapsibleHeight(progress: Float): Modifier = layout { measurable, constraints ->
+private fun Modifier.collapsibleHeight(
+    progress: () -> Float,
+    onNaturalHeight: (Int) -> Unit = {}
+): Modifier = layout { measurable, constraints ->
     val natural = measurable.measure(
         constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
     )
-    val height = (natural.height * progress.coerceIn(0f, 1f)).roundToInt()
+    onNaturalHeight(natural.height)
+    val height = (natural.height * progress().coerceIn(0f, 1f)).roundToInt()
     layout(natural.width, height) {
         natural.place(0, 0)
+    }
+}
+
+/** 无译文时的行间距：日文行盒（含假名预留）本身更高，用单独设置的「行间距（日文）」 */
+private fun lyricHiddenGap(text: String, style: LyricStyle): Float =
+    if (text.any { it in '\u3040'..'\u30FF' || it in '\uFF66'..'\uFF9F' }) {
+        style.japaneseGap
+    } else {
+        11f
+    }
+
+/** 当前译文进度对应的行间距；无译文的行恒定为 11dp */
+private fun lyricRowSpacingDp(
+    progress: Float,
+    hasTranslation: Boolean,
+    hiddenGap: Float,
+    lineSpacing: Float
+): Float = if (hasTranslation) {
+    hiddenGap + (lineSpacing - hiddenGap) * progress.coerceIn(0f, 1f)
+} else {
+    11f
+}
+
+/**
+ * 歌词行的上下间距：只在布局阶段读取译文进度，避免动画期间每个可见行重组。
+ * 量内容时故意不限制最大高度，保证动画每一帧给文字内容的约束一致，能够命中测量缓存。
+ */
+private fun Modifier.lyricRowSpacing(
+    progress: () -> Float,
+    hasTranslation: Boolean,
+    hiddenGap: Float,
+    lineSpacing: Float,
+    hasRuby: Boolean
+): Modifier = layout { measurable, constraints ->
+    val p = progress().coerceIn(0f, 1f)
+    val spacing = lyricRowSpacingDp(p, hasTranslation, hiddenGap, lineSpacing)
+    val growTop = if (hasRuby) 0f else minOf(6f, spacing).coerceAtLeast(0f)
+    val growBottom = minOf(6f, spacing).coerceAtLeast(0f)
+    val top = (spacing - growTop).dp.roundToPx()
+    val bottom = (spacing - growBottom).dp.roundToPx()
+    val placeable = measurable.measure(
+        constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
+    )
+    val height = (placeable.height + top + bottom).coerceAtLeast(0)
+    layout(placeable.width, height) {
+        placeable.place(0, top)
+    }
+}
+
+/**
+ * 按压背景向内让出的上下留白：只在布局阶段读取译文进度，
+ * 同样用不限高约束测量内容，避免动画期间文字重新换行排版。
+ */
+private fun Modifier.lyricPressPadding(
+    progress: () -> Float,
+    hasTranslation: Boolean,
+    hiddenGap: Float,
+    lineSpacing: Float,
+    hasRuby: Boolean
+): Modifier = layout { measurable, constraints ->
+    val p = progress().coerceIn(0f, 1f)
+    val spacing = lyricRowSpacingDp(p, hasTranslation, hiddenGap, lineSpacing)
+    val growTop = if (hasRuby) 0f else minOf(6f, spacing).coerceAtLeast(0f)
+    val growBottom = minOf(6f, spacing).coerceAtLeast(0f)
+    val top = growTop.dp.roundToPx()
+    val bottom = growBottom.dp.roundToPx()
+    val placeable = measurable.measure(
+        constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
+    )
+    layout(placeable.width, placeable.height + top + bottom) {
+        placeable.place(0, top)
     }
 }
 
@@ -265,8 +346,8 @@ internal const val PlayerLandscapeCoverWeight = 0.44f
 internal const val PlayerLandscapePaneWeight = 0.56f
 
 // 平板：左侧封面 + 控件，右侧固定歌词的宽度比例
-private const val PlayerTabletLeftWeight = 0.46f
-private const val PlayerTabletRightWeight = 0.54f
+internal const val PlayerTabletLeftWeight = 0.46f
+internal const val PlayerTabletRightWeight = 0.54f
 
 @Composable
 fun PlayerScreen(
@@ -288,6 +369,8 @@ fun PlayerScreen(
     onArtistClick: () -> Unit = {},
     // 底部评论区键：收起播放页并进入评论区
     onOpenComments: () -> Unit = {},
+    // 底部定时停止键：由外层全屏浮层打开定时停止菜单，避免被平板左列高度裁切
+    onOpenSleepTimer: () -> Unit = {},
     // 当前设备的播放页布局形态
     layoutMode: PlayerLayoutMode = PlayerLayoutMode.PhonePortrait,
     // 队列页进度（0..1），手机横屏下只移动右侧控件区、保持封面不动
@@ -363,6 +446,7 @@ fun PlayerScreen(
                     onMore = onMore,
                     onArtistClick = onArtistClick,
                     onOpenComments = onOpenComments,
+                    onOpenSleepTimer = onOpenSleepTimer,
                     chromeAlpha = chromeAlpha,
                     interactive = interactive,
                     onToggleImmersive = toggleImmersive
@@ -479,6 +563,7 @@ fun PlayerScreen(
                                         onMore = onMore,
                                         onArtistClick = onArtistClick,
                                         onOpenComments = onOpenComments,
+                                        onOpenSleepTimer = onOpenSleepTimer,
                                         chromeAlpha = chromeAlpha,
                                         interactive = interactive,
                                         onToggleImmersive = toggleImmersive,
@@ -527,28 +612,38 @@ fun PlayerScreen(
                         onMore = onMore,
                         onArtistClick = onArtistClick,
                         onOpenComments = onOpenComments,
+                        onOpenSleepTimer = onOpenSleepTimer,
                         chromeAlpha = chromeAlpha,
                         interactive = interactive,
                         onToggleImmersive = toggleImmersive
                     )
                 }
-                Box(
+                BoxWithConstraints(
                     modifier = Modifier
                         .weight(PlayerTabletRightWeight)
                         .fillMaxHeight()
+                        .clipToBounds()
                 ) {
-                    LyricsPage(
-                        controller = controller,
-                        onOpenLyricStyle = onOpenLyricStyle,
-                        showTranslation = showLyricTranslation,
-                        onToggleTranslation = onToggleLyricTranslation,
-                        dragModifier = lyricDragModifier,
-                        chromeAlpha = chromeAlpha,
-                        interactive = interactive,
+                    val paneHeightPx = constraints.maxHeight.toFloat()
+                    Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .graphicsLayer { alpha = contentAlpha.value }
-                    )
+                            // 平板队列只从右侧歌词区滑入：歌词区上移，左侧封面保持不动
+                            .offset { IntOffset(0, -(queueProgress() * paneHeightPx).roundToInt()) }
+                    ) {
+                        LyricsPage(
+                            controller = controller,
+                            onOpenLyricStyle = onOpenLyricStyle,
+                            showTranslation = showLyricTranslation,
+                            onToggleTranslation = onToggleLyricTranslation,
+                            dragModifier = lyricDragModifier,
+                            chromeAlpha = chromeAlpha,
+                            interactive = interactive,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer { alpha = contentAlpha.value }
+                        )
+                    }
                 }
             }
         }
@@ -766,15 +861,11 @@ private fun LyricsPage(
     val position = controller.lyricPositionMs + style.leadMs
     // 桌面 pad 布局固定用输入设置的歌词行间距
     val activeLineSpacing = style.lineSpacing
-    // 译文开关由外层设置保存，这里只做显示进度动画
-    val translationProgress by animateFloatAsState(
-        targetValue = if (showTranslation) 1f else 0f,
-        animationSpec = tween(
-            durationMillis = 360,
-            easing = CubicBezierEasing(0.33f, 0f, 0.15f, 1f)
-        ),
-        label = "lyric-translation"
-    )
+    // 译文展开进度：自定义驱动动画，便于每帧在布局前同步补偿滚动位置
+    val translationAnim = remember { Animatable(if (showTranslation) 1f else 0f) }
+    val translationProgress: () -> Float = remember(translationAnim) {
+        { translationAnim.value }
+    }
     val listState = rememberLazyListState()
     // 用户手动上下滑动歌词后，2 秒内不自动回到当前播放行；松手 2 秒后再恢复跟随
     val lyricDragging by listState.interactionSource.collectIsDraggedAsState()
@@ -797,7 +888,89 @@ private fun LyricsPage(
     val halfRowPx = with(density) { (style.normalSize * 1.42f / 2f).dp.toPx() }
     // 缓存已测量过的歌词行高度：高亮行在屏幕外时用来估算滚动距离，保证也能用自定义曲线动画
     val lineHeights = remember(lyrics) { mutableMapOf<Int, Int>() }
+    // 各行译文块的自然高度（px）：翻译开关动画时用来计算行高变化，保持高亮行居中
+    val translationExtraPx = remember(lyrics) { mutableMapOf<Int, Int>() }
+    // 各行是否带振假名：影响按压留白，计算精确行高变化时需要
+    val rowHasRuby = remember(lyrics) { mutableMapOf<Int, Boolean>() }
     val currentIndex = if (lyrics != null && lyrics.synced) lyrics.indexAt(position) else -1
+    val currentTargetItem = if (lyrics != null && lyrics.synced && currentIndex >= 0) {
+        currentIndex + 1
+    } else {
+        -1
+    }
+    val latestTargetItem = rememberUpdatedState(currentTargetItem)
+
+    // 单个列表项在 fromP → toP 之间的行高变化（px）。
+    // 必须按布局里同样的 dp 取整、roundToInt 规则精确计算：如果只用连续的斜率估算，
+    // 每行 ±0.5px 的取整误差会按高亮行上方行数累加，导致动画期间文字上下抖动。
+    fun rowHeightDeltaPx(itemIndex: Int, fromP: Float, toP: Float): Float {
+        if (itemIndex <= 0) return 0f
+        val lineIndex = itemIndex - 1
+        val line = lyrics?.lines?.getOrNull(lineIndex) ?: return 0f
+        if (line.translation.isNullOrBlank()) return 0f
+        val hiddenGap = lyricHiddenGap(line.text, style)
+        val natural = translationExtraPx[lineIndex] ?: 0
+        val hasRuby = rowHasRuby[lineIndex] == true
+        fun heightAt(progress: Float): Int {
+            val p = progress.coerceIn(0f, 1f)
+            val spacing = lyricRowSpacingDp(p, true, hiddenGap, activeLineSpacing)
+            val growTop = if (hasRuby) 0f else minOf(6f, spacing).coerceAtLeast(0f)
+            val growBottom = minOf(6f, spacing).coerceAtLeast(0f)
+            val translationHeight = (natural * p).roundToInt()
+            return with(density) {
+                translationHeight +
+                    (spacing - growTop).dp.roundToPx() +
+                    (spacing - growBottom).dp.roundToPx() +
+                    growTop.dp.roundToPx() +
+                    growBottom.dp.roundToPx()
+            }
+        }
+        return (heightAt(toP) - heightAt(fromP)).toFloat()
+    }
+
+    // 译文展开 / 收起：每帧先按行高变化补偿滚动，再应用新进度，
+    // 让高亮行在整个动画过程中始终停在锚点，不需要等下一次歌词刷新
+    LaunchedEffect(showTranslation) {
+        val target = if (showTranslation) 1f else 0f
+        var previous = translationAnim.value
+        if (previous == target) return@LaunchedEffect
+        translationAnim.animateTo(
+            targetValue = target,
+            animationSpec = tween(
+                durationMillis = 360,
+                easing = CubicBezierEasing(0.33f, 0f, 0.15f, 1f)
+            )
+        ) {
+            val next = value
+            val deltaP = next - previous
+            if (deltaP != 0f) {
+                if (!autoFollowSuspended && !lyricDragging) {
+                    val targetItem = latestTargetItem.value
+                    if (targetItem > 0) {
+                        val visible = listState.layoutInfo.visibleItemsInfo
+                        val targetInfo = visible.firstOrNull { it.index == targetItem }
+                        if (targetInfo != null) {
+                            val firstIndex = visible.firstOrNull()?.index ?: targetItem
+                            if (targetItem >= firstIndex) {
+                                // 只补偿译文动画本身造成的行高变化，不把当前与锚点的偏差补进来。
+                                // 否则在跟随高亮行的滚动动画进行中切换译文，会把高亮行瞬间拉到锚点，
+                                // 打断原来的跟随动画；只补 shift 时高亮行会沿原动画路径继续移动。
+                                var shift = 0f
+                                for (i in firstIndex until targetItem) {
+                                    shift += rowHeightDeltaPx(i, previous, next)
+                                }
+                                shift += rowHeightDeltaPx(targetItem, previous, next) / 2f
+                                if (shift != 0f) {
+                                    listState.dispatchRawDelta(shift)
+                                }
+                            }
+                        }
+                    }
+                }
+                previous = next
+            }
+        }
+    }
 
     // 仅在高亮行切换时回归当前播放行；若用户刚滑动过歌词（2 秒内）则跳过本次回归
     LaunchedEffect(currentIndex, anchorPx, lyrics) {
@@ -938,7 +1111,7 @@ private fun LyricsPage(
                 } else {
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxSize().then(dragModifier),
+                        modifier = Modifier.fillMaxSize().then(dragModifier).smoothScroll(listState),
                         contentPadding = PaddingValues(
                             start = style.sidePadding.dp,
                             end = style.sidePadding.dp
@@ -971,6 +1144,12 @@ private fun LyricsPage(
                                     style = style,
                                     lineSpacing = activeLineSpacing,
                                     translationProgress = translationProgress,
+                                    onTranslationNaturalHeight = { height ->
+                                        translationExtraPx[index] = height
+                                    },
+                                    onHasRubyChanged = { hasRuby ->
+                                        rowHasRuby[index] = hasRuby
+                                    },
                                     onClick = {
                                         if (lyrics.synced && line.timeMs >= 0) {
                                             controller.seekTo(line.timeMs)
@@ -983,7 +1162,9 @@ private fun LyricsPage(
                             Spacer(
                                 modifier = Modifier.height(
                                     with(LocalDensity.current) {
-                                        (viewportPx - anchorPx).coerceAtLeast(0).toDp()
+                                        // 桌面端底部留白收窄：滑到最底时最后一行停在约 3/4 高度，
+                                        // 不再允许把歌词一路推到锚点线导致底部大片空白
+                                        ((viewportPx - anchorPx) * 0.45f).coerceAtLeast(0f).toDp()
                                     }
                                 )
                             )
@@ -1058,6 +1239,7 @@ private fun LyricsPage(
                 Box(
                     modifier = Modifier
                         .graphicsLayer { alpha = chromeAlpha }
+                        .size(24.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .background(Color.White.copy(alpha = 0.08f * translateHoverAlpha))
                         .hoverable(interactionSource = translateInteraction, enabled = interactive)
@@ -1067,8 +1249,8 @@ private fun LyricsPage(
                             enabled = interactive
                         ) {
                             onToggleTranslation()
-                        }
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
                     GlyphIcon(
                         glyph = Glyph.Translate,
@@ -1090,8 +1272,12 @@ private fun LyricRow(
     style: LyricStyle,
     // 当前布局实际使用的行间距（竖屏 / 横屏分开设置）
     lineSpacing: Float = style.lineSpacing,
-    // 译文显示进度：0 收起、1 展开（由歌词页顶部的译文开关驱动）
-    translationProgress: Float = 1f,
+    // 译文显示进度：0 收起、1 展开（只在布局 / 绘制阶段读取，避免动画时整行重组）
+    translationProgress: () -> Float = { 1f },
+    // 译文块量出自然高度后回调，供歌词页计算展开 / 收起时的高亮行居中补偿
+    onTranslationNaturalHeight: (Int) -> Unit = {},
+    // 是否带振假名会改变按压留白，回调给歌词页做精确行高计算
+    onHasRubyChanged: (Boolean) -> Unit = {},
     onClick: () -> Unit
 ) {
     val emphasis by animateFloatAsState(
@@ -1114,27 +1300,26 @@ private fun LyricRow(
     val hasTranslation = !line.translation.isNullOrBlank()
     // 关闭译文后的目标行间距：日文行盒（含假名预留）本身更高，用单独的「行间距（日文）」，
     // 其余语言沿用无译文行的固定值
-    val hiddenGap = if (line.text.any {
-            it in '\u3040'..'\u30FF' || it in '\uFF66'..'\uFF9F'
-        }
-    ) {
-        style.japaneseGap
-    } else {
-        11f
-    }
-    val spacing = if (hasTranslation) {
-        hiddenGap + (lineSpacing - hiddenGap) * translationProgress
-    } else {
-        11f
-    }
+    val hiddenGap = lyricHiddenGap(line.text, style)
 
     // 按下波浪：与媒体库列表一致，从触点扩散铺满整行，松手后继续扩散再淡出；不带外圈光晕
     val pressSource = remember { MutableInteractionSource() }
+    // 有假名标注的行上方本身留有假名空间；无假名行向上额外留 6dp，避免白底紧贴字符
+    val furiganaSpans = rememberFuriganaSpans(line.text)
+    val hasRuby = hasTranslation && style.rubySize > 0f && !furiganaSpans.isNullOrEmpty()
+    onHasRubyChanged(hasRuby)
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = spacing.dp)
+            // 上下间距在布局阶段按译文进度计算，动画时不需要重组歌词行
+            .lyricRowSpacing(
+                progress = translationProgress,
+                hasTranslation = hasTranslation,
+                hiddenGap = hiddenGap,
+                lineSpacing = lineSpacing,
+                hasRuby = hasRuby
+            )
             .clip(RoundedCornerShape(10.dp))
             .combinedClickable(
                 interactionSource = pressSource,
@@ -1151,7 +1336,19 @@ private fun LyricRow(
                 modifier = Modifier.matchParentSize()
             )
         }
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                // 按压背景左边额外留 8dp，上下额外留白同样只在布局阶段读取译文进度
+                .lyricPressPadding(
+                    progress = translationProgress,
+                    hasTranslation = hasTranslation,
+                    hiddenGap = hiddenGap,
+                    lineSpacing = lineSpacing,
+                    hasRuby = hasRuby
+                )
+                .padding(start = 8.dp)
+        ) {
             RubyText(
                 text = line.text,
                 hasTranslation = hasTranslation,
@@ -1186,9 +1383,11 @@ private fun LyricRow(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .collapsibleHeight(translationProgress)
+                        .collapsibleHeight(translationProgress) {
+                            onTranslationNaturalHeight(it)
+                        }
                         .clipToBounds()
-                        .graphicsLayer { alpha = translationProgress }
+                        .graphicsLayer { alpha = translationProgress() }
                 ) {
                     Spacer(modifier = Modifier.height(style.translationGap.dp))
                     Text(
@@ -1212,6 +1411,7 @@ private fun PlayerBottom(
     onMore: () -> Unit,
     onArtistClick: () -> Unit,
     onOpenComments: () -> Unit,
+    onOpenSleepTimer: () -> Unit,
     chromeAlpha: Float,
     interactive: Boolean,
     onToggleImmersive: () -> Unit,
@@ -1220,7 +1420,6 @@ private fun PlayerBottom(
     horizontalPadding: Dp? = null
 ) {
     val duration = controller.durationMs.takeIf { it > 0L } ?: song.durationMs
-    var timerOpen by remember { mutableStateOf(false) }
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
         // 平板窄列（分屏或竖屏）下收窄两侧留白，避免底部五个功能键溢出
         val resolvedHorizontalPadding = horizontalPadding
@@ -1296,7 +1495,15 @@ private fun PlayerBottom(
                     Color.White.copy(alpha = 0.7f)
                 },
                 enabled = interactive,
-                onClick = { timerOpen = true }
+                onClick = onOpenSleepTimer
+            )
+            // 评论区入口：与安卓版一致放在定时与播放队列中间
+            PlayerIconButton(
+                glyph = Glyph.Comment,
+                size = 22.dp,
+                tint = Color.White.copy(alpha = 0.7f),
+                enabled = interactive,
+                onClick = onOpenComments
             )
             PlayerIconButton(
                 glyph = Glyph.ListBullet,
@@ -1315,9 +1522,6 @@ private fun PlayerBottom(
         }
         }
     }
-    if (timerOpen) {
-        SleepTimerSheet(controller = controller, onDismiss = { timerOpen = false })
-    }
 }
 
 /** 上一曲 / 播放暂停 / 下一曲：底部控件区与横屏沉浸模式共用 */
@@ -1332,22 +1536,33 @@ private fun PlayerTransportControls(
         horizontalArrangement = Arrangement.spacedBy(26.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        PlayerIconButton(glyph = Glyph.SkipPrev, size = 36.dp, wave = true) { controller.previous() }
+        PlayerIconButton(
+            glyph = Glyph.SkipPrev,
+            size = 36.dp,
+            wave = true,
+            shortcutAction = PlayerShortcutAction.Previous
+        ) { controller.previous() }
         // 长按播放键：进入/退出沉浸模式，长按时长与震动和媒体库列表长按一致
         PlayerIconButton(
             glyph = if (controller.isPlaying) Glyph.Pause else Glyph.Play,
             size = 58.dp,
             wave = true,
+            shortcutAction = PlayerShortcutAction.Toggle,
             onLongClick = onToggleImmersive
         ) { controller.toggle() }
-        PlayerIconButton(glyph = Glyph.SkipNext, size = 36.dp, wave = true) { controller.next() }
+        PlayerIconButton(
+            glyph = Glyph.SkipNext,
+            size = 36.dp,
+            wave = true,
+            shortcutAction = PlayerShortcutAction.Next
+        ) { controller.next() }
     }
 }
 
 /** 定时停止：未计时时是可拖的分钟滑块，计时中锁定为剩余时间进度条 */
 @OptIn(UnstableSaltUiApi::class)
 @Composable
-private fun SleepTimerSheet(controller: PlayerController, onDismiss: () -> Unit) {
+internal fun SleepTimerSheet(controller: PlayerController, onDismiss: () -> Unit) {
     val timerActive = controller.sleepTimerEndsAt > 0L
     // 未计时时默认 30 分钟
     var minutes by remember { mutableFloatStateOf(30f) }
@@ -1537,6 +1752,19 @@ private fun TimerSlider(
     }
 }
 
+/** 播放器快捷键对应的控件动作，用于让对应按钮播放一次按压波浪 */
+enum class PlayerShortcutAction { Previous, Toggle, Next }
+
+/** 全局快捷键反馈总线：快捷键触发时通知播放器控件播放波浪动画 */
+object PlayerShortcutFeedback {
+    private val _events = MutableSharedFlow<PlayerShortcutAction>(extraBufferCapacity = 8)
+    val events = _events.asSharedFlow()
+
+    fun emit(action: PlayerShortcutAction) {
+        _events.tryEmit(action)
+    }
+}
+
 @Composable
 private fun PlayerIconButton(
     glyph: Glyph,
@@ -1544,11 +1772,24 @@ private fun PlayerIconButton(
     tint: Color = Color.White,
     // true 时使用与媒体库列表一致的按压波浪；其余按钮不显示任何按压反馈
     wave: Boolean = false,
+    // 对应的快捷键动作；收到同动作的快捷键事件时合成一次按压/松开，播放波浪
+    shortcutAction: PlayerShortcutAction? = null,
     enabled: Boolean = true,
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val interaction = remember { MutableInteractionSource() }
+    LaunchedEffect(shortcutAction, interaction) {
+        val action = shortcutAction ?: return@LaunchedEffect
+        PlayerShortcutFeedback.events.collect { event ->
+            if (event == action) {
+                val press = PressInteraction.Press(Offset.Zero)
+                interaction.emit(press)
+                delay(120L)
+                interaction.emit(PressInteraction.Release(press))
+            }
+        }
+    }
     val hovered by interaction.collectIsHoveredAsState()
     val hoverAlpha by animateFloatAsState(
         targetValue = if (enabled && hovered) 1f else 0f,

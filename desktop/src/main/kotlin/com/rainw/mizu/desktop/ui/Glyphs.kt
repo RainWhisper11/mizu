@@ -10,11 +10,14 @@ import androidx.compose.material.icons.outlined.LibraryMusic
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -59,7 +62,7 @@ enum class Glyph {
     SkipPrev, SkipNext, Repeat, RepeatOne, Shuffle, ListBullet, Wave,
     Back, Close, MoreVert, Plus, Sort, Checklist, Delete, PlaylistAdd, Remove, Check,
     Refresh, LibraryAdd, Info, History, Heart, HeartBorder, Edit, LibraryMusic, Settings,
-    Timer, TimerOutline, Translate, Broadcast, Comment, Person, Wifi, Link
+    Timer, TimerOutline, Translate, Broadcast, Comment, Person, Wifi, Link, Chart, Devices, Download
 }
 
 private fun Glyph.vector(): ImageVector = when (this) {
@@ -105,6 +108,9 @@ private fun Glyph.vector(): ImageVector = when (this) {
     Glyph.Person -> Icons.Rounded.Person
     Glyph.Wifi -> Icons.Rounded.Wifi
     Glyph.Link -> Icons.Rounded.Link
+    Glyph.Chart -> Icons.Rounded.BarChart
+    Glyph.Devices -> Icons.Rounded.Devices
+    Glyph.Download -> Icons.Rounded.Download
 }
 
 @Composable

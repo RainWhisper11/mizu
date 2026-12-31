@@ -138,7 +138,7 @@ data class LyricStyle(
     val sidePadding: Float = 24f,
     val leadMs: Long = 550L,
     // 隐藏开关：关闭后歌词行按下不再有任何点击动画（既不显示波浪，也不恢复旧的矩形）
-    val pressWave: Boolean = false
+    val pressWave: Boolean = true
 )
 
 object LyricStyleHolder {
@@ -167,7 +167,7 @@ object LyricStyleHolder {
             sidePadding = p.getFloat("side_padding", 24f),
             // 660 是旧的默认值，读到它时视为没改过，一并迁移到新的默认 550
             leadMs = p.getLong("lead_ms", 550L).let { if (it == 660L) 550L else it },
-            pressWave = p.getBoolean("press_wave", false)
+            pressWave = p.getBoolean("press_wave", true)
         )
     }
 
@@ -357,8 +357,8 @@ internal const val PlayerLandscapeCoverWeight = 0.44f
 internal const val PlayerLandscapePaneWeight = 0.56f
 
 // 平板：左侧封面 + 控件，右侧固定歌词的宽度比例
-private const val PlayerTabletLeftWeight = 0.46f
-private const val PlayerTabletRightWeight = 0.54f
+internal const val PlayerTabletLeftWeight = 0.46f
+internal const val PlayerTabletRightWeight = 0.54f
 
 @Composable
 fun PlayerScreen(
@@ -439,21 +439,27 @@ fun PlayerScreen(
                     state = pagerState,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f)
-                        .graphicsLayer { alpha = contentAlpha.value },
+                        .weight(1f),
                     // 展开动画期间也允许左右滑动翻页
                     userScrollEnabled = p > 0.05f
                 ) { index ->
                     if (index == 0) {
+                        // 封面自己负责切歌交叉淡入淡出，不跟着页面内容淡出消失
                         CoverPage(song = song, loading = controller.loading)
                     } else {
-                        LyricsPage(
-                            controller = controller,
-                            onOpenLyricStyle = onOpenLyricStyle,
-                            dragModifier = lyricDragModifier,
-                            chromeAlpha = chromeAlpha,
-                            interactive = interactive
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer { alpha = contentAlpha.value }
+                        ) {
+                            LyricsPage(
+                                controller = controller,
+                                onOpenLyricStyle = onOpenLyricStyle,
+                                dragModifier = lyricDragModifier,
+                                chromeAlpha = chromeAlpha,
+                                interactive = interactive
+                            )
+                        }
                     }
                 }
                 PlayerBottom(
@@ -484,7 +490,6 @@ fun PlayerScreen(
                         .fillMaxHeight()
                         .navigationBarsPadding()
                         .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .graphicsLayer { alpha = contentAlpha.value }
                 ) {
                     CoverPage(
                         song = song,
@@ -610,7 +615,6 @@ fun PlayerScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .graphicsLayer { alpha = contentAlpha.value }
                     ) {
                         CoverPage(
                             song = song,
@@ -630,23 +634,32 @@ fun PlayerScreen(
                         onToggleImmersive = toggleImmersive
                     )
                 }
-                Box(
+                BoxWithConstraints(
                     modifier = Modifier
                         .weight(PlayerTabletRightWeight)
                         .fillMaxHeight()
                         .statusBarsPadding()
                         .navigationBarsPadding()
+                        .clipToBounds()
                 ) {
-                    LyricsPage(
-                        controller = controller,
-                        onOpenLyricStyle = onOpenLyricStyle,
-                        dragModifier = lyricDragModifier,
-                        chromeAlpha = chromeAlpha,
-                        interactive = interactive,
+                    val paneHeightPx = constraints.maxHeight.toFloat()
+                    Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .graphicsLayer { alpha = contentAlpha.value }
-                    )
+                            // 平板队列只从右侧歌词区滑入：歌词区上移，左侧封面保持不动
+                            .offset { IntOffset(0, -(queueProgress() * paneHeightPx).roundToInt()) }
+                    ) {
+                        LyricsPage(
+                            controller = controller,
+                            onOpenLyricStyle = onOpenLyricStyle,
+                            dragModifier = lyricDragModifier,
+                            chromeAlpha = chromeAlpha,
+                            interactive = interactive,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer { alpha = contentAlpha.value }
+                        )
+                    }
                 }
             }
         }
@@ -698,9 +711,17 @@ private fun PlayerHeader(
             .graphicsLayer { alpha = headerAlpha },
         verticalAlignment = Alignment.CenterVertically
     ) {
+        // 标题和歌手行固定高度：不同语言 / 字体（拉丁、汉字、日文回退字体）字高不同，
+        // 不锁死时切歌会改变标题栏高度，进而挤动下面专辑封面的位置
+        val titleLine = if (landscape) 30.sp else 28.sp
+        val artistLine = if (landscape) 20.sp else 16.sp
+        val lineGap = if (landscape) 3.dp else 2.dp
+        val titleHeight = with(density) { titleLine.toDp() }
+        val artistHeight = with(density) { artistLine.toDp() }
         Column(
             modifier = Modifier
                 .weight(1f)
+                .height(titleHeight + lineGap + artistHeight)
                 .padding(
                     end = when {
                         landscape -> 16.dp
@@ -709,39 +730,59 @@ private fun PlayerHeader(
                     }
                 )
         ) {
-            Text(
-                text = song.title,
-                color = Color.White,
-                fontSize = if (landscape) 24.sp else 22.sp,
-                // 固定行高 + 去掉字体额外内边距：不同文字（拉丁/汉字/日文回退字体）度量不同，
-                // 不固定时切歌会让整行高度变化，分享键和歌手行随之上下移动。
-                lineHeight = if (landscape) 30.sp else 28.sp,
-                style = TextStyle(
-                    platformStyle = PlatformTextStyle(includeFontPadding = false)
-                ),
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(modifier = Modifier.height(if (landscape) 3.dp else 2.dp))
-            Text(
-                text = song.artist,
-                color = Color.White.copy(alpha = if (landscape) 0.62f else 0.55f),
-                fontSize = if (landscape) 15.sp else 12.sp,
-                lineHeight = if (landscape) 20.sp else 16.sp,
-                style = TextStyle(
-                    platformStyle = PlatformTextStyle(includeFontPadding = false)
-                ),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                // 点歌手名进入艺术家页
-                modifier = Modifier.clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    enabled = interactive,
-                    onClick = onArtistClick
+            Crossfade(
+                targetState = song.title,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(titleHeight),
+                animationSpec = tween(180),
+                label = "playerTitle"
+            ) { title ->
+                Text(
+                    text = title,
+                    color = Color.White,
+                    fontSize = if (landscape) 24.sp else 22.sp,
+                    lineHeight = titleLine,
+                    style = TextStyle(
+                        platformStyle = PlatformTextStyle(includeFontPadding = false)
+                    ),
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
-            )
+            }
+            Spacer(modifier = Modifier.height(lineGap))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(artistHeight)
+                    // 点歌手名进入艺术家页
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        enabled = interactive,
+                        onClick = onArtistClick
+                    )
+            ) {
+                Crossfade(
+                    targetState = song.artist,
+                    modifier = Modifier.fillMaxSize(),
+                    animationSpec = tween(180),
+                    label = "playerArtist"
+                ) { artist ->
+                    Text(
+                        text = artist,
+                        color = Color.White.copy(alpha = if (landscape) 0.62f else 0.55f),
+                        fontSize = if (landscape) 15.sp else 12.sp,
+                        lineHeight = artistLine,
+                        style = TextStyle(
+                            platformStyle = PlatformTextStyle(includeFontPadding = false)
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
         if (showLyricsToggle) {
             // 歌词页切换键：位于投屏键左侧，点击后右侧在控件区与歌词页之间切换
@@ -825,27 +866,42 @@ private fun CoverPage(
                         .clip(RoundedCornerShape(12.dp))
                         .background(Color(0xFF0B0B0B))
                 ) {
-                    AlbumArtImage(
-                        art = art,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    // 切歌时旧封面保留到新封面加载完成，再交叉淡入淡出，避免硬切或闪空
+                    Crossfade(
+                        targetState = art,
+                        animationSpec = tween(220),
+                        label = "coverArt"
+                    ) { image ->
+                        AlbumArtImage(
+                            art = image,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
         }
         if (showMeta) {
+            // 底部信息行同样固定高度，避免不同文案 / 字体让上方封面区域高度跟着变化
+            val metaHeight = with(LocalDensity.current) { 16.sp.toDp() }
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(metaHeight),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = when {
                         song.onlineId != null && loading -> "加载中..."
-                        song.onlineId != null -> "来自网络源"
                         song.formatInfo.isNotEmpty() -> song.formatInfo
                         else -> "本地音频"
                     },
                     color = Color.White.copy(alpha = 0.42f),
                     fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    style = TextStyle(
+                        platformStyle = PlatformTextStyle(includeFontPadding = false)
+                    ),
                     maxLines = 1
                 )
             }
@@ -1242,12 +1298,18 @@ private fun LyricsPage(
                         .padding(horizontal = 4.dp, vertical = 2.dp)
                 )
                 Spacer(modifier = Modifier.weight(1f))
-                // 译文开关：有译文行时才可切换；无译文行时灰显关闭且不响应点击
+                // 译文开关：有译文行时才可切换；无译文行时灰显关闭且不响应点击。
+                // 自定义 interactionSource + indication=null，去掉长按时的矩形水波纹
+                val translateInteraction = remember { MutableInteractionSource() }
                 Box(
                     modifier = Modifier
                         .graphicsLayer { alpha = chromeAlpha }
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable(enabled = interactive && hasTranslationLines) {
+                        .clickable(
+                            interactionSource = translateInteraction,
+                            indication = null,
+                            enabled = interactive && hasTranslationLines
+                        ) {
                             showTranslation = !showTranslation
                             displayPrefs.edit()
                                 .putBoolean("show_translation", showTranslation)

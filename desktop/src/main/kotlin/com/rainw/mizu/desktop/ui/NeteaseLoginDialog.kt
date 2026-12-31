@@ -11,16 +11,19 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -28,6 +31,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -43,7 +48,12 @@ import com.rainw.mizu.desktop.data.QrLoginSession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.awt.Desktop
+import java.awt.Toolkit
+import java.awt.datatransfer.DataFlavor
+import java.net.URI
 
 /** 二维码登录弹窗的界面状态 */
 private sealed interface QrUiState {
@@ -63,6 +73,7 @@ fun NeteaseLoginDialog(
 ) {
     var state by remember { mutableStateOf<QrUiState>(QrUiState.Loading) }
     var refreshKey by remember { mutableIntStateOf(0) }
+    var cookieMode by remember { mutableStateOf(false) }
 
     // 打开弹窗时：已登录就刷新资料，否则申请新的二维码
     LaunchedEffect(refreshKey) {
@@ -95,7 +106,7 @@ fun NeteaseLoginDialog(
         is QrUiState.Scanned -> current.session
         else -> null
     }
-    LaunchedEffect(pollSession) {
+    LaunchedEffect(pollSession?.unikey) {
         val session = pollSession ?: return@LaunchedEffect
         while (isActive) {
             delay(2000)
@@ -121,13 +132,15 @@ fun NeteaseLoginDialog(
                     state = QrUiState.Scanned(session)
                 }
                 803 -> {
-                    withContext(Dispatchers.IO) { NeteaseAccount.saveLogin(polled.cookie) }
-                    if (!NeteaseAccount.loggedIn) {
+                    val savedCookie = withContext(Dispatchers.IO) {
+                        NeteaseAccount.saveLogin(polled.cookie)
+                    }
+                    if (savedCookie == null) {
                         state = QrUiState.Error("登录成功但未拿到有效 Cookie，请重试")
                         break
                     }
                     val profile = withContext(Dispatchers.IO) {
-                        runCatching { NeteaseAccount.fetchProfile() }.getOrNull()
+                        runCatching { NeteaseAccount.fetchProfile(savedCookie) }.getOrNull()
                     }
                     if (profile != null) NeteaseAccount.updateProfile(profile)
                     state = QrUiState.Success(profile ?: NeteaseAccount.profile)
@@ -140,12 +153,29 @@ fun NeteaseLoginDialog(
                         state = QrUiState.Expired(msg)
                         break
                     }
+                    // 风控、接口异常等非正常状态不能静默忽略，否则界面会一直停在“已扫码”
+                    state = QrUiState.Error(
+                        msg.ifBlank { "扫码登录失败（错误码 ${polled.code}）" }
+                    )
+                    break
                 }
             }
         }
     }
 
-    Dialog(onDismissRequest = onDismiss) {
+    AppDialog(onDismiss = onDismiss) { close ->
+        if (cookieMode) {
+            CookieLoginPanel(
+                onBack = { cookieMode = false },
+                onClose = close,
+                onLoggedIn = { profile ->
+                    cookieMode = false
+                    state = QrUiState.Success(profile)
+                    onMessage("已登录网易云账号")
+                }
+            )
+            return@AppDialog
+        }
         Column(
             modifier = Modifier
                 .width(400.dp)
@@ -172,7 +202,7 @@ fun NeteaseLoginDialog(
                         Text(text = "正在获取二维码…", color = SaltTheme.colors.subText, fontSize = 14.sp)
                     }
                     Spacer(modifier = Modifier.height(14.dp))
-                    DialogFooter(onDismiss = onDismiss)
+                    DialogFooter(onDismiss = close)
                 }
 
                 is QrUiState.Code -> {
@@ -185,6 +215,12 @@ fun NeteaseLoginDialog(
                         horizontalArrangement = Arrangement.End
                     ) {
                         DialogActionButton(
+                            text = "Cookie 登录",
+                            color = SaltTheme.colors.highlight,
+                            onClick = { cookieMode = true }
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        DialogActionButton(
                             text = "刷新二维码",
                             color = SaltTheme.colors.subText,
                             onClick = { refreshKey++ }
@@ -192,9 +228,8 @@ fun NeteaseLoginDialog(
                         Spacer(modifier = Modifier.width(6.dp))
                         DialogActionButton(
                             text = "关闭",
-                            color = SaltTheme.colors.highlight,
-                            fontWeight = FontWeight.Medium,
-                            onClick = onDismiss
+                            color = SaltTheme.colors.subText,
+                            onClick = close
                         )
                     }
                 }
@@ -215,7 +250,7 @@ fun NeteaseLoginDialog(
                         DialogActionButton(
                             text = "关闭",
                             color = SaltTheme.colors.subText,
-                            onClick = onDismiss
+                            onClick = close
                         )
                     }
                 }
@@ -248,7 +283,7 @@ fun NeteaseLoginDialog(
                         DialogActionButton(
                             text = "关闭",
                             color = SaltTheme.colors.subText,
-                            onClick = onDismiss
+                            onClick = close
                         )
                     }
                 }
@@ -268,16 +303,22 @@ fun NeteaseLoginDialog(
                         horizontalArrangement = Arrangement.End
                     ) {
                         DialogActionButton(
-                            text = "重试",
+                            text = "Cookie 登录",
                             color = SaltTheme.colors.highlight,
                             fontWeight = FontWeight.Medium,
+                            onClick = { cookieMode = true }
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        DialogActionButton(
+                            text = "重试",
+                            color = SaltTheme.colors.highlight,
                             onClick = { refreshKey++ }
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         DialogActionButton(
                             text = "关闭",
                             color = SaltTheme.colors.subText,
-                            onClick = onDismiss
+                            onClick = close
                         )
                     }
                 }
@@ -322,7 +363,7 @@ fun NeteaseLoginDialog(
                             onClick = {
                                 NeteaseAccount.logout()
                                 onMessage("已退出网易云账号")
-                                onDismiss()
+                                close()
                             }
                         )
                         Spacer(modifier = Modifier.width(6.dp))
@@ -330,11 +371,185 @@ fun NeteaseLoginDialog(
                             text = "完成",
                             color = SaltTheme.colors.highlight,
                             fontWeight = FontWeight.Medium,
-                            onClick = onDismiss
+                            onClick = close
                         )
                     }
                 }
             }
+        }
+    }
+}
+
+/** Cookie 登录：扫码被风控拦截时的备用方式，粘贴网页版登录后的 MUSIC_U 或整段 Cookie */
+@Composable
+private fun CookieLoginPanel(
+    onBack: () -> Unit,
+    onClose: () -> Unit,
+    onLoggedIn: (NeteaseProfile?) -> Unit
+) {
+    var input by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val openWebLogin: () -> Unit = {
+        runCatching {
+            if (Desktop.isDesktopSupported()) Desktop.getDesktop().browse(URI("https://music.163.com/"))
+        }
+        Unit
+    }
+    val pasteFromClipboard = {
+        val text = runCatching {
+            Toolkit.getDefaultToolkit().systemClipboard.getData(DataFlavor.stringFlavor) as? String
+        }.getOrNull()
+        if (!text.isNullOrBlank()) {
+            input = text.trim()
+            error = null
+        }
+    }
+    Column(
+        modifier = Modifier
+            .width(420.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(SaltTheme.colors.popup)
+            .padding(20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = "Cookie 登录",
+            fontSize = 17.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            text = "1. 点击下方按钮打开网易云网页版并登录",
+            color = SaltTheme.colors.subText,
+            fontSize = 13.sp,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "2. 登录后按 F12，在 Application / 存储 → Cookies → https://music.163.com 里找到 MUSIC_U，复制它的值或整段 Cookie",
+            color = SaltTheme.colors.subText,
+            fontSize = 13.sp,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "3. 把复制的内容粘贴到下面",
+            color = SaltTheme.colors.subText,
+            fontSize = 13.sp,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End
+        ) {
+            DialogActionButton(
+                text = "打开网页版",
+                color = SaltTheme.colors.highlight,
+                fontWeight = FontWeight.Medium,
+                onClick = openWebLogin
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            DialogActionButton(
+                text = "粘贴剪贴板",
+                color = SaltTheme.colors.highlight,
+                onClick = pasteFromClipboard
+            )
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(96.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(SaltTheme.colors.subBackground)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            if (input.isEmpty()) {
+                Text(
+                    text = "在这里粘贴 MUSIC_U 的值或整段 Cookie",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 13.sp
+                )
+            }
+            BasicTextField(
+                value = input,
+                onValueChange = {
+                    input = it
+                    error = null
+                },
+                textStyle = TextStyle(
+                    color = SaltTheme.colors.text,
+                    fontSize = 13.sp,
+                    fontFamily = AppFontFamily
+                ),
+                cursorBrush = SolidColor(SaltTheme.colors.highlight),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(76.dp)
+                    .trackTextInputFocus()
+            )
+        }
+        if (!error.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = error.orEmpty(),
+                color = DestructiveColor,
+                fontSize = 13.sp,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End
+        ) {
+            DialogActionButton(
+                text = "返回",
+                color = SaltTheme.colors.subText,
+                onClick = onBack
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            DialogActionButton(
+                text = "关闭",
+                color = SaltTheme.colors.subText,
+                onClick = onClose
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            DialogActionButton(
+                text = if (loading) "登录中…" else "登录",
+                color = if (input.isBlank() || loading) SaltTheme.colors.subText else SaltTheme.colors.highlight,
+                fontWeight = FontWeight.Medium,
+                onClick = {
+                    if (input.isBlank() || loading) return@DialogActionButton
+                    loading = true
+                    error = null
+                    val raw = input.trim()
+                    val normalized = if (raw.contains("MUSIC_U=")) raw else "MUSIC_U=$raw"
+                    scope.launch {
+                        val result = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val saved = NeteaseAccount.saveLogin(normalized)
+                                    ?: throw IllegalStateException("没有找到有效的 MUSIC_U")
+                                val profile = NeteaseAccount.fetchProfile(saved)
+                                    ?: throw IllegalStateException("Cookie 无效或已过期，请重新复制")
+                                NeteaseAccount.updateProfile(profile)
+                                profile
+                            }
+                        }
+                        loading = false
+                        result
+                            .onSuccess { onLoggedIn(it) }
+                            .onFailure {
+                                NeteaseAccount.logout()
+                                error = it.message ?: "登录失败，请检查 Cookie 是否正确"
+                            }
+                    }
+                }
+            )
         }
     }
 }

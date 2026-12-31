@@ -24,6 +24,7 @@ import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.FuriganaEngine
 import com.rainw.saltui.data.FuriganaOverrides
@@ -67,14 +68,18 @@ fun RubyText(
     modifier: Modifier = Modifier
 ) {
     val list = rememberFuriganaSpans(text).orEmpty()
+    // 日文歌词判定：含假名，或带译文的含汉字原文（针对整行只有汉字的日文歌）
+    val japanese = isJapaneseLyric(text, hasTranslation)
     // 有译文才认为是日文歌词（中文歌一般没有译文），避免中文汉字被标假名
     val withRuby = hasTranslation && rubySizeSp > 0f && list.isNotEmpty()
     if (!withRuby) {
+        // 不显示假名标注时也要按日文区域设置渲染，避免假名是日文字形而同行汉字落成中文字形
         Text(
             text = text,
             color = color,
             fontSize = fontSizeSp.sp,
             lineHeight = lineHeightSp.sp,
+            style = SaltTheme.textStyles.main.asJapaneseLyric(japanese),
             modifier = modifier
         )
         return
@@ -107,7 +112,7 @@ fun RubyText(
         }
     }
     // 日文歌词用日文字体渲染汉字，和假名的字形/度量保持一致
-    val japaneseStyle = TextStyle(localeList = LocaleList("ja-JP"))
+    val japaneseStyle = TextStyle(localeList = JapaneseLocale)
 
     if (ranges.isEmpty()) {
         // 单行（或还没量出换行）：整段渲染，顺带记录换行位置

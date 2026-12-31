@@ -13,6 +13,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -27,6 +28,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
@@ -77,7 +79,19 @@ data class IncomingPair(
 /** 允许免密连接的其他设备 */
 data class TrustedDevice(
     val deviceId: String,
-    val name: String
+    val name: String,
+    /** 本机备注名，仅本地显示，不参与配对同步 */
+    val remark: String = ""
+) {
+    val displayName: String get() = remark.ifBlank { name }
+}
+
+/** 绑定的“我的设备”：双向状态，同一时间只允许一个 */
+data class MyDevice(
+    val deviceId: String,
+    val name: String,
+    val host: String = "",
+    val port: Int = 45873
 )
 
 /** 作为发起方时的配对进度 */
@@ -99,6 +113,10 @@ enum class SyncFilePolicy(val label: String, val description: String) {
     LinkOnly(
         "仅传输绑定的网络链接",
         "已绑定网易云链接的本地歌曲转为网络歌曲发送；未绑定的本地歌曲会被跳过"
+    ),
+    LinkFirst(
+        "有链接传链接，无链接传文件",
+        "已绑定网易云链接的本地歌曲只发送链接；没有链接的本地歌曲连同音频文件、元数据和属性一起发送"
     ),
     WithFiles(
         "连本地文件一起传输",
@@ -310,6 +328,20 @@ class InterconnectManager(
     /** 允许免密连接的其他设备列表 */
     var trustedDevices by mutableStateOf<List<TrustedDevice>>(emptyList())
         private set
+    /** 当前绑定的“我的设备”，同一时间只允许一个 */
+    var myDevice by mutableStateOf<MyDevice?>(null)
+        private set
+    /** “我的设备”是否正在短时扫描/连接中（侧栏圆点显示黄色） */
+    var myDeviceConnecting by mutableStateOf(false)
+        private set
+    /** 当前是否已与“我的设备”建立连接（侧栏圆点显示绿色） */
+    val isMyDeviceConnected: Boolean
+        get() = myDevice != null && boundPeer?.deviceId == myDevice?.deviceId &&
+            linkState == LinkState.Connected
+    /** 当前是否已有连接或正在连接（点击“我的设备”时直接跳到互联页，不再弹提示） */
+    val hasActiveOrConnectingLink: Boolean
+        get() = activeSession != null || outgoingPair != null ||
+            pairJob?.isActive == true || linkState == LinkState.Connecting
     /** 当前弹出的验证码窗口是否勾选了「此后无需输入配对码」 */
     var trustIncomingPair by mutableStateOf(false)
         private set
@@ -345,6 +377,10 @@ class InterconnectManager(
     private var pendingSyncResult: CompletableDeferred<JSONObject>? = null
     @Volatile
     private var pendingSyncInventory: CompletableDeferred<JSONObject>? = null
+    @Volatile
+    private var currentSyncId: String? = null
+    private val discoveryLogLock = Any()
+    private var lastDiscoveryTargets = ""
 
     private var serverJob: Job? = null
     private var serverSocket: ServerSocket? = null
@@ -354,6 +390,9 @@ class InterconnectManager(
     private var searchSocket: DatagramSocket? = null
     private var pairJob: Job? = null
     private var reconnectJob: Job? = null
+    private var myDeviceJob: Job? = null
+    private var networkWatchJob: Job? = null
+    private var lastMyDeviceAutoAttemptAt = 0L
     private var syncJob: Job? = null
     private var pingJob: Job? = null
     private var positionTickerJob: Job? = null
@@ -392,8 +431,16 @@ class InterconnectManager(
         InterconnectFileCache.resolver = { key -> cacheFile(key) }
         loadBinding()
         bindPlayer()
-        if (boundPeer?.isClient == false) ensureServer()
+        if (boundPeer?.isClient == false || myDevice != null) ensureServer()
         if (boundPeer?.isClient == true) startReconnectLoop()
+        if (myDevice != null) {
+            startResponder()
+            startNetworkWatch()
+            ioScope.launch {
+                delay(1500)
+                connectMyDeviceNow(auto = true)
+            }
+        }
         startPositionTicker()
         ioScope.launch {
             for (cmd in commandQueue) {
@@ -450,11 +497,22 @@ class InterconnectManager(
                 if (id.isBlank()) continue
                 val name = item.optString("name").ifBlank { "其他设备" }
                 if (trustedList.none { it.deviceId == id }) {
-                    trustedList += TrustedDevice(id, name)
+                    trustedList += TrustedDevice(id, name, item.optString("remark"))
                 }
             }
         }
         trustedDevices = trustedList
+        json.optJSONObject("myDevice")?.let { item ->
+            val id = item.optString("deviceId").trim()
+            if (id.isNotBlank()) {
+                myDevice = MyDevice(
+                    deviceId = id,
+                    name = item.optString("name").ifBlank { "其他设备" },
+                    host = item.optString("host"),
+                    port = item.optInt("port", SERVER_PORT)
+                )
+            }
+        }
         val peer = json.optJSONObject("boundPeer") ?: return
         val peerId = peer.optString("deviceId").takeIf { it.isNotBlank() } ?: return
         val loaded = BoundPeer(
@@ -484,9 +542,20 @@ class InterconnectManager(
                     JSONObject()
                         .put("deviceId", device.deviceId)
                         .put("name", device.name)
+                        .put("remark", device.remark)
                 )
             }
             json.put("trustedDevices", trusted)
+            myDevice?.let { device ->
+                json.put(
+                    "myDevice",
+                    JSONObject()
+                        .put("deviceId", device.deviceId)
+                        .put("name", device.name)
+                        .put("host", device.host)
+                        .put("port", device.port)
+                )
+            }
             val peer = boundPeer
             if (peer != null) {
                 json.put(
@@ -513,9 +582,31 @@ class InterconnectManager(
         val trimmedName = name.trim().ifBlank { "其他设备" }
         val existing = trustedDevices.firstOrNull { it.deviceId == id }
         if (existing != null && existing.name == trimmedName) return
-        trustedDevices = trustedDevices.filter { it.deviceId != id } + TrustedDevice(id, trimmedName)
+        trustedDevices = trustedDevices.filter { it.deviceId != id } +
+            TrustedDevice(id, trimmedName, existing?.remark.orEmpty())
         persistConfig()
     }
+
+    /** 重命名免密设备：只写本地备注，不改对方真实设备名 */
+    fun renameTrustedDevice(deviceId: String, remark: String) {
+        val trimmed = remark.trim()
+        val target = trustedDevices.firstOrNull { it.deviceId == deviceId } ?: return
+        if (target.remark == trimmed) return
+        trustedDevices = trustedDevices.map {
+            if (it.deviceId == deviceId) it.copy(remark = trimmed) else it
+        }
+        val mine = myDevice
+        if (mine != null && mine.deviceId == deviceId) {
+            val display = trimmed.ifBlank { target.name }
+            myDevice = mine.copy(name = display)
+        }
+        persistConfig()
+    }
+
+    /** 取“我的设备”的显示名：优先本地备注 */
+    private fun myDeviceDisplayName(deviceId: String, fallback: String): String =
+        trustedDevices.firstOrNull { it.deviceId == deviceId }?.remark?.takeIf { it.isNotBlank() }
+            ?: fallback
 
     /** 设置当前验证码窗口是否记住对方设备（仅弹窗存在时有效） */
     fun setIncomingTrust(trust: Boolean) {
@@ -526,7 +617,191 @@ class InterconnectManager(
     fun removeTrustedDevice(deviceId: String) {
         if (trustedDevices.none { it.deviceId == deviceId }) return
         trustedDevices = trustedDevices.filter { it.deviceId != deviceId }
+        if (myDevice?.deviceId == deviceId) {
+            myDevice = null
+            networkWatchJob?.cancel()
+            networkWatchJob = null
+            val conn = activeSession
+            if (conn != null && boundPeer?.deviceId == deviceId) {
+                ioScope.launch {
+                    safeSend(conn, JSONObject().put("type", "my_device_clear").put("deviceId", deviceId))
+                }
+            }
+        }
         persistConfig()
+    }
+
+    /** 设为我的设备：只记录并同步状态，不打断当前已有连接 */
+    fun setMyDevice(device: TrustedDevice) {
+        onMain {
+            if (myDevice?.deviceId == device.deviceId) return@onMain
+            myDevice = MyDevice(device.deviceId, device.displayName)
+            persistConfig()
+            startNetworkWatch()
+            toast("已设为我的设备")
+            val conn = activeSession
+            val peer = boundPeer
+            if (conn != null && peer?.deviceId == device.deviceId) {
+                ioScope.launch {
+                    safeSend(
+                        conn,
+                        JSONObject()
+                            .put("type", "my_device_set")
+                            .put("deviceId", deviceId)
+                            .put("name", deviceName)
+                    )
+                }
+            } else if (conn == null) {
+                connectMyDeviceNow(auto = false)
+            }
+        }
+    }
+
+    /** 取消我的设备绑定，并通知当前已连接的对方 */
+    fun clearMyDevice() {
+        onMain {
+            val old = myDevice ?: return@onMain
+            myDevice = null
+            persistConfig()
+            networkWatchJob?.cancel()
+            networkWatchJob = null
+            toast("已取消设为我的设备")
+            val conn = activeSession
+            if (conn != null && boundPeer?.deviceId == old.deviceId) {
+                ioScope.launch {
+                    safeSend(conn, JSONObject().put("type", "my_device_clear").put("deviceId", deviceId))
+                }
+            }
+        }
+    }
+
+    /** 应用启动 / 窗口重新激活时调用：智能触发一次我的设备连接 */
+    fun onAppForeground() {
+        connectMyDeviceNow(auto = true)
+    }
+
+    /** 尝试连接“我的设备”：有连接时直接返回，不打断现有连接 */
+    fun connectMyDeviceNow(auto: Boolean = false) {
+        onMain {
+            val target = myDevice ?: return@onMain
+            if (activeSession != null || outgoingPair != null || pairJob?.isActive == true) {
+                return@onMain
+            }
+            val now = System.currentTimeMillis()
+            if (auto && now - lastMyDeviceAutoAttemptAt < 8000L) return@onMain
+            if (boundPeer != null) clearStaleBindingIfDisconnected()
+            if (boundPeer != null) {
+                return@onMain
+            }
+            if (myDeviceJob?.isActive == true) return@onMain
+            lastMyDeviceAutoAttemptAt = now
+            if (!auto) toast("正在连接「${target.name}」…")
+            myDeviceConnecting = true
+            myDeviceJob = ioScope.launch {
+                try {
+                    val found = discoverMyDevice(target, timeoutMs = if (target.host.isNotBlank()) 2500L else 4000L)
+                    if (found != null) {
+                        requestPair(found, asMyDevice = true, silent = auto)
+                    } else if (!auto) {
+                        toast("未找到「${target.name}」，请确认两台设备在同一局域网")
+                    }
+                } finally {
+                    myDeviceConnecting = false
+                }
+            }
+        }
+    }
+
+    /** 网络变化监听：只检查本机 IP 是否变化，不持续发包 */
+    private fun startNetworkWatch() {
+        if (networkWatchJob?.isActive == true) return
+        networkWatchJob = ioScope.launch {
+            var last = localNetworkSignature()
+            while (isActive) {
+                delay(5000)
+                if (myDevice == null) break
+                val current = localNetworkSignature()
+                if (current != last) {
+                    last = current
+                    connectMyDeviceNow(auto = true)
+                }
+            }
+        }
+    }
+
+    private fun localNetworkSignature(): String = runCatching {
+        val parts = ArrayList<String>()
+        val interfaces = NetworkInterface.getNetworkInterfaces()
+        while (interfaces.hasMoreElements()) {
+            val iface = interfaces.nextElement()
+            if (!iface.isUp || iface.isLoopback) continue
+            for (address in iface.interfaceAddresses) {
+                val addr = address.address
+                if (addr is Inet4Address) parts += "${iface.name}=${addr.hostAddress}"
+            }
+        }
+        parts.sorted().joinToString("|")
+    }.getOrDefault("")
+
+    /** 短时局域网发现“我的设备”，找到就立即返回，不做后台常扫 */
+    private suspend fun discoverMyDevice(target: MyDevice, timeoutMs: Long): DiscoveredDevice? {
+        val socket = try {
+            DatagramSocket().apply {
+                broadcast = true
+                soTimeout = 300
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+        try {
+            val deadline = System.currentTimeMillis() + timeoutMs
+            var lastSend = 0L
+            val buffer = ByteArray(2048)
+            val probe = JSONObject()
+                .put("type", "discover")
+                .put("deviceId", deviceId)
+                .toString()
+                .toByteArray(Charsets.UTF_8)
+            while (currentCoroutineContext().isActive && System.currentTimeMillis() < deadline) {
+                val now = System.currentTimeMillis()
+                if (now - lastSend > 500L) {
+                    lastSend = now
+                    sendDiscovery(socket, probe)
+                    if (target.host.isNotBlank()) {
+                        runCatching {
+                            socket.send(
+                                DatagramPacket(
+                                    probe,
+                                    probe.size,
+                                    InetAddress.getByName(target.host),
+                                    DISCOVERY_PORT
+                                )
+                            )
+                        }
+                    }
+                }
+                val packet = DatagramPacket(buffer, buffer.size)
+                try {
+                    socket.receive(packet)
+                } catch (_: SocketTimeoutException) {
+                    continue
+                } catch (_: Throwable) {
+                    break
+                }
+                val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
+                val obj = runCatching { JSONObject(text) }.getOrNull() ?: continue
+                if (obj.optString("type") != "offer") continue
+                val id = obj.optString("deviceId")
+                if (id != target.deviceId) continue
+                val host = packet.address?.hostAddress ?: continue
+                val port = obj.optInt("port", SERVER_PORT)
+                val name = obj.optString("name").ifBlank { target.name }
+                return DiscoveredDevice(id, name, host, port)
+            }
+        } finally {
+            runCatching { socket.close() }
+        }
+        return null
     }
 
     // ---------------- 工具 ----------------
@@ -621,6 +896,22 @@ class InterconnectManager(
         if (syncProgress?.finished == true) syncProgress = null
     }
 
+    /** 取消正在进行的整库同步（整理歌单 / 计算哈希 / 传输文件阶段均可取消） */
+    fun cancelSyncAll() {
+        val job = syncJob
+        if (job == null || !job.isActive) return
+        val conn = activeSession
+        val syncId = currentSyncId
+        job.cancel()
+        if (conn != null && !conn.closed && !syncId.isNullOrBlank()) {
+            ioScope.launch {
+                runCatching {
+                    conn.sendJson(JSONObject().put("type", "sync_abort").put("syncId", syncId))
+                }
+            }
+        }
+    }
+
     fun dismissSyncBlockedDialog() {
         syncBlockedDialog = null
     }
@@ -701,6 +992,10 @@ class InterconnectManager(
             else -> "当前设备/对方设备未完成加载，无法开始播放"
         }
     }
+
+    /** 初始快照优先级：正在播放 > 有当前歌曲 > 本端为该模式优选的同步端（Flow 输出端 / Together 客户端） */
+    private fun snapshotInitialRank(playing: Boolean, hasCurrent: Boolean, preferred: Boolean): Int =
+        (if (playing) 4 else 0) + (if (hasCurrent) 2 else 0) + (if (preferred) 1 else 0)
 
     private fun syncKey(song: Song): String {
         if (song.onlineId != null) return song.key
@@ -824,6 +1119,9 @@ class InterconnectManager(
 
     /** 解除绑定后的统一清理（需在主线程调用） */
     private fun resetBoundStateSync(closeConnection: Connection?) {
+        // 流转/一起听模式下真正断开已建立的会话时，两侧都自动暂停；独立模式不干涉播放
+        val pauseOnDisconnect = activeSession != null &&
+            (mode == InterconnectMode.Flow || mode == InterconnectMode.Together)
         activeSession = null
         linkState = LinkState.Disconnected
         linkLatencyMs = null
@@ -851,6 +1149,7 @@ class InterconnectManager(
         searchSocket = null
         searching = false
         searchDevices = emptyList()
+        if (pauseOnDisconnect) player.pauseForSync()
         player.setPlaybackSilent(false)
         protectedKey = null
         outgoingRevision = 0L
@@ -976,7 +1275,16 @@ class InterconnectManager(
     }
 
     private suspend fun handlePairAsServer(conn: Connection, socket: Socket, obj: JSONObject) {
-        if (!discoverable || boundPeer != null) {
+        val reqDeviceId = obj.optString("deviceId")
+        val reqName = obj.optString("name").ifBlank { "其他设备" }
+        val reqPort = obj.optInt("port", SERVER_PORT)
+        val secret = obj.optString("secret")
+        if (reqDeviceId.isBlank() || secret.isBlank()) {
+            conn.close()
+            return
+        }
+        val allowedByMyDevice = myDevice != null && reqDeviceId == myDevice?.deviceId
+        if ((!discoverable && !allowedByMyDevice) || boundPeer != null) {
             runCatching {
                 conn.sendJson(
                     JSONObject()
@@ -988,20 +1296,15 @@ class InterconnectManager(
             conn.close()
             return
         }
-        val reqDeviceId = obj.optString("deviceId")
-        val reqName = obj.optString("name").ifBlank { "其他设备" }
-        val reqPort = obj.optInt("port", SERVER_PORT)
-        val secret = obj.optString("secret")
-        if (reqDeviceId.isBlank() || secret.isBlank()) {
-            conn.close()
-            return
-        }
-        // 已允许免密连接的设备：不弹验证码，直接完成配对
+        // 已允许免密连接的设备，或对方明确发起“我的设备”绑定：不弹验证码，直接完成配对
         val isTrusted = withContext(Dispatchers.Main.immediate) {
             trustedDevices.any { it.deviceId == reqDeviceId }
         }
-        if (isTrusted) {
-            withContext(Dispatchers.Main.immediate) { addTrustedDevice(reqDeviceId, reqName) }
+        val wantsMyDevice = obj.optBoolean("myDevice", false)
+        val currentMyDevice = withContext(Dispatchers.Main.immediate) { myDevice }
+        val canBindMyDevice = wantsMyDevice &&
+            (currentMyDevice == null || currentMyDevice.deviceId == reqDeviceId)
+        if (isTrusted || canBindMyDevice) {
             val host = socket.inetAddress?.hostAddress.orEmpty()
             val binding = BoundPeer(
                 deviceId = reqDeviceId,
@@ -1011,6 +1314,19 @@ class InterconnectManager(
                 isClient = false,
                 secret = secret
             )
+            withContext(Dispatchers.Main.immediate) {
+                addTrustedDevice(reqDeviceId, reqName)
+                if (canBindMyDevice) {
+                    myDevice = MyDevice(
+                        reqDeviceId,
+                        myDeviceDisplayName(reqDeviceId, reqName),
+                        host,
+                        reqPort
+                    )
+                    persistConfig()
+                    startNetworkWatch()
+                }
+            }
             runCatching {
                 conn.sendJson(
                     JSONObject()
@@ -1107,11 +1423,24 @@ class InterconnectManager(
     // ---------------- 发现与配对（对外操作） ----------------
 
     /** 进入互联页时设为 true，离开时设为 false */
+    private fun discoveryLog(message: String) {
+        runCatching {
+            synchronized(discoveryLogLock) {
+                val file = File(AppPaths.dataDir, "interconnect_debug.log")
+                if (file.length() > 512L * 1024L) file.writeText("")
+                file.appendText("${System.currentTimeMillis()} desktop $message\n")
+            }
+        }
+    }
+
     fun setDiscoverable(value: Boolean) {
+        discoveryLog("setDiscoverable called value=$value current=$discoverable boundPeer=${boundPeer?.deviceId} link=$linkState active=${activeSession != null}")
         if (discoverable == value) return
         discoverable = value
         onMain { discoverableEnabled = value }
         if (value) {
+            // 重启恢复出来但实际未连接的旧绑定会阻塞局域网发现和配对，进入互联页先清掉
+            clearStaleBindingIfDisconnected()
             ensureServer()
             startResponder()
         } else {
@@ -1119,13 +1448,20 @@ class InterconnectManager(
             cancelIncomingPair()
             cancelOutgoingPair()
             stopSearching()
-            // 作为服务端绑定时保留监听，供对方重连；客户端或未绑定时不再占用端口
-            if (boundPeer?.isClient != false) stopServer()
+            if (myDevice != null) {
+                // 绑定了“我的设备”时保留服务端和发现应答，方便对方在同一局域网自动连接
+                ensureServer()
+                startResponder()
+            } else if (boundPeer?.isClient != false) {
+                // 作为服务端绑定时保留监听，供对方重连；客户端或未绑定时不再占用端口
+                stopServer()
+            }
         }
     }
 
     fun startSearching() {
         if (searchingActive) return
+        discoveryLog("search start deviceId=$deviceId")
         searchingActive = true
         onMain {
             searching = true
@@ -1140,17 +1476,20 @@ class InterconnectManager(
                     broadcast = true
                     soTimeout = 250
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                discoveryLog("search socket create failed: ${t.message}")
                 searchingActive = false
                 onMain { searching = false }
                 return@launch
             }
             searchSocket = socket
             val buffer = ByteArray(2048)
+            var lastUnicastSend = 0L
             try {
                 var lastSend = 0L
                 while (isActive && searchingActive) {
                     val now = System.currentTimeMillis()
+                    var probeBytes: ByteArray? = null
                     if (now - lastSend > 1500L) {
                         lastSend = now
                         val probe = JSONObject()
@@ -1158,7 +1497,18 @@ class InterconnectManager(
                             .put("deviceId", deviceId)
                             .toString()
                             .toByteArray(Charsets.UTF_8)
+                        probeBytes = probe
                         sendDiscovery(socket, probe)
+                    }
+                    // 部分路由器会隔离广播包或设备上有 VPN 干扰广播，额外用同网段单播探测兜底
+                    if (now - lastUnicastSend > 4000L) {
+                        lastUnicastSend = now
+                        val probe = probeBytes ?: JSONObject()
+                            .put("type", "discover")
+                            .put("deviceId", deviceId)
+                            .toString()
+                            .toByteArray(Charsets.UTF_8)
+                        sendUnicastDiscovery(socket, probe)
                     }
                     val packet = DatagramPacket(buffer, buffer.size)
                     try {
@@ -1179,12 +1529,20 @@ class InterconnectManager(
                     }
                     val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
                     val obj = runCatching { JSONObject(text) }.getOrNull() ?: continue
-                    if (obj.optString("type") != "offer") continue
+                    val type = obj.optString("type")
+                    if (type != "offer") {
+                        discoveryLog("search ignore type=$type from=${packet.address?.hostAddress}:${packet.port}")
+                        continue
+                    }
                     val id = obj.optString("deviceId")
-                    if (id.isBlank() || id == deviceId) continue
+                    if (id.isBlank() || id == deviceId) {
+                        discoveryLog("search skip offer id=$id self=$deviceId")
+                        continue
+                    }
                     val host = packet.address?.hostAddress ?: continue
                     val port = obj.optInt("port", SERVER_PORT)
                     val name = obj.optString("name").ifBlank { "其他设备" }
+                    discoveryLog("search offer id=$id name=$name host=$host port=$port")
                     lastSeen[id] = System.currentTimeMillis()
                     val prev = discovered[id]
                     if (prev == null || prev.name != name || prev.host != host || prev.port != port) {
@@ -1226,31 +1584,97 @@ class InterconnectManager(
                 }
             }
         }
+        val targetText = targets.joinToString(",") { it.hostAddress.orEmpty() }
+        if (targetText != lastDiscoveryTargets) {
+            lastDiscoveryTargets = targetText
+            discoveryLog("search targets=$targetText")
+        }
         for (target in targets) {
             runCatching {
                 socket.send(DatagramPacket(bytes, bytes.size, target, DISCOVERY_PORT))
+            }.onFailure {
+                discoveryLog("search send -> ${target.hostAddress} failed: ${it.message}")
             }
+        }
+    }
+
+    /** 发送同网段单播发现包，绕过路由器对局域网广播的隔离 */
+    private fun sendUnicastDiscovery(socket: DatagramSocket, bytes: ByteArray) {
+        val targets = LinkedHashSet<InetAddress>()
+        runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                for (ia in iface.interfaceAddresses) {
+                    val addr = ia.address
+                    if (addr !is Inet4Address) continue
+                    val ip = addr.address.fold(0L) { acc, b -> (acc shl 8) or (b.toLong() and 0xFF) }.toInt()
+                    val prefix = ia.networkPrefixLength.toInt().coerceIn(0, 32)
+                    val start: Long
+                    val end: Long
+                    if (prefix >= 24) {
+                        val mask = if (prefix == 32) -1 else (-1 shl (32 - prefix))
+                        val network = ip and mask
+                        val broadcast = network or mask.inv()
+                        start = (network.toLong() and 0xFFFFFFFFL) + 1L
+                        end = (broadcast.toLong() and 0xFFFFFFFFL) - 1L
+                    } else {
+                        val base = (ip and -256).toLong() and 0xFFFFFFFFL
+                        start = base + 1L
+                        end = base + 254L
+                    }
+                    val own = ip.toLong() and 0xFFFFFFFFL
+                    var value = start
+                    while (value <= end) {
+                        if (value != own && value <= 0xFFFFFFFFL) {
+                            val raw = byteArrayOf(
+                                (value ushr 24).toByte(),
+                                (value ushr 16).toByte(),
+                                (value ushr 8).toByte(),
+                                value.toByte()
+                            )
+                            runCatching { InetAddress.getByAddress(raw) }.getOrNull()?.let { targets.add(it) }
+                        }
+                        value += 1L
+                    }
+                }
+            }
+        }
+        var sent = 0
+        var failed = 0
+        for (target in targets) {
+            runCatching {
+                socket.send(DatagramPacket(bytes, bytes.size, target, DISCOVERY_PORT))
+                sent += 1
+            }.onFailure { failed += 1 }
+        }
+        if (targets.isNotEmpty()) {
+            discoveryLog("search unicast probe sent=$sent failed=$failed")
         }
     }
 
     private fun startResponder() {
         if (responderJob?.isActive == true) return
+        discoveryLog("responder start deviceId=$deviceId")
         responderJob = ioScope.launch {
-            while (isActive && discoverable) {
+            while (isActive && (discoverable || myDevice != null)) {
                 val socket = try {
                     DatagramSocket(null).apply {
                         reuseAddress = true
                         broadcast = true
                         bind(InetSocketAddress(DISCOVERY_PORT))
                     }
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    discoveryLog("responder bind port=$DISCOVERY_PORT failed: ${t.message}")
                     delay(1200)
                     continue
                 }
+                discoveryLog("responder bind ok port=$DISCOVERY_PORT")
                 responderSocket = socket
                 try {
                     val buffer = ByteArray(2048)
-                    while (isActive && discoverable) {
+                    while (isActive && (discoverable || myDevice != null)) {
                         socket.soTimeout = 500
                         val packet = DatagramPacket(buffer, buffer.size)
                         try {
@@ -1262,9 +1686,24 @@ class InterconnectManager(
                         }
                         val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
                         val obj = runCatching { JSONObject(text) }.getOrNull() ?: continue
-                        if (obj.optString("type") != "discover") continue
-                        if (boundPeer != null) continue
-                        if (obj.optString("deviceId") == deviceId) continue
+                        val type = obj.optString("type")
+                        if (type != "discover") {
+                            discoveryLog("responder ignore type=$type from=${packet.address?.hostAddress}:${packet.port}")
+                            continue
+                        }
+                        val senderId = obj.optString("deviceId")
+                        if (boundPeer != null) {
+                            discoveryLog("responder skip discover from=$senderId boundPeer=${boundPeer?.deviceId}")
+                            continue
+                        }
+                        if (senderId == deviceId) {
+                            discoveryLog("responder skip self discover")
+                            continue
+                        }
+                        if (!discoverable && senderId != myDevice?.deviceId) {
+                            discoveryLog("responder skip discover from=$senderId not my device")
+                            continue
+                        }
                         val reply = JSONObject()
                             .put("type", "offer")
                             .put("deviceId", deviceId)
@@ -1274,6 +1713,10 @@ class InterconnectManager(
                             .toByteArray(Charsets.UTF_8)
                         runCatching {
                             socket.send(DatagramPacket(reply, reply.size, packet.address, packet.port))
+                        }.onSuccess {
+                            discoveryLog("responder offer sent to=${packet.address?.hostAddress}:${packet.port} for=$senderId")
+                        }.onFailure {
+                            discoveryLog("responder offer send failed: ${it.message}")
                         }
                     }
                 } finally {
@@ -1291,23 +1734,29 @@ class InterconnectManager(
         responderSocket = null
     }
 
-    fun requestPair(device: DiscoveredDevice) {
-        if (boundPeer != null || outgoingPair != null) return
+    fun requestPair(
+        device: DiscoveredDevice,
+        asMyDevice: Boolean = false,
+        silent: Boolean = false
+    ) {
+        if (boundPeer != null || outgoingPair != null || pairJob?.isActive == true) return
         val secret = UUID.randomUUID().toString()
-        onMain { outgoingPair = OutgoingPair(device, ready = false) }
+        if (!silent) onMain { outgoingPair = OutgoingPair(device, ready = false) }
         pairJob?.cancel()
         pairJob = ioScope.launch {
             val socket = try {
                 Socket().apply {
-                    connect(InetSocketAddress(device.host, device.port), 5000)
+                    connect(InetSocketAddress(device.host, device.port), if (silent) 2000 else 5000)
                     soTimeout = 15_000
                     tcpNoDelay = true
                 }
             } catch (_: Throwable) {
-                onMain {
-                    if (outgoingPair?.device?.deviceId == device.deviceId) outgoingPair = null
+                if (!silent) {
+                    onMain {
+                        if (outgoingPair?.device?.deviceId == device.deviceId) outgoingPair = null
+                    }
+                    toast("无法连接对方设备")
                 }
-                toast("无法连接对方设备")
                 return@launch
             }
             val conn = Connection(socket)
@@ -1322,12 +1771,17 @@ class InterconnectManager(
                         .put("name", deviceName)
                         .put("port", SERVER_PORT)
                         .put("secret", secret)
+                        .put("myDevice", asMyDevice)
                 )
                 while (isActive && !verified) {
                     val frame = conn.readFrame() ?: break
                     val msg = (frame as? Frame.Json)?.obj ?: break
                     when (msg.optString("type")) {
                         "pair_ready" -> {
+                            if (silent) {
+                                endedReason = "对方未允许免密连接"
+                                break
+                            }
                             runCatching { socket.soTimeout = 0 }
                             onMain {
                                 if (outgoingPair?.device?.deviceId == device.deviceId) {
@@ -1384,10 +1838,12 @@ class InterconnectManager(
                 if (pairConnection === conn) pairConnection = null
                 if (!verified) {
                     runCatching { conn.close() }
-                    onMain {
-                        if (outgoingPair?.device?.deviceId == device.deviceId) outgoingPair = null
+                    if (!silent) {
+                        onMain {
+                            if (outgoingPair?.device?.deviceId == device.deviceId) outgoingPair = null
+                        }
+                        if (endedReason != null) toast(endedReason)
                     }
-                    if (endedReason != null) toast(endedReason)
                 }
             }
         }
@@ -1508,18 +1964,38 @@ class InterconnectManager(
             localReadySongKey = null
             peerReadyKey = null
             updateOutputSilent()
-            val send = when (mode) {
-                InterconnectMode.Independent -> false
-                InterconnectMode.Flow -> outputDeviceId == deviceId
-                InterconnectMode.Together -> clientSide
-            }
+            // 流转/一起听连接时两端都发初始快照，由接收端按模式与双方状态决定采用哪一端
+            val send = mode != InterconnectMode.Independent
             if (send) player.currentSnapshot().copy(revision = ++outgoingRevision) else null
         }
         ioScope.launch { readActiveLoop(conn) }
         startPingLoop(conn)
         startPositionTicker()
+        // 连上“我的设备”时更新地址并同步双向绑定状态
+        val myPeer = withContext(Dispatchers.Main.immediate) {
+            val peer = boundPeer
+            val mine = myDevice
+            if (peer != null && mine != null && peer.deviceId == mine.deviceId) {
+                val displayName = myDeviceDisplayName(mine.deviceId, peer.name)
+                if (mine.host != peer.host || mine.port != peer.port || mine.name != displayName) {
+                    myDevice = mine.copy(host = peer.host, port = peer.port, name = displayName)
+                    persistConfig()
+                }
+                peer
+            } else null
+        }
+        if (myPeer != null) {
+            runCatching {
+                conn.sendJson(
+                    JSONObject()
+                        .put("type", "my_device_set")
+                        .put("deviceId", deviceId)
+                        .put("name", deviceName)
+                )
+            }
+        }
         if (snapshotToSend != null) {
-            runCatching { conn.sendJson(encodeSnapshot(snapshotToSend)) }
+            runCatching { conn.sendJson(encodeSnapshot(snapshotToSend).put("initial", true)) }
             schedulePrefetch(snapshotToSend)
         }
         // 以 Together 重连/新连上时双方都需要重新完成一次就绪握手
@@ -1568,15 +2044,44 @@ class InterconnectManager(
             "sync_state" -> {
                 val snapshot = decodeSnapshot(msg)
                 if (snapshot.revision <= lastRemoteRevision) return
+                val initial = msg.optBoolean("initial", false)
                 var applied = false
                 withContext(Dispatchers.Main.immediate) {
                     if (activeSession === conn && mode != InterconnectMode.Independent) {
-                        if (snapshot.revision > lastRemoteRevision) {
+                        val accept = if (initial) {
+                            // 连接时的初始快照：正在播放 > 有当前歌曲 > 优选的同步端（流转输出端 / 一起听客户端）
+                            val localSnap = player.currentSnapshot()
+                            val localPreferred = if (mode == InterconnectMode.Flow) {
+                                outputDeviceId == deviceId
+                            } else {
+                                boundPeer?.isClient == true
+                            }
+                            val localRank = snapshotInitialRank(
+                                localSnap.isPlaying,
+                                localSnap.current != null,
+                                localPreferred
+                            )
+                            val remoteRank = snapshotInitialRank(
+                                snapshot.isPlaying,
+                                snapshot.current != null,
+                                !localPreferred
+                            )
+                            discoveryLog(
+                                "sync_state initial compare rev=${snapshot.revision} local=$localRank remote=$remoteRank mode=$mode preferred=$localPreferred"
+                            )
+                            remoteRank > localRank
+                        } else {
+                            true
+                        }
+                        if (accept && snapshot.revision > lastRemoteRevision) {
                             lastRemoteRevision = snapshot.revision
                             trackCurrentKey(snapshot.current?.key)
                             protectedKey = snapshot.current?.key
                             player.applyRemoteSnapshot(snapshot)
                             applied = true
+                            discoveryLog(
+                                "sync_state apply rev=${snapshot.revision} key=${snapshot.current?.key} playing=${snapshot.isPlaying} mode=$mode initial=$initial"
+                            )
                         }
                     }
                 }
@@ -1702,11 +2207,49 @@ class InterconnectManager(
                 if (appliedSnapshot != null) schedulePrefetch(appliedSnapshot)
             }
 
+            "my_device_set" -> {
+                val id = msg.optString("deviceId")
+                val name = msg.optString("name").ifBlank { "其他设备" }
+                if (id.isNotBlank()) {
+                    withContext(Dispatchers.Main.immediate) {
+                        if (activeSession === conn) {
+                            addTrustedDevice(id, name)
+                            val current = myDevice
+                            if (current == null || current.deviceId == id) {
+                                val peer = boundPeer
+                                myDevice = MyDevice(
+                                    deviceId = id,
+                                    name = if (current?.deviceId == id) current.name else myDeviceDisplayName(id, name),
+                                    host = if (peer?.deviceId == id) peer.host else current?.host.orEmpty(),
+                                    port = if (peer?.deviceId == id) peer.port else current?.port ?: SERVER_PORT
+                                )
+                                persistConfig()
+                                startNetworkWatch()
+                            }
+                        }
+                    }
+                }
+            }
+
+            "my_device_clear" -> {
+                val id = msg.optString("deviceId")
+                if (id.isNotBlank()) {
+                    withContext(Dispatchers.Main.immediate) {
+                        if (activeSession === conn && myDevice?.deviceId == id) {
+                            myDevice = null
+                            persistConfig()
+                            networkWatchJob?.cancel()
+                            networkWatchJob = null
+                        }
+                    }
+                }
+            }
+
             "unbind" -> {
                 withContext(Dispatchers.Main.immediate) {
                     if (activeSession === conn) {
                         resetBoundStateSync(null)
-                        toast("对方已解除绑定")
+                        toast("对方已断开连接")
                     }
                 }
                 conn.close()
@@ -1860,13 +2403,20 @@ class InterconnectManager(
         }
     }
 
+    /** 当前没有建立连接时清掉重启恢复出来的旧绑定，让用户重新进入搜索 / 等待被发现 */
+    fun clearStaleBindingIfDisconnected() {
+        if (boundPeer == null) return
+        if (linkState == LinkState.Connected || activeSession != null) return
+        resetBoundStateSync(null)
+    }
+
     /** 解除绑定并关闭连接 */
     fun unbind() {
         if (boundPeer == null) return
         val conn = activeSession
         onMain {
             resetBoundStateSync(null)
-            toast("已解除绑定")
+            toast("已断开连接")
         }
         if (conn != null) {
             ioScope.launch {
@@ -2586,6 +3136,7 @@ class InterconnectManager(
         deferred: CompletableDeferred<JSONObject>
     ) {
         val syncId = UUID.randomUUID().toString()
+        currentSyncId = syncId
         try {
             publishSync(
                 SyncProgress(
@@ -2597,10 +3148,10 @@ class InterconnectManager(
                     currentName = "",
                     finished = false,
                     success = true,
-                    message = if (policy == SyncFilePolicy.LinkOnly) {
-                        "正在整理歌单与网络链接…"
-                    } else {
-                        "正在整理歌单与文件…"
+                    message = when (policy) {
+                        SyncFilePolicy.LinkOnly -> "正在整理歌单与网络链接…"
+                        SyncFilePolicy.LinkFirst -> "正在整理歌单、网络链接与文件…"
+                        SyncFilePolicy.WithFiles -> "正在整理歌单与文件…"
                     }
                 )
             )
@@ -2614,6 +3165,7 @@ class InterconnectManager(
 
             // 同一首歌在多个歌单或曲库里重复出现时只准备一份条目和一次文件传输
             suspend fun prepareEntry(song: Song): JSONObject? {
+                currentCoroutineContext().ensureActive()
                 val identity = if (song.isOnline) {
                     "online:${song.onlineId.orEmpty()}"
                 } else {
@@ -2638,14 +3190,12 @@ class InterconnectManager(
                             ).put("key", song.key)
                         }
                     }
-                    policy == SyncFilePolicy.LinkOnly -> {
-                        // 优先用已缓存的匹配记录；没有就按同名同歌手的保守规则在线匹配一次
-                        val binding = OnlineMatchStore.get(song.key) ?: OnlineMatcher.match(song)
-                        if (binding == null) {
-                            skipped += 1
-                            null
-                        } else {
-                            onlineEntryJson(
+                    policy != SyncFilePolicy.WithFiles -> {
+                        // 同步整理阶段只读取已有绑定，不在歌单里逐首发起在线搜索（否则几十上百首会卡很久）；
+                        // 仅传链接时未绑定直接跳过，折中策略则回退为传本地文件
+                        val binding = OnlineMatchStore.get(song.key)
+                        when {
+                            binding != null -> onlineEntryJson(
                                 onlineId = binding.onlineId,
                                 title = binding.title,
                                 artist = binding.artist,
@@ -2655,6 +3205,33 @@ class InterconnectManager(
                                 remoteJson = binding.rawJson,
                                 addedAtMs = song.addedAtMs
                             ).put("sourceKey", song.key)
+                            policy == SyncFilePolicy.LinkOnly -> {
+                                skipped += 1
+                                null
+                            }
+                            else -> {
+                                val file = song.file
+                                if (!file.isFile) {
+                                    skipped += 1
+                                    null
+                                } else {
+                                    val fileId = nextFileId++
+                                    files += OutgoingFile(fileId, file, song.title, file.length())
+                                    JSONObject()
+                                        .put("kind", "local")
+                                        .put("fileId", fileId)
+                                        .put("fileName", file.name)
+                                        .put("size", file.length())
+                                        .put("hash", hashFile(file))
+                                        .put("sourceKey", song.key)
+                                        .put("title", song.title)
+                                        .put("artist", song.artist)
+                                        .put("album", song.album)
+                                        .put("durationMs", song.durationMs)
+                                        .put("formatInfo", song.formatInfo)
+                                        .put("addedAtMs", song.addedAtMs)
+                                }
+                            }
                         }
                     }
                     else -> {
@@ -2776,6 +3353,7 @@ class InterconnectManager(
             )
             var bytesDone = 0L
             for ((index, item) in sendFiles.withIndex()) {
+                currentCoroutineContext().ensureActive()
                 publishSync(
                     SyncProgress(
                         sending = true,
@@ -2801,6 +3379,7 @@ class InterconnectManager(
                 item.file.inputStream().buffered().use { input ->
                     val buffer = ByteArray(CHUNK_SIZE)
                     while (true) {
+                        currentCoroutineContext().ensureActive()
                         val read = input.read(buffer)
                         if (read <= 0) break
                         session.sendFileChunk(item.fileId, buffer, 0, read)
@@ -2877,6 +3456,7 @@ class InterconnectManager(
             )
             toast(message)
         } finally {
+            if (currentSyncId == syncId) currentSyncId = null
             if (pendingSyncResult === deferred) pendingSyncResult = null
         }
     }
@@ -2906,19 +3486,24 @@ class InterconnectManager(
         .put("addedAtMs", addedAtMs)
 
     /** 流式计算文件内容的 MD5，用于同步时判断两台设备是否已有同一文件 */
-    private fun hashFile(file: File): String {
-        return runCatching {
+    private suspend fun hashFile(file: File): String {
+        return try {
             val digest = MessageDigest.getInstance("MD5")
             file.inputStream().buffered().use { input ->
                 val buffer = ByteArray(64 * 1024)
                 while (true) {
+                    currentCoroutineContext().ensureActive()
                     val read = input.read(buffer)
                     if (read <= 0) break
                     digest.update(buffer, 0, read)
                 }
             }
             digest.digest().joinToString("") { "%02x".format(it) }
-        }.getOrDefault("")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            ""
+        }
     }
 
     // ---------------- 同步全部数据：接收端 ----------------
@@ -3343,7 +3928,7 @@ class InterconnectManager(
             }
             withContext(Dispatchers.Main.immediate) {
                 if (addedLibrarySongs.isNotEmpty()) library.mergeSynced(addedLibrarySongs)
-                playlists.applySynced(imported)
+                playlists.applySynced(imported, library.songs)
             }
             var message = "已同步 ${imported.size} 个歌单，新增 $newSongs 首歌曲"
             if (duplicateSongs > 0) message += "，跳过 $duplicateSongs 首已有歌曲"

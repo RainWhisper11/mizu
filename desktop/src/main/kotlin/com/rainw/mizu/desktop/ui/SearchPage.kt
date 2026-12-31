@@ -67,6 +67,7 @@ private const val OnlineSearchPageSize = 30
 fun SearchPage(
     library: LibraryStore,
     currentKey: String?,
+    defaultOnlineSearch: Boolean = false,
     onPlay: (Song, List<Song>) -> Unit,
     onPlayNext: (Song) -> Unit,
     onShowActions: (Song, List<Song>) -> Unit
@@ -185,9 +186,7 @@ fun SearchPage(
     val submit: () -> Unit = {
         val trimmed = query.trim()
         if (trimmed.isNotEmpty()) {
-            if (onlineQuery == null && results.isEmpty()) {
-                searchOnline(trimmed)
-            } else if (onlineQuery != null) {
+            if (defaultOnlineSearch || onlineQuery != null || results.isEmpty()) {
                 searchOnline(trimmed)
             }
         }
@@ -206,6 +205,7 @@ fun SearchPage(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(60.dp)
+                .pageTitleTransition()
                 .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -239,10 +239,15 @@ fun SearchPage(
                             value = query,
                             onValueChange = clearAndReset,
                             singleLine = true,
-                            textStyle = TextStyle(color = SaltTheme.colors.text, fontSize = 14.sp),
+                            textStyle = TextStyle(
+                                color = SaltTheme.colors.text,
+                                fontSize = 14.sp,
+                                fontFamily = AppFontFamily
+                            ),
                             cursorBrush = SolidColor(SaltTheme.colors.highlight),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .trackTextInputFocus()
                                 .focusRequester(focusRequester)
                                 .onPreviewKeyEvent { event ->
                                     if (event.type == KeyEventType.KeyDown &&
@@ -356,7 +361,7 @@ fun SearchPage(
             }
             LazyColumn(
                 state = listState,
-                modifier = Modifier.fillMaxWidth().weight(1f),
+                modifier = Modifier.fillMaxWidth().weight(1f).smoothScroll(listState),
                 contentPadding = PaddingValues(start = 10.dp, end = 10.dp, bottom = 16.dp)
             ) {
                 itemsIndexed(
@@ -436,8 +441,10 @@ fun SearchPage(
                     )
                 }
             }
+            val listState = rememberLazyListState()
             LazyColumn(
-                modifier = Modifier.fillMaxWidth().weight(1f),
+                state = listState,
+                modifier = Modifier.fillMaxWidth().weight(1f).smoothScroll(listState),
                 contentPadding = PaddingValues(start = 10.dp, end = 10.dp, bottom = 16.dp)
             ) {
                 itemsIndexed(

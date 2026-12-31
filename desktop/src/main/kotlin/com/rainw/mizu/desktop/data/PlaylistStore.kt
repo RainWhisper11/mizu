@@ -95,8 +95,14 @@ class PlaylistStore {
     fun addSongs(id: String, songs: List<Song>) {
         playlists = playlists.map { playlist ->
             if (playlist.id != id) return@map playlist
-            val existing = playlist.songs.map { it.key }.toSet()
-            playlist.copy(songs = playlist.songs + songs.filterNot { it.key in existing })
+            val kept = playlist.songs.toMutableList()
+            val existing = kept.map { it.key }.toMutableSet()
+            for (song in songs) {
+                if (song.key in existing || kept.any { localOnlineSameSong(it, song) }) continue
+                existing += song.key
+                kept += song
+            }
+            playlist.copy(songs = kept)
         }
         save()
     }
@@ -119,19 +125,33 @@ class PlaylistStore {
 
     /**
      * 应用互联同步收到的歌单：同 id 的歌单保留本机原有歌曲，再追加本机没有的歌曲；
-     * 新歌单追加到末尾，本机其他歌单保留。按网络 id 或本地 key 去重，取并集。
+     * 新歌单追加到末尾，本机其他歌单保留。按网络 id 或本地 key 去重，并处理本地/网络同一首；
+     * 传入 librarySongs 时会把歌单条目对齐到媒体库里的真实歌曲（歌单内容必须存在于媒体库）。
      */
-    fun applySynced(incoming: List<Playlist>) {
+    fun applySynced(incoming: List<Playlist>, librarySongs: List<Song>? = null) {
         val merged = playlists.toMutableList()
+        val libraryByKey = librarySongs?.associateBy { it.key }
         for (item in incoming) {
             val index = merged.indexOfFirst { it.id == item.id }
             val baseSongs = if (index >= 0) merged[index].songs else emptyList()
+            val kept = baseSongs.toMutableList()
             val seen = baseSongs.map { it.songIdentity() }.toMutableSet()
-            val additions = ArrayList<Song>()
-            for (song in item.songs) {
-                if (seen.add(song.songIdentity())) additions += song
+            for (raw in item.songs) {
+                val song = if (librarySongs != null && libraryByKey != null) {
+                    libraryByKey[raw.key]
+                        ?: librarySongs.firstOrNull { localOnlineSameSong(it, raw) }
+                        ?: continue
+                } else {
+                    raw
+                }
+                val duplicate = song.key in kept.map { it.key } ||
+                    song.songIdentity() in seen ||
+                    kept.any { localOnlineSameSong(it, song) }
+                if (duplicate) continue
+                seen += song.songIdentity()
+                kept += song
             }
-            val combined = baseSongs + additions
+            val combined = kept
             if (index >= 0) {
                 merged[index] = merged[index].copy(songs = combined)
             } else {
@@ -146,11 +166,52 @@ class PlaylistStore {
     private fun Song.songIdentity(): String =
         onlineId?.let { "online:$it" } ?: key
 
-    /** 删除本地文件后清掉歌单里已失效的本地歌曲；联网歌曲保留 */
+    /** 按 key 移除歌曲（本地与联网条目都移除） */
+    fun removeKeys(keys: Set<String>) {
+        if (keys.isEmpty()) return
+        var changed = false
+        val updated = playlists.map { playlist ->
+            val kept = playlist.songs.filterNot { it.key in keys }
+            if (kept.size != playlist.songs.size) {
+                changed = true
+                playlist.copy(songs = kept)
+            } else {
+                playlist
+            }
+        }
+        if (changed) {
+            playlists = updated
+            save()
+        }
+    }
+
+    /**
+     * 把歌单内容与媒体库对齐：媒体库里已经不存在的歌曲（本地或联网）全部移除，
+     * 同时用媒体库里的最新歌曲对象刷新歌单元数据。
+     */
+    fun retainSongs(librarySongs: List<Song>) {
+        val byKey = librarySongs.associateBy { it.key }
+        var changed = false
+        val updated = playlists.map { playlist ->
+            val kept = playlist.songs.mapNotNull { byKey[it.key] }
+            if (kept != playlist.songs) {
+                changed = true
+                playlist.copy(songs = kept)
+            } else {
+                playlist
+            }
+        }
+        if (changed) {
+            playlists = updated
+            save()
+        }
+    }
+
+    /** 兼容旧调用：按有效 key 清理歌单内容（不再保留媒体库里不存在的联网歌曲） */
     fun pruneMissing(validKeys: Set<String>) {
         var changed = false
         val updated = playlists.map { playlist ->
-            val kept = playlist.songs.filter { it.isOnline || it.key in validKeys }
+            val kept = playlist.songs.filter { it.key in validKeys }
             if (kept.size != playlist.songs.size) {
                 changed = true
                 playlist.copy(songs = kept)

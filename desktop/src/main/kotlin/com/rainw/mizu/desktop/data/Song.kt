@@ -2,6 +2,7 @@ package com.rainw.mizu.desktop.data
 
 import java.io.File
 import java.util.Locale
+import kotlin.math.abs
 
 /**
  * 一首歌曲：本地歌曲以文件路径作为唯一标识；
@@ -44,9 +45,9 @@ fun formatDuration(durationMs: Long): String {
     return "%d:%02d".format(minutes, seconds)
 }
 
-/** 按扩展名判断是否为桌面版可解码播放的音频文件（MP3 / FLAC / WAV / AIFF） */
+/** 按扩展名判断是否为桌面版可解码播放的音频文件（MP3 / FLAC / M4A / WAV / AIFF） */
 internal val AUDIO_EXTENSIONS = setOf(
-    "mp3", "flac", "wav", "aiff", "aif"
+    "mp3", "flac", "m4a", "mp4", "m4b", "wav", "aiff", "aif"
 )
 
 internal fun codecOf(fileName: String): String {
@@ -72,4 +73,42 @@ internal fun formatAudioInfo(codec: String, sampleRate: Int, bitrate: Int): Stri
     if (sampleRate > 0) parts += String.format(Locale.US, "%.1f kHz", sampleRate / 1000f)
     if (bitrate > 0) parts += "${bitrate / 1000} kbps"
     return parts.joinToString("   ")
+}
+
+// ---------------- 歌曲去重（与安卓 LibraryState / PlaylistStore 口径一致） ----------------
+
+internal fun normalizeSongTitle(value: String): String =
+    value.lowercase(Locale.US).replace(Regex("\\s+"), "")
+
+internal fun sameArtistName(a: String, b: String): Boolean {
+    val left = normalizeSongTitle(a)
+    val right = normalizeSongTitle(b)
+    val unknown = setOf("", "未知艺术家", "unknown")
+    if (left in unknown || right in unknown) return true
+    return left == right || left.contains(right) || right.contains(left)
+}
+
+internal fun durationClose(a: Long, b: Long, tolerance: Long): Boolean =
+    a <= 0L || b <= 0L || abs(a - b) <= tolerance
+
+/** 本地之间：标题、歌手、时长都要对上才算同一首 */
+internal fun strictSameSong(a: Song, b: Song): Boolean {
+    if (normalizeSongTitle(a.title) != normalizeSongTitle(b.title)) return false
+    if (normalizeSongTitle(a.artist) != normalizeSongTitle(b.artist)) return false
+    return durationClose(a.durationMs, b.durationMs, 2000L)
+}
+
+/** 本地与网络之间：标题完全相同 + 时长接近 + 歌手一致（缺歌手信息时只看前两项） */
+internal fun conservativeSameSong(local: Song, online: Song): Boolean {
+    if (normalizeSongTitle(local.title) != normalizeSongTitle(online.title)) return false
+    if (!durationClose(local.durationMs, online.durationMs, 3000L)) return false
+    return sameArtistName(local.artist, online.artist)
+}
+
+/** 一份本地、一份网络指向同一首歌；用于歌单同步 / 曲库合并去重 */
+internal fun localOnlineSameSong(a: Song, b: Song): Boolean {
+    if (a.isOnline == b.isOnline) return false
+    val local = if (a.isOnline) b else a
+    val online = if (a.isOnline) a else b
+    return conservativeSameSong(local, online)
 }

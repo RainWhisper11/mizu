@@ -12,12 +12,14 @@ import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -54,12 +56,24 @@ data class PlaybackSnapshot(
 /** 心动模式：当前歌之后剩余不超过这么多首时续拉 */
 private const val HEARTBEAT_REFILL_THRESHOLD = 3
 
+/** 需要长期保存的队列状态 */
+private data class QueuePersistState(
+    val queue: List<Song>,
+    val currentKey: String?,
+    val playMode: PlayMode,
+    val baseQueue: List<Song>?
+)
+
 class PlayerController(private val context: Context) {
     private var player: MediaPlayer? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var lyricJob: Job? = null
     private var lastSaveAt = 0L
     private var restoreTried = false
+    // 冷启动恢复完成前不要落盘，避免用空队列覆盖上次保存的队列
+    private var persistReady = false
+    // 进入随机模式前的原始队列顺序，切回循环模式时恢复
+    private var baseQueue: List<Song>? = null
 
     /** 互联控制指令拦截：返回 true 表示已转发给另一台设备，本机不执行 */
     var commandInterceptor: ((PlaybackCommand) -> Boolean)? = null
@@ -183,6 +197,28 @@ class PlayerController(private val context: Context) {
 
     private var sleepJob: Job? = null
 
+    init {
+        // 队列 / 当前歌曲 / 播放模式变化时自动落盘；合并短时间内的连续改动（如拖动排序）。
+        // 必须放在所有被 snapshotFlow 读取的状态属性声明之后，否则构造期间会读到未初始化的委托
+        scope.launch {
+            snapshotFlow {
+                QueuePersistState(queue, current?.key, playMode, baseQueue)
+            }.collectLatest { state ->
+                if (!persistReady) return@collectLatest
+                delay(200)
+                withContext(Dispatchers.IO) {
+                    PlaybackStore.saveQueue(
+                        context,
+                        state.queue,
+                        state.currentKey,
+                        state.playMode,
+                        state.baseQueue
+                    )
+                }
+            }
+        }
+    }
+
     // 定时到点但勾选了「延长到整首歌播完」：等这首播完再停
     private var stopAtTrackEnd = false
 
@@ -221,9 +257,6 @@ class PlayerController(private val context: Context) {
         sleepTimerEndsAt = 0L
         sleepTimerTotalMs = 0L
     }
-
-    // 进入随机模式前的原始队列顺序，切回循环模式时恢复
-    private var baseQueue: List<Song>? = null
 
     /** 通知互联层 / 一起听本机播放状态有变化；应用远端状态时不触发，避免回声 */
     private fun notifyChanged() {
@@ -362,7 +395,7 @@ class PlayerController(private val context: Context) {
             syncStartBlockedListener?.invoke(cur)
             return
         }
-        if (player == null) return
+        if (player == null && cur == null) return
         if (isPlaying) pause() else resume()
     }
 
@@ -400,14 +433,85 @@ class PlayerController(private val context: Context) {
         media.update(current, isPlaying, positionMs, durationMs, repost)
     }
 
-    /** 冷启动恢复：只准备音频并定位到上次进度，保持暂停 */
+    /**
+     * 冷启动恢复：还原上次的完整队列、当前歌曲、播放模式与进度，只准备音频，保持暂停。
+     * 旧版本没有队列存档时退回到只恢复上次歌曲（从传入的媒体库列表里找）。
+     */
     fun restore(songs: List<Song>) {
-        if (restoreTried || current != null || songs.isEmpty()) return
+        if (restoreTried) return
+        if (current != null) {
+            // 恢复前用户已经手动播放了新内容，以用户操作为准
+            restoreTried = true
+            persistReady = true
+            return
+        }
+        val saved = PlaybackStore.loadQueue(context)
+        if (saved != null) {
+            restoreTried = true
+            if (saved.queue.isEmpty()) {
+                persistReady = true
+                return
+            }
+            // 本地歌曲如果媒体库里有更新后的条目就优先用媒体库的
+            val libraryByKey = songs.associateBy { it.key }
+            val restoredQueue = saved.queue.map { song ->
+                if (song.onlineId == null) libraryByKey[song.key] ?: song else song
+            }
+            playMode = saved.playMode
+            baseQueue = if (playMode == PlayMode.Shuffle) {
+                saved.baseQueue ?: restoredQueue
+            } else {
+                null
+            }
+            queue = restoredQueue
+            persistReady = true
+            val key = PlaybackStore.songKey(context) ?: saved.currentKey
+            val song = restoredQueue.firstOrNull { it.key == key }
+                ?: restoredQueue.firstOrNull { it.key == saved.currentKey }
+                ?: restoredQueue.firstOrNull()
+            if (song != null) {
+                restoreSong(song, PlaybackStore.position(context))
+            }
+            return
+        }
+        // 旧版只有上次播放的歌曲 key：等媒体库加载后再恢复
+        val key = PlaybackStore.songKey(context)
+        if (key == null) {
+            restoreTried = true
+            persistReady = true
+            return
+        }
+        if (songs.isEmpty()) return
         restoreTried = true
-        val key = PlaybackStore.songKey(context) ?: return
+        persistReady = true
         val song = songs.firstOrNull { it.key == key } ?: return
         queue = songs
-        start(song, autoPlay = false, startAtMs = PlaybackStore.position(context))
+        restoreSong(song, PlaybackStore.position(context))
+    }
+
+    /**
+     * 恢复当前歌曲为暂停状态：
+     * 本地歌曲照旧提前准备音频；联网歌曲 / 其他设备的歌曲不主动联网，等用户点播放时再解析。
+     */
+    private fun restoreSong(song: Song, startAtMs: Long) {
+        if (song.onlineId == null && song.ownerId == null) {
+            start(song, autoPlay = false, startAtMs = startAtMs)
+            return
+        }
+        persistReady = true
+        releasePlayer()
+        current = song
+        positionMs = startAtMs.coerceAtLeast(0L)
+        lyricPositionMs = positionMs
+        durationMs = song.durationMs
+        isPlaying = false
+        error = null
+        lyrics = null
+        loading = false
+        saveState()
+        media.updateMetadata(song)
+        publishMedia()
+        FuriganaOverrides.setActive(emptyMap())
     }
 
     fun seekTo(ms: Long) {
@@ -601,8 +705,9 @@ class PlayerController(private val context: Context) {
         lyrics = null
         loading = false
         error = null
-        // 清掉上次播放记录，重启后也不会再恢复这首歌
+        // 清掉上次播放记录与队列存档，重启后也不会再恢复
         PlaybackStore.save(context, null, 0L)
+        PlaybackStore.saveQueue(context, emptyList(), null, playMode, null)
         publishMedia()
     }
 
@@ -660,10 +765,14 @@ class PlayerController(private val context: Context) {
     }
 
     /** 当前歌词行，使用高频位置，底栏不受进度条每秒刷新限制 */
-    fun currentLyricLine(leadMs: Long = 0L): String? {
+    fun currentLyric(leadMs: Long = 0L): LyricLine? {
         val data = lyrics ?: return null
-        return data.lineAt(lyricPositionMs + leadMs)
+        val index = data.indexAt(lyricPositionMs + leadMs)
+        if (index < 0) return null
+        return data.lines.getOrNull(index)?.takeIf { it.text.isNotBlank() }
     }
+
+    fun currentLyricLine(leadMs: Long = 0L): String? = currentLyric(leadMs)?.text
 
     fun release() {
         saveState()
@@ -674,6 +783,13 @@ class PlayerController(private val context: Context) {
     }
 
     private fun resume() {
+        // 冷启动恢复的联网 / 远端歌曲还没有解析音源：用户点播放时才真正开始
+        val restored = current
+        if (restored != null && synchronized(lock) { player == null }) {
+            start(restored, autoPlay = true, startAtMs = positionMs)
+            notifyChanged()
+            return
+        }
         var started = false
         synchronized(lock) {
             val mp = player ?: return
@@ -695,6 +811,8 @@ class PlayerController(private val context: Context) {
     }
 
     private fun start(song: Song, autoPlay: Boolean = true, startAtMs: Long = 0L) {
+        // 用户已开始播放新内容：之后的队列变化都要落盘
+        persistReady = true
         currentStartSilent = applyingRemote || applyingTogether
         releasePlayer()
         current = song
@@ -837,8 +955,37 @@ class PlayerController(private val context: Context) {
             }
             Log.d("MizuPlayer", "startOnline 解析成功 key=${song.key}")
             InterconnectDebug.log(context, "startOnline 解析成功 key=${song.key}")
-            preparePlayer(song, autoPlay, startAtMs) { mp -> mp.setDataSource(url) }
+            // 封面下方信息行不再显示「来自网络源」，在线歌曲也按实际地址推断格式与音质
+            val playable = if (song.formatInfo.isBlank()) {
+                song.copy(formatInfo = onlineFormatInfo(url, "high"))
+            } else {
+                song
+            }
+            if (current?.key == song.key) current = playable
+            preparePlayer(playable, autoPlay, startAtMs) { mp -> mp.setDataSource(url) }
         }
+    }
+
+    /** 在线歌曲按播放地址后缀推断音质信息，口径与本地歌曲的 formatAudioInfo 一致 */
+    private fun onlineFormatInfo(url: String, quality: String): String {
+        val path = runCatching { Uri.parse(url).lastPathSegment }.getOrNull().orEmpty()
+        val ext = path.substringAfterLast('.', "").lowercase(java.util.Locale.US)
+        val codec = when (ext) {
+            "flac" -> "FLAC"
+            "m4a", "mp4", "m4b" -> "M4A"
+            "ogg" -> "OGG"
+            "wav" -> "WAV"
+            "ape" -> "APE"
+            else -> "MP3"
+        }
+        val bitrate = when (codec) {
+            "FLAC", "APE" -> 1000_000
+            "M4A" -> 256_000
+            "OGG" -> 192_000
+            "WAV" -> 1411_000
+            else -> if (quality == "high") 320_000 else 128_000
+        }
+        return String.format(java.util.Locale.US, "%s   %.1f kHz   %d kbps", codec, 44.1f, bitrate / 1000)
     }
 
     /** 旧版曲库 / 歌单里的在线歌曲可能缺少 remoteJson：按 onlineId 与元数据补最小原始条目 */

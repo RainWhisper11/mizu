@@ -8,10 +8,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import javax.swing.SwingUtilities
 import kotlin.math.abs
 import kotlin.random.Random
+
+/** 心动模式：当前歌后面只剩这么多首时开始续拉 */
+private const val HEARTBEAT_REFILL_THRESHOLD = 5
 
 /** 播放模式：列表循环 / 单曲循环 / 列表随机 */
 enum class PlayMode(val label: String) {
@@ -56,6 +61,13 @@ class DesktopPlayer(
         private set
     var positionMs by mutableStateOf(0L)
         private set
+
+    /** 歌词专用的高频位置（约 80ms 刷新）；进度条与底栏仍读取每秒刷新一次的 positionMs */
+    var lyricPositionMs by mutableStateOf(0L)
+        private set
+    private var lastPositionUiMs = 0L
+    private var lastLyricUiMs = 0L
+
     var durationMs by mutableStateOf(0L)
         private set
     private var volumeState by mutableStateOf(settings.volume)
@@ -65,6 +77,12 @@ class DesktopPlayer(
 
     private var playModeState by mutableStateOf(settings.playMode)
     val playMode: PlayMode get() = playModeState
+
+    /** 心动模式：开启后队列快播完时自动续拉推荐歌曲 */
+    var heartbeatMode by mutableStateOf(false)
+        private set
+    var heartbeatRefill: (suspend () -> List<Song>)? = null
+    private var heartbeatRefilling = false
 
     var error by mutableStateOf<String?>(null)
 
@@ -121,6 +139,51 @@ class DesktopPlayer(
 
     /** 随机播放时的历史索引，用于“上一首” */
     private val shuffleHistory = ArrayList<Int>()
+    private var lastSessionSaveMs = 0L
+
+    /** 跳转后等待音频线程追上目标进度：期间忽略旧位置回调，避免进度条闪回 */
+    private var pendingSeekTargetMs: Long? = null
+    private var pendingSeekUntilMs = 0L
+
+    init {
+        restoreSession()
+    }
+
+    /** 启动时恢复上次的播放队列、当前歌曲和进度（暂停状态，不自动播放） */
+    private fun restoreSession() {
+        runCatching {
+            val file = AppPaths.playbackSessionFile
+            if (!file.exists()) return
+            val json = JSONObject(file.readText(Charsets.UTF_8))
+            val array = json.optJSONArray("queue") ?: return
+            val songs = (0 until array.length()).mapNotNull { array.optJSONObject(it)?.toSong() }
+            if (songs.isEmpty()) return
+            val savedIndex = json.optInt("queueIndex", 0).coerceIn(0, songs.lastIndex)
+            val currentKey = json.optString("currentKey")
+            val index = songs.indexOfFirst { it.key == currentKey }.takeIf { it >= 0 } ?: savedIndex
+            queue = songs
+            queueIndex = index
+            current = songs.getOrNull(index)
+            durationMs = current?.durationMs ?: 0L
+            val savedPos = json.optLong("positionMs", 0L).coerceAtLeast(0L)
+            positionMs = if (durationMs > 0L) savedPos.coerceAtMost(durationMs) else savedPos
+            lyricPositionMs = positionMs
+        }
+    }
+
+    private fun saveSession() {
+        lastSessionSaveMs = System.currentTimeMillis()
+        runCatching {
+            val json = JSONObject()
+            val array = JSONArray()
+            queue.forEach { array.put(it.toJson()) }
+            json.put("queue", array)
+            json.put("queueIndex", queueIndex)
+            json.put("currentKey", current?.key ?: "")
+            json.put("positionMs", positionMs.coerceAtLeast(0L))
+            AppPaths.playbackSessionFile.writeText(json.toString(), Charsets.UTF_8)
+        }
+    }
 
     private fun onMain(block: () -> Unit) {
         if (SwingUtilities.isEventDispatchThread()) block() else SwingUtilities.invokeLater(block)
@@ -139,7 +202,24 @@ class DesktopPlayer(
     /** 通知互联层本机播放状态有变化；应用远端快照时不触发，避免回声 */
     private fun notifyChanged() {
         if (applyingRemote) return
+        saveSession()
         stateChangeListener?.invoke()
+    }
+
+    /** 播放进度每 10 秒落盘一次，避免异常退出时进度丢失太多 */
+    private fun saveSessionProgressIfNeeded() {
+        if (System.currentTimeMillis() - lastSessionSaveMs < 10_000L) return
+        saveSession()
+    }
+
+    /** 断开互联时暂停本机播放，不走流转/一起听的指令拦截 */
+    fun pauseForSync() {
+        if (current == null) return
+        pendingAutoPlay = false
+        deferredStartKey = null
+        engine?.pause()
+        isPlaying = false
+        notifyChanged()
     }
 
     /** 播放控制指令拦截：流转模式下非输出设备的操作转给对端 */
@@ -179,6 +259,8 @@ class DesktopPlayer(
             }
         }
         if (intercept(PlaybackCommand("play", song = playable, songs = rawSource))) return
+        // 手动开始播放新的内容：退出心动模式的自动续拉
+        heartbeatMode = false
         val source = rawSource
         queue = source
         queueIndex = source.indexOfFirst { it.key == playable.key }.coerceAtLeast(0)
@@ -254,7 +336,12 @@ class DesktopPlayer(
         val token = ++loadToken
         current = song
         durationMs = song.durationMs
+        pendingSeekTargetMs = null
+        pendingSeekUntilMs = 0L
         positionMs = startMs.coerceAtLeast(0L)
+        lyricPositionMs = positionMs
+        lastPositionUiMs = System.currentTimeMillis()
+        lastLyricUiMs = lastPositionUiMs
         error = null
         loadingOnline = false
         deferredStartKey = null
@@ -273,15 +360,19 @@ class DesktopPlayer(
                     val result = runCatching {
                         OnlineAudio.resolve(song, remoteUrlProvider = onlineUrlResolver)
                     }
+                    val file = result.getOrNull()
+                    // 缓存文件也读一遍标签，拿到采样率 / 码率，让封面下方显示真实音质信息
+                    val tag = file?.let { item ->
+                        runCatching { TagReader.read(item) }.getOrNull()
+                    }
                     onMain {
                         if (token != loadToken || current?.key != song.key) return@onMain
                         loadingOnline = false
-                        val file = result.getOrNull()
                         if (file == null) {
                             error = result.exceptionOrNull()?.message ?: "网络歌曲加载失败"
                             isPlaying = false
                         } else {
-                            onSourcePrepared(song, file, token)
+                            onSourcePrepared(song, file, token, tag)
                         }
                     }
                 }
@@ -333,7 +424,11 @@ class DesktopPlayer(
             durationMs = song.durationMs.takeIf { it > 0L } ?: tag?.durationMs ?: 0L,
             filePath = audioFile.absolutePath,
             formatInfo = song.formatInfo.ifBlank {
-                tag?.let { formatAudioInfo(codecOf(audioFile.name), it.sampleRate, it.bitrate) }.orEmpty()
+                val fromTag = tag?.let {
+                    formatAudioInfo(codecOf(audioFile.name), it.sampleRate, it.bitrate)
+                }
+                fromTag?.takeIf { it.isNotBlank() }
+                    ?: if (song.isOnline) formatAudioInfo(codecOf(audioFile.name), 44100, 320_000) else ""
             }
         )
         if (current != playable) current = playable
@@ -356,7 +451,35 @@ class DesktopPlayer(
             song = playable,
             startPositionMs = startMs.coerceAtLeast(0L),
             volumeProvider = { if (silentOutput) 0f else volumeValue },
-            onPosition = { ms -> onMain { if (current?.key == song.key) positionMs = ms } },
+            onPosition = { ms ->
+                onMain {
+                    if (current?.key == song.key) {
+                        val now = System.currentTimeMillis()
+                        // 音频线程处理 seek 前还会继续上报旧位置，这段时间先忽略，
+                        // 等它追上目标或超时后再恢复正常刷新，避免进度条闪回原进度
+                        val pendingTarget = pendingSeekTargetMs
+                        if (pendingTarget != null) {
+                            if (kotlin.math.abs(ms - pendingTarget) <= 350L || now >= pendingSeekUntilMs) {
+                                pendingSeekTargetMs = null
+                                pendingSeekUntilMs = 0L
+                            } else {
+                                return@onMain
+                            }
+                        }
+                        // 歌词位置高频刷新（约 80ms），保证逐句高亮跟手
+                        if (now - lastLyricUiMs >= 80L || kotlin.math.abs(ms - lyricPositionMs) > 500L) {
+                            lastLyricUiMs = now
+                            lyricPositionMs = ms
+                        }
+                        // 进度条与底栏每秒刷新一次，避免整页每帧重组
+                        if (ms < positionMs || ms - positionMs >= 1000L) {
+                            lastPositionUiMs = now
+                            positionMs = ms
+                            saveSessionProgressIfNeeded()
+                        }
+                    }
+                }
+            },
             onEnded = { onMain { if (current?.key == song.key) onTrackEnded() } },
             onError = { message ->
                 onMain {
@@ -405,6 +528,7 @@ class DesktopPlayer(
             engine?.release()
             engine = null
             positionMs = durationMs
+            lyricPositionMs = durationMs
             return
         }
         nextInternal()
@@ -463,6 +587,52 @@ class DesktopPlayer(
         queueIndex = target
         startCurrent(0L, autoPlay = true)
         notifyChanged()
+        maybeRefillHeartbeat()
+    }
+
+    /** 心动模式：保留当前播放这首，从下一首开始接推荐的队列（不打断正在播放的歌） */
+    fun replaceQueueKeepingCurrent(songs: List<Song>) {
+        val playing = current
+        if (playing == null) {
+            if (songs.isNotEmpty()) play(songs.first(), songs)
+            return
+        }
+        val mapped = songs.mapNotNull { mapQueueSong(it) }
+        val rest = mapped.filter { it.key != playing.key }
+        if (rest.isEmpty()) return
+        queue = listOf(playing) + rest
+        queueIndex = 0
+        notifyChanged()
+    }
+
+    /** 进入 / 退出心动模式 */
+    fun useHeartbeatMode(on: Boolean) {
+        heartbeatMode = on
+    }
+
+    /** 心动模式：当前歌后面只剩几首时，异步再拉一批追加到队尾 */
+    private fun maybeRefillHeartbeat() {
+        if (!heartbeatMode || heartbeatRefilling) return
+        val loader = heartbeatRefill ?: return
+        val playing = current ?: return
+        val index = queue.indexOfFirst { it.key == playing.key }
+        if (index < 0) return
+        if (queue.size - index > HEARTBEAT_REFILL_THRESHOLD) return
+        heartbeatRefilling = true
+        ioScope.launch {
+            val more = runCatching { loader() }.getOrNull().orEmpty()
+            onMain {
+                if (more.isNotEmpty()) {
+                    val existing = queue.map { it.key }.toHashSet()
+                    val add = more.filter { it.key !in existing }
+                    if (add.isNotEmpty()) {
+                        queue = queue + add
+                        notifyChanged()
+                    }
+                }
+                heartbeatRefilling = false
+            }
+        }
     }
 
     fun previous() {
@@ -492,6 +662,11 @@ class DesktopPlayer(
     private fun seekInternal(ms: Long) {
         val target = ms.coerceAtLeast(0L)
         positionMs = target
+        lyricPositionMs = target
+        lastPositionUiMs = System.currentTimeMillis()
+        lastLyricUiMs = lastPositionUiMs
+        pendingSeekTargetMs = target
+        pendingSeekUntilMs = lastPositionUiMs + 2000L
         engine?.seekTo(target)
     }
 
@@ -678,7 +853,11 @@ class DesktopPlayer(
         queueIndex = -1
         isPlaying = false
         positionMs = 0L
+        lyricPositionMs = 0L
         durationMs = 0L
+        pendingSeekTargetMs = null
+        pendingSeekUntilMs = 0L
+        heartbeatMode = false
         error = null
         shuffleHistory.clear()
     }
@@ -703,6 +882,7 @@ class DesktopPlayer(
                     queueIndex = -1
                     isPlaying = false
                     positionMs = snap.positionMs.coerceAtLeast(0L)
+                    lyricPositionMs = positionMs
                 }
                 return
             }
@@ -730,6 +910,7 @@ class DesktopPlayer(
                     } else if (loadingOnline) {
                         // 音频源还在加载：先记住目标进度和播放意图，加载完成后按快照继续
                         positionMs = targetPos
+                        lyricPositionMs = targetPos
                         pendingAutoPlay = true
                     } else {
                         val file = currentAudioFile
@@ -737,6 +918,7 @@ class DesktopPlayer(
                             // 对端已开始播放：无需再等一起听握手，直接按目标进度开始
                             deferredStartKey = null
                             positionMs = targetPos
+                            lyricPositionMs = targetPos
                             pendingAutoPlay = true
                             startEngine(localCurrent, file, targetPos, autoPlay = true)
                         } else {
@@ -754,6 +936,7 @@ class DesktopPlayer(
                         seekInternal(targetPos)
                     } else {
                         positionMs = targetPos
+                        lyricPositionMs = targetPos
                     }
                 }
             }
@@ -795,6 +978,7 @@ class DesktopPlayer(
         applyingRemote = true
         try {
             positionMs = target
+            lyricPositionMs = target
             engine?.seekTo(target)
         } finally {
             applyingRemote = false
@@ -803,6 +987,7 @@ class DesktopPlayer(
 
     /** 窗口关闭时释放声卡 */
     fun release() {
+        saveSession()
         engine?.release()
         engine = null
         loadJob?.cancel()

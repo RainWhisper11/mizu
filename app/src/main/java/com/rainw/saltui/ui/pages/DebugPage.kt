@@ -61,6 +61,18 @@ fun DebugPage(
             }
         }
         item { ItemSpacer() }
+        item { SectionTitle(text = "播放器背景") }
+        item {
+            PressRippleArea {
+                ItemSwitcher(
+                    state = DebugFlags.experimentalPlayerBackground,
+                    onChange = { DebugFlags.setExperimentalPlayerBackground(context, it) },
+                    text = "实验性播放器背景优化",
+                    sub = "还没研究明白背景该怎么做"
+                )
+            }
+        }
+        item { ItemSpacer() }
         item { SectionTitle(text = "媒体库") }
         item {
             PressRippleArea {

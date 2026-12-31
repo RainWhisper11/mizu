@@ -33,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -60,6 +61,7 @@ import com.rainw.saltui.data.UpdateManager
 import com.rainw.saltui.ui.AppOptionDialog
 import com.rainw.saltui.ui.DialogActionButton
 import com.rainw.saltui.ui.PressRippleArea
+import com.rainw.saltui.ui.RippleColorLight
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -502,8 +504,10 @@ internal fun SectionTitle(text: String) {
 internal fun ResetDefaultsButton(onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
+    val light = SaltTheme.colors.background.luminance() > 0.5f
+    val pressFill = if (light) RippleColorLight else Color(0xFF3A3A3C)
     val background by animateColorAsState(
-        targetValue = if (pressed) SaltTheme.colors.stroke else SaltTheme.colors.subBackground,
+        targetValue = if (pressed) pressFill else SaltTheme.colors.subBackground,
         animationSpec = tween(120),
         label = "resetBackground"
     )

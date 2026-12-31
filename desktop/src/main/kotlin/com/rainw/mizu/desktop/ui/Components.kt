@@ -43,6 +43,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
@@ -51,6 +52,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,11 +64,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -75,11 +79,14 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.mizu.desktop.data.AlbumArt
 import com.rainw.mizu.desktop.data.InterconnectFileCache
 import com.rainw.mizu.desktop.data.Song
+import com.rainw.mizu.desktop.data.UpdateInfo
+import com.rainw.mizu.desktop.data.UpdateManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -273,6 +280,7 @@ fun HoverRow(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     selected: Boolean = false,
+    enabled: Boolean = true,
     corner: Dp = 12.dp,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     content: @Composable RowScope.() -> Unit
@@ -283,13 +291,15 @@ fun HoverRow(
     val light = isLightTheme()
     val accent = SaltTheme.colors.highlight
     val selectedColor = if (selected) accent.copy(alpha = 0.14f) else Color.Transparent
+    // 已选中项（例如侧栏当前页）保持蓝色高亮，不再叠加悬浮 / 按压灰色反馈
+    val feedbackEnabled = enabled && !selected
     val hoverAlpha by animateFloatAsState(
-        targetValue = if (hovered && !pressed) 1f else 0f,
+        targetValue = if (feedbackEnabled && hovered && !pressed) 1f else 0f,
         animationSpec = tween(HoverFadeMs),
         label = "rowHover"
     )
     val pressAlpha by animateFloatAsState(
-        targetValue = if (pressed) 1f else 0f,
+        targetValue = if (feedbackEnabled && pressed) 1f else 0f,
         animationSpec = tween(HoverFadeMs),
         label = "rowPress"
     )
@@ -299,16 +309,81 @@ fun HoverRow(
             .background(selectedColor)
             .background(hoverFill(light).copy(alpha = hoverAlpha))
             .background(pressFill(light).copy(alpha = pressAlpha))
-            .hoverable(interactionSource = interaction)
+            .hoverable(interactionSource = interaction, enabled = feedbackEnabled)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
+                enabled = enabled,
                 onClick = onClick
             )
             .padding(contentPadding),
         verticalAlignment = Alignment.CenterVertically,
         content = content
     )
+}
+
+/** 互联页等列表使用的整行矩形条目：悬浮淡入淡出、按压反馈，铺满整行无圆角 */
+@Composable
+fun DesktopItemRow(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    sub: String? = null,
+    enabled: Boolean = true,
+    showArrow: Boolean = true
+) {
+    HoverRow(
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth(),
+        enabled = enabled,
+        corner = 0.dp,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = text, fontSize = 15.sp)
+            if (!sub.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(text = sub, color = SaltTheme.colors.subText, fontSize = 12.sp)
+            }
+        }
+        if (showArrow) {
+            Spacer(modifier = Modifier.width(8.dp))
+            GlyphIcon(
+                glyph = Glyph.Chevron,
+                color = SaltTheme.colors.subText,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+/** 平台分类标签：与安卓端 PlatformTab 同一套样式，用于歌单 / 评论区等顶部切换 */
+@Composable
+fun PlatformTab(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val accent = SaltTheme.colors.highlight
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(
+                if (selected) accent.copy(alpha = 0.14f) else SaltTheme.colors.subBackground
+            )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 14.dp, vertical = 7.dp)
+    ) {
+        Text(
+            text = text,
+            color = if (selected) accent else SaltTheme.colors.subText,
+            fontSize = 13.sp
+        )
+    }
 }
 
 /** 波浪按压区域：把交互源接到内容上的 PressRipple */
@@ -487,6 +562,44 @@ private const val BottomSheetWrapMaxHeightFraction = 0.72f
 /** 让选项行能触发整块浮层淡出的回调，由 AppBottomSheetList 提供 */
 private val LocalSheetFadeOut = compositionLocalOf<() -> Unit> { {} }
 
+/** 侧栏切页时标题栏用的过渡上下文：当前页面与目标页面 id、切换方向（非侧栏切换为 null） */
+data class PageTitleTransition(
+    val navId: Int,
+    val currentNavId: Int,
+    val sidebarDown: Boolean?
+)
+
+val LocalPageTitleTransition = compositionLocalOf<PageTitleTransition?> { null }
+
+/** 当前是否聚焦在文本输入框：空格键在输入框内照常输入空格，其它时候一律暂停 / 播放 */
+object TextInputFocusTracker {
+    var activeCount by mutableIntStateOf(0)
+        private set
+
+    fun acquire() {
+        activeCount += 1
+    }
+
+    fun release() {
+        if (activeCount > 0) activeCount -= 1
+    }
+}
+
+/** 给文本输入框挂上焦点跟踪，配合全局空格键拦截使用 */
+@Composable
+fun Modifier.trackTextInputFocus(): Modifier {
+    var focused by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) {
+        onDispose { if (focused) TextInputFocusTracker.release() }
+    }
+    return this.onFocusChanged { state ->
+        if (state.isFocused != focused) {
+            focused = state.isFocused
+            if (focused) TextInputFocusTracker.acquire() else TextInputFocusTracker.release()
+        }
+    }
+}
+
 /**
  * 底部操作菜单容器：遮罩淡入淡出 + 面板从底部滑入滑出，宽度上限与手机端一致（480dp）。
  * 长按或右键触发，与手机端底栏菜单同一套外观与动画。
@@ -497,6 +610,8 @@ fun AppBottomSheetList(
     onDismiss: () -> Unit,
     // true 时高度随选项数量变化（歌曲操作菜单用）；false 时占内容区高度 55%（排序、主题等菜单用）
     wrapContent: Boolean = false,
+    // false 时点击遮罩不关闭（更新安装过程中禁止关闭）
+    dismissible: Boolean = true,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -524,6 +639,7 @@ fun AppBottomSheetList(
     )
     // 面板实际高度：滑出时位移一整块面板的高度
     var panelHeight by remember { mutableIntStateOf(0) }
+    val scrollState = rememberScrollState()
 
     fun startClosing() {
         if (!closing) closing = true
@@ -546,7 +662,7 @@ fun AppBottomSheetList(
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = dismissSheet
+                onClick = { if (dismissible) dismissSheet() }
             ),
         contentAlignment = Alignment.BottomCenter
     ) {
@@ -601,7 +717,8 @@ fun AppBottomSheetList(
                         modifier = Modifier
                             .then(if (wrapContent) Modifier else Modifier.weight(1f))
                             .fillMaxWidth()
-                            .verticalScroll(rememberScrollState())
+                            .smoothScroll(scrollState)
+                            .verticalScroll(scrollState)
                             .padding(top = 12.dp),
                         content = content
                     )
@@ -701,6 +818,79 @@ fun SongActionSheet(
                     fontSize = 15.sp
                 )
             }
+        }
+    }
+}
+
+/** 中央选项菜单（主题模式、关闭键行为等）：居中弹出，交互与安卓端居中选项弹窗一致 */
+@Composable
+fun CenterOptionDialog(
+    title: String,
+    options: List<Pair<String, String>>,
+    selected: String?,
+    onPick: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AppDialog(onDismiss = onDismiss) { close ->
+        val optionScrollState = rememberScrollState()
+        Column(
+            modifier = Modifier
+                .width(320.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(SaltTheme.colors.popup)
+                .padding(vertical = 12.dp)
+        ) {
+            Text(
+                text = title,
+                color = SaltTheme.colors.text,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp)
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .height(1.dp)
+                    .background(SaltTheme.colors.stroke)
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .smoothScroll(optionScrollState)
+                    .verticalScroll(optionScrollState)
+            ) {
+                options.forEach { (value, label) ->
+                    val picked = value == selected
+                    HoverRow(
+                        onClick = {
+                            onPick(value)
+                            close()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 1.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (picked) SaltTheme.colors.highlight else SaltTheme.colors.text,
+                            fontSize = 15.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (picked) {
+                            GlyphIcon(
+                                glyph = Glyph.Check,
+                                color = SaltTheme.colors.highlight,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
         }
     }
 }
@@ -885,21 +1075,84 @@ fun DialogActionButton(
     }
 }
 
+/** 弹窗淡入淡出与缩放时长 */
+private const val DIALOG_FADE_MS = 160
+private const val DIALOG_SCALE_MS = 200
+private const val DIALOG_EXIT_MS = 170
+
+/**
+ * 通用弹窗容器：统一负责中央弹窗的进场淡入 + 轻微放大、退场淡出 + 轻微缩小。
+ * 内容里所有关闭动作都应调用回调传入的 close，这样关闭时也能播放退场动画。
+ */
+@Composable
+fun AppDialog(
+    onDismiss: () -> Unit,
+    properties: DialogProperties = DialogProperties(),
+    content: @Composable (close: () -> Unit) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    var visible by remember { mutableStateOf(false) }
+    var closing by remember { mutableStateOf(false) }
+    val alpha by animateFloatAsState(
+        targetValue = if (visible && !closing) 1f else 0f,
+        animationSpec = tween(DIALOG_FADE_MS),
+        label = "dialogAlpha"
+    )
+    val scale by animateFloatAsState(
+        targetValue = if (visible && !closing) 1f else 0.94f,
+        animationSpec = tween(DIALOG_SCALE_MS, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
+        label = "dialogScale"
+    )
+    LaunchedEffect(Unit) { visible = true }
+    val close: () -> Unit = {
+        if (!closing) {
+            closing = true
+            scope.launch {
+                delay(DIALOG_EXIT_MS.toLong())
+                currentOnDismiss()
+            }
+        }
+    }
+    // 遮罩透明度跟随弹窗主体的 alpha 一起淡入淡出，关闭时两者同步进行
+    val animatedProperties = DialogProperties(
+        dismissOnBackPress = properties.dismissOnBackPress,
+        dismissOnClickOutside = properties.dismissOnClickOutside,
+        usePlatformDefaultWidth = properties.usePlatformDefaultWidth,
+        usePlatformInsets = properties.usePlatformInsets,
+        useSoftwareKeyboardInset = properties.useSoftwareKeyboardInset,
+        scrimColor = properties.scrimColor.copy(alpha = properties.scrimColor.alpha * alpha)
+    )
+    Dialog(onDismissRequest = close, properties = animatedProperties) {
+        Box(
+            modifier = Modifier.graphicsLayer {
+                this.alpha = alpha
+                scaleX = scale
+                scaleY = scale
+            },
+            contentAlignment = Alignment.Center
+        ) {
+            content(close)
+        }
+    }
+}
+
 /** 通用弹窗容器 */
 @Composable
 private fun DialogCard(
     onDismiss: () -> Unit,
-    content: @Composable ColumnScope.() -> Unit
+    content: @Composable ColumnScope.(close: () -> Unit) -> Unit
 ) {
-    Dialog(onDismissRequest = onDismiss) {
+    AppDialog(onDismiss = onDismiss) { close ->
         Column(
             modifier = Modifier
                 .width(400.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .background(SaltTheme.colors.popup)
-                .padding(20.dp),
-            content = content
-        )
+                .padding(20.dp)
+        ) {
+            content(close)
+        }
     }
 }
 
@@ -913,7 +1166,7 @@ fun ConfirmDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    DialogCard(onDismiss = onDismiss) {
+    DialogCard(onDismiss = onDismiss) { close ->
         Text(text = title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         Spacer(modifier = Modifier.height(10.dp))
         Text(text = message, color = SaltTheme.colors.subText, fontSize = 14.sp)
@@ -926,7 +1179,7 @@ fun ConfirmDialog(
             DialogActionButton(
                 text = "取消",
                 color = SaltTheme.colors.subText,
-                onClick = onDismiss
+                onClick = close
             )
             Spacer(modifier = Modifier.width(6.dp))
             DialogActionButton(
@@ -946,7 +1199,7 @@ fun MessageDialog(
     message: String,
     onDismiss: () -> Unit
 ) {
-    DialogCard(onDismiss = onDismiss) {
+    DialogCard(onDismiss = onDismiss) { close ->
         Text(text = title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         Spacer(modifier = Modifier.height(10.dp))
         Text(text = message, color = SaltTheme.colors.subText, fontSize = 14.sp)
@@ -959,9 +1212,184 @@ fun MessageDialog(
                 text = "知道了",
                 color = SaltTheme.colors.highlight,
                 fontWeight = FontWeight.Medium,
-                onClick = onDismiss
+                onClick = close
             )
         }
+    }
+}
+
+/** 发现新版本且发行版附带 Windows 更新包时的下载安装弹窗（底部菜单样式，与安卓版一致） */
+@Composable
+fun UpdateInstallDialog(info: UpdateInfo, onDismiss: () -> Unit) {
+    val installing = UpdateManager.installing
+    val progress = UpdateManager.installProgress
+    val message = UpdateManager.installMessage
+    val error = UpdateManager.installError
+    // 没有 Windows 更新包时（调试强制弹出的情况）更新键置灰不可点
+    val canInstall = !info.windowsAssetUrl.isNullOrBlank()
+    val title = if (info.commitShort.isNotBlank()) {
+        "发现新版本（${info.tagName}·${info.commitShort}）"
+    } else {
+        "发现新版本（${info.tagName}）"
+    }
+    AppBottomSheetList(
+        title = title,
+        onDismiss = onDismiss,
+        wrapContent = true,
+        dismissible = !installing
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 2.dp)
+        ) {
+            val publishText = remember(info.publishedAt) { formatUpdatePublishTime(info.publishedAt) }
+            if (publishText.isNotBlank()) {
+                Text(
+                    text = "发布于 $publishText",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+            } else {
+                Spacer(modifier = Modifier.height(2.dp))
+            }
+            // 更新日志视口：16.5 行高，内容超出需要滚动时底部刚好露出半行作为提示
+            val logLineHeight = 21.sp
+            val logMaxHeight = with(LocalDensity.current) { (logLineHeight * 16.5f).toDp() }
+            Text(
+                text = info.body.ifBlank { "本次更新没有填写说明" },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = logMaxHeight)
+                    .verticalScroll(rememberScrollState()),
+                color = SaltTheme.colors.subText,
+                fontSize = 14.sp,
+                lineHeight = logLineHeight
+            )
+            if (installing) {
+                Spacer(modifier = Modifier.height(14.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(SaltTheme.colors.stroke)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(progress.coerceIn(0f, 1f))
+                            .background(SaltTheme.colors.highlight)
+                    )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = message ?: "正在更新…",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 13.sp
+                )
+            }
+            if (!error.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = error,
+                    color = DestructiveColor,
+                    fontSize = 13.sp
+                )
+            }
+            Spacer(modifier = Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                val cancelInteraction = remember { MutableInteractionSource() }
+                val cancelPressed by cancelInteraction.collectIsPressedAsState()
+                val cancelPressAlpha by animateFloatAsState(
+                    targetValue = if (cancelPressed) 1f else 0f,
+                    animationSpec = tween(110),
+                    label = "updateCancelPress"
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(SaltTheme.colors.text.copy(alpha = 0.08f))
+                        .background(SaltTheme.colors.text.copy(alpha = 0.08f * cancelPressAlpha))
+                        .clickable(
+                            interactionSource = cancelInteraction,
+                            indication = null,
+                            enabled = !installing,
+                            onClick = onDismiss
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "取消",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+                val updateInteraction = remember { MutableInteractionSource() }
+                val updatePressed by updateInteraction.collectIsPressedAsState()
+                val updatePressAlpha by animateFloatAsState(
+                    targetValue = if (updatePressed) 1f else 0f,
+                    animationSpec = tween(110),
+                    label = "updateConfirmPress"
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        // 下载中或缺少 Windows 更新包时蒙一层灰，且不再响应点击
+                        .background(
+                            if (installing || !canInstall) {
+                                SaltTheme.colors.highlight.copy(alpha = 0.35f)
+                            } else {
+                                SaltTheme.colors.highlight
+                            }
+                        )
+                        .background(Color.White.copy(alpha = 0.18f * updatePressAlpha))
+                        .clickable(
+                            interactionSource = updateInteraction,
+                            indication = null,
+                            enabled = !installing && canInstall,
+                            onClick = { UpdateManager.downloadAndInstall(info) }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = when {
+                            installing -> "${(progress * 100).toInt().coerceIn(0, 100)}%"
+                            error != null -> "重试"
+                            else -> "更新"
+                        },
+                        color = if (installing || !canInstall) SaltTheme.colors.subText else Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 发布时间：两天内显示 今天 / 昨天 / 前天 + 时分秒，超过两天显示完整日期 + 时分 */
+private fun formatUpdatePublishTime(raw: String): String {
+    if (raw.isBlank()) return ""
+    val time = runCatching {
+        java.time.OffsetDateTime.parse(raw).atZoneSameInstant(java.time.ZoneId.systemDefault())
+    }.getOrNull() ?: return ""
+    val now = java.time.ZonedDateTime.now()
+    val days = java.time.temporal.ChronoUnit.DAYS.between(time.toLocalDate(), now.toLocalDate())
+    val timePart = time.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss"))
+    return when {
+        days <= 0L -> "今天 $timePart"
+        days == 1L -> "昨天 $timePart"
+        days == 2L -> "前天 $timePart"
+        else -> time.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
     }
 }
 
@@ -971,7 +1399,7 @@ data class MatchProgress(val done: Int, val total: Int)
 /** 匹配进度中央弹窗：匹配期间不可取消，显示进度条与计数 */
 @Composable
 fun MatchProgressDialog(done: Int, total: Int) {
-    Dialog(onDismissRequest = {}) {
+    AppDialog(onDismiss = {}) { _ ->
         Column(
             modifier = Modifier
                 .width(400.dp)
@@ -1013,7 +1441,7 @@ fun MatchResultDialog(
     onDismiss: () -> Unit,
     onView: () -> Unit
 ) {
-    DialogCard(onDismiss = onDismiss) {
+    DialogCard(onDismiss = onDismiss) { close ->
         Text(text = "匹配网络歌曲", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         Spacer(modifier = Modifier.height(10.dp))
         Text(
@@ -1030,7 +1458,7 @@ fun MatchResultDialog(
             DialogActionButton(
                 text = "确定",
                 color = SaltTheme.colors.subText,
-                onClick = onDismiss
+                onClick = close
             )
             Spacer(modifier = Modifier.width(6.dp))
             DialogActionButton(
@@ -1055,7 +1483,7 @@ fun TextInputDialog(
     onConfirm: (String) -> Unit
 ) {
     var value by remember { mutableStateOf(initial) }
-    DialogCard(onDismiss = onDismiss) {
+    DialogCard(onDismiss = onDismiss) { close ->
         Text(text = title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         if (!description.isNullOrBlank()) {
             Spacer(modifier = Modifier.height(6.dp))
@@ -1076,9 +1504,13 @@ fun TextInputDialog(
                 value = value,
                 onValueChange = { value = it },
                 singleLine = true,
-                textStyle = TextStyle(color = SaltTheme.colors.text, fontSize = 15.sp),
+                textStyle = TextStyle(
+                    color = SaltTheme.colors.text,
+                    fontSize = 15.sp,
+                    fontFamily = AppFontFamily
+                ),
                 cursorBrush = SolidColor(SaltTheme.colors.highlight),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().trackTextInputFocus()
             )
         }
         Spacer(modifier = Modifier.height(16.dp))
@@ -1089,7 +1521,7 @@ fun TextInputDialog(
             DialogActionButton(
                 text = "取消",
                 color = SaltTheme.colors.subText,
-                onClick = onDismiss
+                onClick = close
             )
             Spacer(modifier = Modifier.width(6.dp))
             DialogActionButton(

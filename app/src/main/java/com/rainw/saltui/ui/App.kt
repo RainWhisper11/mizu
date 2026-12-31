@@ -92,6 +92,7 @@ import com.rainw.saltui.data.DeleteReport
 import com.rainw.saltui.data.FuriganaEngine
 import com.rainw.saltui.data.FuriganaOverrides
 import com.rainw.saltui.data.InterconnectManager
+import com.rainw.saltui.data.LinkState
 import com.rainw.saltui.data.BoundPeer
 import com.rainw.saltui.data.Lyrics
 import com.rainw.saltui.data.OnlineMusic
@@ -334,7 +335,11 @@ fun App() {
             val activity = context as? ComponentActivity
             val observer = LifecycleEventObserver { _, event ->
                 when (event) {
-                    Lifecycle.Event.ON_START -> inForeground = true
+                    Lifecycle.Event.ON_START -> {
+                        inForeground = true
+                        // 回到前台时智能尝试连接“我的设备”
+                        interconnect.onAppForeground()
+                    }
                     Lifecycle.Event.ON_STOP -> inForeground = false
                     // 从「安装未知应用」授权页返回后接着装
                     Lifecycle.Event.ON_RESUME -> update.retryPendingInstall()
@@ -387,9 +392,9 @@ fun App() {
             }
         }
 
-        // 媒体库就绪后恢复上次播放的歌曲与进度（暂停状态）；联网歌曲不做启动恢复，避免开机联网
+        // 媒体库就绪后恢复上次播放的队列、歌曲与进度（暂停状态）；联网歌曲不主动联网，点播放时才解析
         LaunchedEffect(library.songs) {
-            player.restore(library.songs.filter { it.onlineId == null })
+            player.restore(library.songs)
         }
 
         // 打开软件时自动检查一次更新（开关关闭时不做任何请求）
@@ -412,8 +417,9 @@ fun App() {
             it.name == interconnectRouteName
         } ?: InterconnectRoute.Home
         // 停在互联页时才能被局域网内其他设备发现；搜索页才主动搜索
-        LaunchedEffect(current, interconnectRoute, interconnect) {
+        LaunchedEffect(current, interconnectRoute, interconnect, interconnect.boundPeer, interconnect.linkState) {
             val onPage = current == SaltPage.Interconnect
+            if (onPage) interconnect.clearStaleBindingIfDisconnected()
             interconnect.setDiscoverable(onPage)
             if (onPage && interconnectRoute == InterconnectRoute.Search &&
                 interconnect.boundPeer == null
@@ -429,10 +435,24 @@ fun App() {
                 interconnect.cancelPendingRemoteConnect()
             }
         }
-        // 绑定成功后回到互联首页（展示已绑定设置页）
-        LaunchedEffect(interconnect.boundPeer) {
-            if (interconnect.boundPeer != null &&
-                interconnectRouteName != InterconnectRoute.Home.name
+        // 曾真正连接成功；之后断开（手动解绑或掉线）时强制回到选择模式首页，避免停留在旧子页
+        var interconnectWasConnected by remember { mutableStateOf(false) }
+        LaunchedEffect(interconnect.boundPeer, interconnect.linkState) {
+            val connected = interconnect.boundPeer != null &&
+                interconnect.linkState == LinkState.Connected
+            if (connected) {
+                interconnectWasConnected = true
+                if (interconnectRouteName != InterconnectRoute.Home.name) {
+                    interconnectRouteName = InterconnectRoute.Home.name
+                }
+            } else if (interconnectWasConnected) {
+                interconnectWasConnected = false
+                interconnectRouteName = InterconnectRoute.Home.name
+            } else if (interconnect.boundPeer == null &&
+                interconnectRouteName != InterconnectRoute.Home.name &&
+                interconnectRouteName != InterconnectRoute.Search.name &&
+                interconnectRouteName != InterconnectRoute.Waiting.name &&
+                interconnectRouteName != InterconnectRoute.Remote.name
             ) {
                 interconnectRouteName = InterconnectRoute.Home.name
             }
@@ -1347,6 +1367,18 @@ fun App() {
                 // 浮层在上面压了同款遮罩，这里把自带的关掉，避免叠成双倍
                 scrimScale = if (overlayMounted) 0f else 1f,
                 signature = signature,
+                myDeviceName = interconnect.myDevice?.name,
+                myDeviceConnected = interconnect.isMyDeviceConnected,
+                myDeviceConnecting = interconnect.myDeviceConnecting,
+                onConnectMyDevice = {
+                    if (interconnect.hasActiveOrConnectingLink) {
+                        navBackward = false
+                        interconnectRouteName = InterconnectRoute.Home.name
+                        pageName = SaltPage.Interconnect.name
+                    } else {
+                        interconnect.connectMyDeviceNow(auto = false)
+                    }
+                },
                 // 内置网页登录页需要横向手势，临时关掉侧栏拖动
                 drawerGesturesEnabled = settingsSubPage != SettingsSub.Netease
             ) {
@@ -1363,9 +1395,12 @@ fun App() {
                         commentOpen,
                         interconnectRouteName.takeIf { name ->
                             interconnect.boundPeer == null ||
+                                interconnect.linkState != LinkState.Connected ||
                                 name == InterconnectRoute.Trusted.name
                         } ?: InterconnectRoute.Home.name,
-                        interconnect.boundPeer
+                        interconnect.boundPeer?.takeIf {
+                            interconnect.linkState == LinkState.Connected
+                        }
                     ),
                     transitionSpec = {
                         // 进出页面都做位移：前进时新页从右滑入、旧页向左让开，

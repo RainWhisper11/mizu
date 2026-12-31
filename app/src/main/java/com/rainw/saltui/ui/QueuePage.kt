@@ -121,15 +121,15 @@ fun QueuePage(
             if (item != null) {
                 val visualTop = item.offset + dragOffset
                 val visualBottom = visualTop + item.size
-                val edge = rowHeightPx * 0.7f
+                val edge = rowHeightPx * 1.1f
                 val scroll = when {
                     visualTop < info.viewportStartOffset + edge ->
-                        -((info.viewportStartOffset + edge - visualTop) / 6f)
-                            .coerceIn(-rowHeightPx * 0.5f, 0f)
+                        -((info.viewportStartOffset + edge - visualTop) / 4f)
+                            .coerceIn(-rowHeightPx * 0.8f, 0f)
 
                     visualBottom > info.viewportEndOffset - edge ->
-                        ((visualBottom - info.viewportEndOffset + edge) / 6f)
-                            .coerceIn(0f, rowHeightPx * 0.5f)
+                        ((visualBottom - info.viewportEndOffset + edge) / 4f)
+                            .coerceIn(0f, rowHeightPx * 0.8f)
 
                     else -> 0f
                 }
@@ -326,6 +326,7 @@ fun QueuePage(
                     onDragStart = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         dragIndex = index
+                        dragOffset = 0f
                     },
                     onDrag = { dragOffset += it },
                     onDragEnd = {

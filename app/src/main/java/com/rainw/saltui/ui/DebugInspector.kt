@@ -69,6 +69,7 @@ object DebugFlags {
     private const val PREFS = "saltui_debug"
     private const val KEY_BUBBLE = "pick_bubble"
     private const val KEY_BOUNDS = "show_bounds"
+    private const val KEY_PLAYER_BG = "experimental_player_background"
 
     /** 全局状态：设置页切换后立刻生效 */
     var bubbleEnabled by mutableStateOf(false)
@@ -78,10 +79,15 @@ object DebugFlags {
     var showBounds by mutableStateOf(false)
         private set
 
+    /** 实验性播放器背景优化：默认关闭，关闭时保持原有背景效果不变 */
+    var experimentalPlayerBackground by mutableStateOf(false)
+        private set
+
     fun init(context: Context) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         bubbleEnabled = prefs.getBoolean(KEY_BUBBLE, false)
         showBounds = prefs.getBoolean(KEY_BOUNDS, false)
+        experimentalPlayerBackground = prefs.getBoolean(KEY_PLAYER_BG, false)
     }
 
     fun setBubbleEnabled(context: Context, enabled: Boolean) {
@@ -97,6 +103,14 @@ object DebugFlags {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_BOUNDS, enabled)
+            .apply()
+    }
+
+    fun setExperimentalPlayerBackground(context: Context, enabled: Boolean) {
+        experimentalPlayerBackground = enabled
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_PLAYER_BG, enabled)
             .apply()
     }
 }

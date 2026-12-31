@@ -113,7 +113,7 @@ fun rememberAppInForeground(): Boolean {
 /** 当前主题高亮色（强调色有自定义时用强调色） */
 @Composable
 private fun rememberThemeHighlight(settings: SettingsStore): Color {
-    val systemDark = isSystemInDarkTheme()
+    val systemDark = rememberSystemDarkTheme()
     val isDark = when (settings.themeMode) {
         ThemeMode.System -> systemDark
         ThemeMode.Dark -> true
@@ -537,14 +537,16 @@ private fun OverlayLyricContent(
                         IntOffset(0, (fadePx + top + scroll.value).roundToInt())
                     }
             ) {
+                val originalJapanese = isJapaneseLyric(item.text, !item.translation.isNullOrBlank())
                 BasicText(
                     text = item.text,
                     style = TextStyle(
                         color = color,
                         fontSize = style.originalSizeSp.sp,
                         lineHeight = (style.originalSizeSp * 1.45f).sp,
+                        fontFamily = AppFontFamily,
                         textAlign = textAlign
-                    ),
+                    ).asJapaneseLyric(originalJapanese),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.fillMaxWidth()
@@ -557,6 +559,7 @@ private fun OverlayLyricContent(
                             color = color,
                             fontSize = style.translationSizeSp.sp,
                             lineHeight = (style.translationSizeSp * 1.45f).sp,
+                            fontFamily = AppFontFamily,
                             textAlign = textAlign
                         ),
                         maxLines = 1,

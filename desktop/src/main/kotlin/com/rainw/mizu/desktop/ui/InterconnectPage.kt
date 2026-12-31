@@ -2,6 +2,14 @@
 
 package com.rainw.mizu.desktop.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -42,8 +51,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import com.moriafly.salt.ui.Item
-import com.moriafly.salt.ui.ItemArrowType
 import com.moriafly.salt.ui.ItemSpacer
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
@@ -56,6 +63,7 @@ import com.rainw.mizu.desktop.data.LinkState
 import com.rainw.mizu.desktop.data.OutgoingPair
 import com.rainw.mizu.desktop.data.SyncFilePolicy
 import com.rainw.mizu.desktop.data.SyncProgress
+import com.rainw.mizu.desktop.data.TrustedDevice
 
 /** 桌面端互联页内部的层级，结构与安卓端保持一致 */
 private enum class DesktopInterconnectRoute(val title: String) {
@@ -78,6 +86,8 @@ fun InterconnectPage(
     var outputDialogOpen by remember { mutableStateOf(false) }
 
     val peer = interconnect.boundPeer
+    // 只有真正连上才展示已绑定设备页；仅保留持久化 / 重连中的 boundPeer 但未连接时仍显示选择模式首页
+    val connected = peer != null && interconnect.linkState == LinkState.Connected
 
     // 停留在互联页时允许被局域网内其他设备发现，离开后关闭
     DisposableEffect(interconnect) {
@@ -90,9 +100,13 @@ fun InterconnectPage(
         interconnect.clearNotice()
     }
     // 与安卓端一致：只有停留在搜索页才主动搜索，离开时停止搜索并取消发起中的配对
-    LaunchedEffect(route, peer) {
-        if (route == DesktopInterconnectRoute.Search && peer == null) {
+    LaunchedEffect(route, connected) {
+        if (route == DesktopInterconnectRoute.Search && !connected) {
+            interconnect.clearStaleBindingIfDisconnected()
             interconnect.startSearching()
+        } else if (route == DesktopInterconnectRoute.Waiting && !connected) {
+            interconnect.clearStaleBindingIfDisconnected()
+            interconnect.stopSearching()
         } else {
             interconnect.stopSearching()
             if (route != DesktopInterconnectRoute.Search) {
@@ -100,13 +114,27 @@ fun InterconnectPage(
             }
         }
     }
-    // 绑定成功后回到互联首页展示已绑定设置页（免密设备页保持可访问）
-    LaunchedEffect(peer) {
-        if (peer != null &&
-            route != DesktopInterconnectRoute.Home &&
-            route != DesktopInterconnectRoute.Trusted
-        ) {
-            route = DesktopInterconnectRoute.Home
+    // 绑定成功且已连接后回到互联首页展示已绑定设置页；设备断开 / 解绑后自动离开当前页面，回到选择模式首页
+    var hadConnectedPeer by remember { mutableStateOf(connected) }
+    LaunchedEffect(connected, peer) {
+        if (connected) {
+            hadConnectedPeer = true
+            if (route != DesktopInterconnectRoute.Home &&
+                route != DesktopInterconnectRoute.Trusted
+            ) {
+                route = DesktopInterconnectRoute.Home
+            }
+        } else {
+            // 只有真正连接过再断开时才强制回首页，不能把正在进行的搜索 / 等待发现页也重置掉
+            val wasConnected = hadConnectedPeer
+            hadConnectedPeer = false
+            if (wasConnected) {
+                route = DesktopInterconnectRoute.Home
+                syncPolicyOpen = false
+                unbindConfirmOpen = false
+                modeDialogOpen = false
+                outputDialogOpen = false
+            }
         }
     }
 
@@ -118,21 +146,54 @@ fun InterconnectPage(
             } else {
                 null
             }
-        )
-        when {
-            route == DesktopInterconnectRoute.Trusted -> TrustedDevicesView(interconnect)
-            peer != null -> BoundInterconnectView(
-                manager = interconnect,
-                peer = peer,
-                onOpenMode = { modeDialogOpen = true },
-                onOpenOutput = { outputDialogOpen = true },
-                onSync = { syncPolicyOpen = true },
-                onOpenTrusted = { route = DesktopInterconnectRoute.Trusted },
-                onUnbind = { unbindConfirmOpen = true }
-            )
-            route == DesktopInterconnectRoute.Search -> SearchInterconnectView(interconnect)
-            route == DesktopInterconnectRoute.Waiting -> WaitingInterconnectView(interconnect)
-            else -> HomeInterconnectView { route = it }
+        ) {
+            // 与安卓端一致：免密设备入口放在互联首页标题栏右侧
+            if (route == DesktopInterconnectRoute.Home) {
+                GlyphButton(
+                    glyph = Glyph.Devices,
+                    onClick = { route = DesktopInterconnectRoute.Trusted },
+                    tint = SaltTheme.colors.subText
+                )
+            }
+        }
+        AnimatedContent(
+            targetState = route,
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            transitionSpec = {
+                // 与安卓端整页切换一致：进入子页从右滑入，返回首页反向
+                val dir = if (targetState == DesktopInterconnectRoute.Home) -1 else 1
+                (
+                    slideInHorizontally(
+                        animationSpec = tween(
+                            durationMillis = 320,
+                            easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                        )
+                    ) { dir * it } + fadeIn(tween(220))
+                    ) togetherWith (
+                    slideOutHorizontally(
+                        animationSpec = tween(
+                            durationMillis = 320,
+                            easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                        )
+                    ) { -dir * it } + fadeOut(tween(220))
+                    )
+            },
+            label = "interconnectRoute"
+        ) { currentRoute ->
+            when {
+                currentRoute == DesktopInterconnectRoute.Trusted -> TrustedDevicesView(interconnect)
+                connected && peer != null -> BoundInterconnectView(
+                    manager = interconnect,
+                    peer = peer,
+                    onOpenMode = { modeDialogOpen = true },
+                    onOpenOutput = { outputDialogOpen = true },
+                    onSync = { syncPolicyOpen = true },
+                    onUnbind = { unbindConfirmOpen = true }
+                )
+                currentRoute == DesktopInterconnectRoute.Search -> SearchInterconnectView(interconnect)
+                currentRoute == DesktopInterconnectRoute.Waiting -> WaitingInterconnectView(interconnect)
+                else -> HomeInterconnectView { route = it }
+            }
         }
     }
 
@@ -155,10 +216,10 @@ fun InterconnectPage(
     if (unbindConfirmOpen) {
         val name = interconnect.boundPeer?.name.orEmpty()
         ConfirmDialog(
-            title = "解除绑定",
-            message = "确定要解除与「$name」的绑定吗？",
-            confirmText = "解除绑定",
-            destructive = true,
+            title = "断开连接",
+            message = "确定要断开与「$name」的连接吗？",
+            confirmText = "断开连接",
+            destructive = false,
             onConfirm = {
                 unbindConfirmOpen = false
                 interconnect.unbind()
@@ -211,7 +272,8 @@ fun InterconnectPage(
     interconnect.syncProgress?.let { progress ->
         SyncProgressDialog(
             progress = progress,
-            onDismiss = { interconnect.clearSyncProgress() }
+            onDismiss = { interconnect.clearSyncProgress() },
+            onCancel = { interconnect.cancelSyncAll() }
         )
     }
 }
@@ -219,38 +281,34 @@ fun InterconnectPage(
 /** 未绑定时的互联首页：与安卓端一致的入口列表 */
 @Composable
 private fun HomeInterconnectView(onRouteChange: (DesktopInterconnectRoute) -> Unit) {
+    val listState = rememberLazyListState()
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        state = listState,
+        modifier = Modifier.fillMaxSize().smoothScroll(listState),
         contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp)
     ) {
         item {
-            Item(
+            DesktopItemRow(
                 onClick = { onRouteChange(DesktopInterconnectRoute.Search) },
-                text = "连接局域网内其他设备上的 Mizu",
-                arrowType = ItemArrowType.Arrow
+                text = "连接局域网内其他设备上的 Mizu"
             )
         }
         item {
-            Item(
+            DesktopItemRow(
                 onClick = { onRouteChange(DesktopInterconnectRoute.Waiting) },
-                text = "被局域网内其他设备上的 Mizu 发现",
-                arrowType = ItemArrowType.Arrow
-            )
-        }
-        item {
-            Item(
-                onClick = { onRouteChange(DesktopInterconnectRoute.Trusted) },
-                text = "免密设备",
-                arrowType = ItemArrowType.Arrow
+                text = "被局域网内其他设备上的 Mizu 发现"
             )
         }
     }
 }
 
-/** 免密设备列表页：展示允许免密连接的设备，可逐个移除授权 */
+/** 免密设备列表页：横三点打开中央菜单，可取消免密或设为（取消设为）我的设备 */
 @Composable
 private fun TrustedDevicesView(manager: InterconnectManager) {
     val devices = manager.trustedDevices
+    var menuDevice by remember { mutableStateOf<TrustedDevice?>(null) }
+    var renamingDevice by remember { mutableStateOf<TrustedDevice?>(null) }
+    val listState = rememberLazyListState()
     if (devices.isEmpty()) {
         Box(
             modifier = Modifier.fillMaxSize(),
@@ -264,7 +322,8 @@ private fun TrustedDevicesView(manager: InterconnectManager) {
         }
     } else {
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            state = listState,
+            modifier = Modifier.fillMaxSize().smoothScroll(listState),
             contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp)
         ) {
             items(devices, key = { it.deviceId }) { device ->
@@ -275,26 +334,55 @@ private fun TrustedDevicesView(manager: InterconnectManager) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = device.name,
+                        text = device.displayName,
                         color = SaltTheme.colors.text,
                         fontSize = 16.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    Text(
-                        text = "移除",
-                        color = SaltTheme.colors.highlight,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { manager.removeTrustedDevice(device.deviceId) }
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    GlyphButton(
+                        glyph = Glyph.More,
+                        onClick = { menuDevice = device },
+                        tint = SaltTheme.colors.subText
                     )
                 }
             }
         }
+    }
+    menuDevice?.let { device ->
+        val isMyDevice = manager.myDevice?.deviceId == device.deviceId
+        CenterOptionDialog(
+            title = device.displayName,
+            options = listOf(
+                "rename" to "重命名",
+                "my" to if (isMyDevice) "取消设为我的设备" else "设为我的设备",
+                "remove" to "取消免密"
+            ),
+            selected = if (isMyDevice) "my" else null,
+            onPick = { value ->
+                menuDevice = null
+                when (value) {
+                    "rename" -> renamingDevice = device
+                    "remove" -> manager.removeTrustedDevice(device.deviceId)
+                    "my" -> if (isMyDevice) manager.clearMyDevice() else manager.setMyDevice(device)
+                }
+            },
+            onDismiss = { menuDevice = null }
+        )
+    }
+    renamingDevice?.let { device ->
+        TextInputDialog(
+            title = "重命名设备",
+            hint = "输入备注名",
+            initial = device.remark,
+            description = "备注仅在本机显示",
+            onDismiss = { renamingDevice = null },
+            onConfirm = { remark ->
+                manager.renameTrustedDevice(device.deviceId, remark)
+                renamingDevice = null
+            }
+        )
     }
 }
 
@@ -302,6 +390,7 @@ private fun TrustedDevicesView(manager: InterconnectManager) {
 @Composable
 private fun SearchInterconnectView(manager: InterconnectManager) {
     val devices = manager.searchDevices
+    val listState = rememberLazyListState()
     if (devices.isEmpty()) {
         Box(
             modifier = Modifier.fillMaxSize(),
@@ -315,14 +404,14 @@ private fun SearchInterconnectView(manager: InterconnectManager) {
         }
     } else {
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            state = listState,
+            modifier = Modifier.fillMaxSize().smoothScroll(listState),
             contentPadding = PaddingValues(vertical = 8.dp)
         ) {
             items(devices, key = { it.deviceId }) { device ->
-                Item(
+                DesktopItemRow(
                     onClick = { manager.requestPair(device) },
-                    text = device.name,
-                    arrowType = ItemArrowType.Arrow
+                    text = device.name
                 )
             }
         }
@@ -372,11 +461,12 @@ private fun BoundInterconnectView(
     onOpenMode: () -> Unit,
     onOpenOutput: () -> Unit,
     onSync: () -> Unit,
-    onOpenTrusted: () -> Unit,
     onUnbind: () -> Unit
 ) {
+    val listState = rememberLazyListState()
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        state = listState,
+        modifier = Modifier.fillMaxSize().smoothScroll(listState),
         contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp)
     ) {
         item {
@@ -389,46 +479,37 @@ private fun BoundInterconnectView(
         }
         item { ItemSpacer() }
         item {
-            Item(
+            DesktopItemRow(
                 onClick = onOpenMode,
                 text = "连接模式",
-                sub = manager.mode.label,
-                arrowType = ItemArrowType.Arrow
+                sub = manager.mode.label
             )
         }
         if (manager.mode == InterconnectMode.Flow) {
             item {
-                Item(
+                DesktopItemRow(
                     onClick = onOpenOutput,
                     text = "当前播放设备",
                     sub = if (manager.outputDeviceId == manager.deviceId) {
                         manager.deviceName
                     } else {
                         peer.name
-                    },
-                    arrowType = ItemArrowType.Arrow
+                    }
                 )
             }
         }
         item {
             val canSync = manager.isConnected && !manager.isSyncing
-            Item(
-                onClick = { if (canSync) onSync() },
+            DesktopItemRow(
+                onClick = onSync,
                 text = "同步全部数据",
                 sub = when {
                     manager.isSyncing -> "正在同步..."
                     manager.isConnected -> "把本机全部歌单发送给「${peer.name}」"
                     else -> "等待设备连接后可同步"
                 },
-                arrowType = ItemArrowType.Arrow,
+                enabled = canSync,
                 modifier = if (canSync) Modifier else Modifier.alpha(0.35f)
-            )
-        }
-        item {
-            Item(
-                onClick = onOpenTrusted,
-                text = "免密设备",
-                arrowType = ItemArrowType.Arrow
             )
         }
     }
@@ -489,7 +570,7 @@ private fun IncomingPairDialog(
     onCancel: () -> Unit
 ) {
     val rememberMe = manager.trustIncomingPair
-    Dialog(onDismissRequest = onCancel) {
+    AppDialog(onDismiss = onCancel) { close ->
         Column(
             modifier = Modifier
                 .width(400.dp)
@@ -568,7 +649,7 @@ private fun IncomingPairDialog(
                 DialogActionButton(
                     text = "取消",
                     color = SaltTheme.colors.subText,
-                    onClick = onCancel
+                    onClick = close
                 )
             }
         }
@@ -586,7 +667,7 @@ private fun OutgoingPairDialog(
     val error = pair.error
     val canSubmit = pair.ready && !pair.submitting && code.length == 6
 
-    Dialog(onDismissRequest = onCancel) {
+    AppDialog(onDismiss = onCancel) { close ->
         Column(
             modifier = Modifier
                 .width(400.dp)
@@ -635,10 +716,11 @@ private fun OutgoingPairDialog(
                     textStyle = TextStyle(
                         color = SaltTheme.colors.text,
                         fontSize = 18.sp,
+                        fontFamily = AppFontFamily,
                         letterSpacing = 3.sp
                     ),
                     cursorBrush = SolidColor(SaltTheme.colors.highlight),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().trackTextInputFocus()
                 )
             }
             if (!error.isNullOrBlank()) {
@@ -658,7 +740,7 @@ private fun OutgoingPairDialog(
                 DialogActionButton(
                     text = "取消",
                     color = SaltTheme.colors.subText,
-                    onClick = onCancel
+                    onClick = close
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 DialogActionButton(
@@ -679,7 +761,7 @@ private fun SyncChoiceDialog(
     onStart: (SyncFilePolicy) -> Unit
 ) {
     var selected by remember { mutableStateOf(SyncFilePolicy.LinkOnly) }
-    Dialog(onDismissRequest = onDismiss) {
+    AppDialog(onDismiss = onDismiss) { close ->
         Column(
             modifier = Modifier
                 .width(430.dp)
@@ -738,7 +820,7 @@ private fun SyncChoiceDialog(
                 DialogActionButton(
                     text = "取消",
                     color = SaltTheme.colors.subText,
-                    onClick = onDismiss
+                    onClick = close
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 DialogActionButton(
@@ -755,9 +837,10 @@ private fun SyncChoiceDialog(
 @Composable
 private fun SyncProgressDialog(
     progress: SyncProgress,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onCancel: () -> Unit
 ) {
-    Dialog(onDismissRequest = { if (progress.finished) onDismiss() }) {
+    AppDialog(onDismiss = { if (progress.finished) onDismiss() }) { close ->
         Column(
             modifier = Modifier
                 .width(400.dp)
@@ -833,7 +916,14 @@ private fun SyncProgressDialog(
                         text = "关闭",
                         color = SaltTheme.colors.highlight,
                         fontWeight = FontWeight.Medium,
-                        onClick = onDismiss
+                        onClick = close
+                    )
+                } else {
+                    DialogActionButton(
+                        text = "取消同步",
+                        color = SaltTheme.colors.subText,
+                        fontWeight = FontWeight.Medium,
+                        onClick = onCancel
                     )
                 }
             }

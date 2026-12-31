@@ -22,10 +22,14 @@ dependencies {
     implementation("javazoom:jlayer:1.0.1")
     // FLAC 解码
     implementation("org.jflac:jflac-codec:1.5.2")
+    // M4A（AAC）解复用与解码（纯 Java，自带 JAAD AAC 解码器）
+    implementation("org.jcodec:jcodec:0.2.5")
     implementation("org.json:json:20240303")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.2")
     // 网易云扫码登录二维码生成
     implementation("com.google.zxing:core:3.5.3")
+    // 离线假名标注（与安卓端一致的 Kuromoji + IPADIC 分词）
+    implementation("com.atilika.kuromoji:kuromoji-ipadic:0.9.0")
     // Windows 原生对话框与 COM（IFileOpenDialog 选择文件夹）
     implementation("net.java.dev.jna:jna:5.18.1")
     implementation("net.java.dev.jna:jna-platform:5.18.1")
@@ -45,7 +49,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Msi, TargetFormat.Exe)
             packageName = "Mizu"
-            packageVersion = "0.4.5"
+            packageVersion = "0.5.0"
             description = "Mizu 桌面版"
             vendor = "RainWhisper"
             windows {

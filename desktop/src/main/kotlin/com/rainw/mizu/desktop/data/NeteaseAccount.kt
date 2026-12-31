@@ -27,7 +27,7 @@ data class NeteaseProfile(
 data class QrLoginSession(
     val unikey: String,
     val qrUrl: String,
-    val cookie: String
+    var cookie: String
 )
 
 /** 扫码轮询结果：code 与网易云接口一致，800 过期 / 801 等待扫码 / 802 已扫码 / 803 登录成功 */
@@ -108,14 +108,15 @@ object NeteaseAccount {
         }
     }
 
-    /** 保存登录成功后的 Cookie（自动补齐 name=value 格式） */
-    internal fun saveLogin(rawCookie: String) {
+    /** 保存登录成功后的 Cookie（自动补齐 name=value 格式），返回实际保存的 Cookie，失败返回 null */
+    internal fun saveLogin(rawCookie: String): String? {
         val merged = mergeCookies(cookie, rawCookie)
-        if (!merged.contains("MUSIC_U=")) return
+        if (!merged.contains("MUSIC_U=")) return null
         synchronized(lock) {
             cookie = merged
             saveLocked()
         }
+        return merged
     }
 
     /** 登录失效时由接口层调用，清空本地登录态 */
@@ -154,15 +155,16 @@ object NeteaseAccount {
         val result = weapi("/weapi/login/qrcode/client/login", payload, session.cookie)
         val code = result.json.optInt("code", 0)
         val message = result.json.optString("message")
+        // 每一轮轮询返回的 Cookie 都要带回下一轮，否则扫码/确认后可能一直停在已扫码状态
+        val sessionCookie = mergeCookies(session.cookie, result.cookie)
+        session.cookie = sessionCookie
         if (code != 803) {
-            return QrPollResult(code, message, mergeCookies(session.cookie, result.cookie))
+            return QrPollResult(code, message, sessionCookie)
         }
         // 成功时 Cookie 可能出现在 Set-Cookie 里，也可能放在响应体的 cookie 字段
         val bodyCookie = result.json.optString("cookie")
-        val merged = mergeCookies(
-            mergeCookies(session.cookie, result.cookie),
-            bodyCookie
-        )
+        val merged = mergeCookies(sessionCookie, bodyCookie)
+        session.cookie = merged
         return QrPollResult(code, message, merged)
     }
 
@@ -279,6 +281,12 @@ object NeteaseAccount {
                 val value = trimmed.substring(eq + 1).trim()
                 if (name.isEmpty()) continue
                 if (name.startsWith("$")) continue
+                // Set-Cookie 里的属性不是真正的 Cookie，不能继续写进 Cookie 请求头
+                if (name.lowercase() in setOf(
+                        "path", "domain", "expires", "max-age",
+                        "httponly", "secure", "samesite", "priority"
+                    )
+                ) continue
                 map[name] = value
             }
         }

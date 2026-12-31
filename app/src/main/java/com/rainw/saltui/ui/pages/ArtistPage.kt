@@ -42,6 +42,7 @@ import com.rainw.saltui.data.OnlineMatchStore
 import com.rainw.saltui.data.Song
 import com.rainw.saltui.data.SortSettings
 import com.rainw.saltui.data.sortSongs
+import com.rainw.saltui.ui.AppOptionDialog
 import com.rainw.saltui.ui.PlatformTab
 import com.rainw.saltui.ui.SongRow
 import kotlinx.coroutines.launch
@@ -269,40 +270,11 @@ fun ArtistChoiceDialog(
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .width(280.dp)
-                .clip(RoundedCornerShape(20.dp))
-                .background(SaltTheme.colors.popup)
-                .padding(vertical = 16.dp)
-        ) {
-            Text(
-                text = "查看艺术家主页",
-                color = SaltTheme.colors.text,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 20.dp)
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                names.forEach { name ->
-                    Text(
-                        text = name,
-                        color = SaltTheme.colors.text,
-                        fontSize = 15.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) { onSelect(name) }
-                            .padding(horizontal = 20.dp, vertical = 12.dp)
-                    )
-                }
-            }
-        }
-    }
+    // 直接复用中央选项弹窗：样式、按压反馈与淡入淡出动画都和设置里的选项弹窗保持一致
+    AppOptionDialog(
+        title = "查看艺术家主页",
+        options = names.map { it to it },
+        onDismissRequest = onDismiss,
+        onPick = onSelect
+    )
 }
