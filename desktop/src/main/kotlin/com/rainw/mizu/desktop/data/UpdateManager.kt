@@ -73,17 +73,21 @@ object UpdateManager {
         Thread({
             val info = runCatching { fetchLatest() }.getOrNull()
             checking = false
+            val hasNewVersion = info != null && compareVersion(info.version, CURRENT_VERSION) > 0
             val hasWindowsPackage = info != null && !info.windowsAssetUrl.isNullOrBlank()
-            val showPopup = hasWindowsPackage || (ignoreWindowsPackage && info != null)
+            // 只有确实存在更高版本且有 Windows 更新包时才自动弹窗；调试入口允许强制弹出（即使已是最新版本或缺少 Windows 包）
+            val showPopup = info != null &&
+                ((hasNewVersion && hasWindowsPackage) || ignoreWindowsPackage)
             val message = when {
                 info == null -> if (manual) "检查更新失败，请检查网络" else null
-                compareVersion(info.version, CURRENT_VERSION) > 0 -> {
+                hasNewVersion -> {
                     if (showPopup) {
                         null
                     } else {
                         "发现新版本 ${info.tagName}，当前发行版未提供 Windows 更新包，请前往 Gitee 下载"
                     }
                 }
+                showPopup -> null
                 manual -> "已是最新版本 $CURRENT_VERSION"
                 else -> null
             }
