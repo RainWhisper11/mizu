@@ -1,7 +1,7 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 
 // 桌面版版本号唯一来源：安装包版本与 APP 内「当前版本 / 检查更新」比较都读这里
-val mizuVersion = "0.5.3"
+val mizuVersion = "0.5.4"
 
 plugins {
     kotlin("jvm")

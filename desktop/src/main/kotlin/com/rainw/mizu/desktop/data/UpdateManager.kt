@@ -35,7 +35,7 @@ object UpdateManager {
      * 避免像以前那样硬编码后忘了跟着发版更新（否则已是最新版仍反复提示有新版本）。
      */
     val CURRENT_VERSION: String =
-        System.getProperty("mizu.version")?.trim()?.takeIf { it.isNotEmpty() } ?: "0.5.3"
+        System.getProperty("mizu.version")?.trim()?.takeIf { it.isNotEmpty() } ?: "0.5.4"
 
     private const val API_URL =
         "https://gitee.com/api/v5/repos/rainwhisper11/mizu/releases?page=1&per_page=20&direction=desc"
