@@ -1396,8 +1396,10 @@ fun App() {
                 },
                 // 内置网页登录页需要横向手势，临时关掉侧栏拖动；
                 // 播放页浮在侧栏之上，标题栏等区域没有消费横向手势时会穿透到下层，
-                // 展开播放页期间一并关掉，避免在播放页顶部横滑意外拉出侧栏
-                drawerGesturesEnabled = settingsSubPage != SettingsSub.Netease && !overlayMounted
+                // 展开播放页期间用挂起开关忽略侧栏拖动（不能删 draggable，否则会打断底栏上滑展开的手势），
+                // 避免在播放页顶部横滑意外拉出侧栏
+                drawerGesturesEnabled = settingsSubPage != SettingsSub.Netease,
+                drawerGestureSuspended = overlayMounted
             ) {
                 // 整页切换：前进时新页面从右往左滑入，返回时从左往右
                 AnimatedContent(

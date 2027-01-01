@@ -366,6 +366,11 @@ class InterconnectManager(
 
     @Volatile
     private var discoverable = false
+    // 启动后临时开放局域网发现的截止时间戳（0 表示未开放）：
+    // “我的设备”未连接时一边找对方，一边短暂允许局域网内任意设备发现本机
+    @Volatile
+    private var tempDiscoverUntil = 0L
+    private var tempDiscoverJob: Job? = null
     @Volatile
     private var searchingActive = false
     @Volatile
@@ -630,6 +635,7 @@ class InterconnectManager(
             myDevice = null
             networkWatchJob?.cancel()
             networkWatchJob = null
+            if (!discoverable) stopResponder()
             val conn = activeSession
             if (conn != null && boundPeer?.deviceId == deviceId) {
                 ioScope.launch {
@@ -674,6 +680,7 @@ class InterconnectManager(
             persistConfig()
             networkWatchJob?.cancel()
             networkWatchJob = null
+            if (!discoverable) stopResponder()
             toast("已取消设为我的设备")
             val conn = activeSession
             if (conn != null && boundPeer?.deviceId == old.deviceId) {
@@ -710,6 +717,8 @@ class InterconnectManager(
             }
             if (myDeviceJob?.isActive == true) return@onMain
             lastMyDeviceAutoAttemptAt = now
+            // 在尝试寻找“我的设备”的同时，开放 15 秒局域网可发现窗口，方便两端同时开软件时互相发现
+            openTempDiscovery(15_000L)
             if (!auto) toast("正在连接「${target.name}」…")
             myDeviceConnecting = true
             myDeviceJob = ioScope.launch {
@@ -724,6 +733,26 @@ class InterconnectManager(
                     myDeviceConnecting = false
                 }
             }
+        }
+    }
+
+    /** 临时开放窗口是否生效中 */
+    private fun tempDiscoveryActive(): Boolean = System.currentTimeMillis() < tempDiscoverUntil
+
+    /**
+     * “我的设备”未连接时临时开放一小段局域网可发现窗口：确保服务端监听并拉起发现应答，到期自动失效。
+     * 不修改 discoverable（那是“停在互联页”的持久状态），窗口过期后回落到原有规则（仅应答我的设备）。
+     */
+    private fun openTempDiscovery(durationMs: Long) {
+        if (myDevice == null) return
+        if (activeSession != null || boundPeer != null) return
+        tempDiscoverUntil = System.currentTimeMillis() + durationMs
+        ensureServer()
+        startResponder()
+        tempDiscoverJob?.cancel()
+        tempDiscoverJob = ioScope.launch {
+            delay(durationMs)
+            tempDiscoverUntil = 0L
         }
     }
 
@@ -1118,6 +1147,7 @@ class InterconnectManager(
     }
 
     private fun handleConnWriteFailure(conn: Connection, reason: String) {
+        discoveryLog("conn write failure: $reason")
         onMain {
             if (activeSession === conn) {
                 resetBoundStateSync(null)
@@ -1164,6 +1194,7 @@ class InterconnectManager(
 
     /** 解除绑定后的统一清理（需在主线程调用） */
     private fun resetBoundStateSync(closeConnection: Connection?) {
+        discoveryLog("resetBoundState active=${activeSession != null} link=$linkState bound=${boundPeer?.deviceId}")
         // 流转/一起听模式下真正断开已建立的会话时，两侧都自动暂停；独立模式不干涉播放
         val pauseOnDisconnect = activeSession != null &&
             (mode == InterconnectMode.Flow || mode == InterconnectMode.Together)
@@ -1307,10 +1338,11 @@ class InterconnectManager(
                 "pair_request" -> handlePairAsServer(conn, socket, obj)
                 else -> conn.close()
             }
-        } catch (_: Throwable) {
-            conn.close()
+            } catch (t: Throwable) {
+                discoveryLog("handleIncoming error: ${t.message}")
+                conn.close()
+            }
         }
-    }
 
     private suspend fun handleHello(conn: Connection, socket: Socket, obj: JSONObject) {
         val peer = boundPeer
@@ -1336,7 +1368,7 @@ class InterconnectManager(
             return
         }
         val allowedByMyDevice = myDevice != null && reqDeviceId == myDevice?.deviceId
-        if ((!discoverable && !allowedByMyDevice) || boundPeer != null) {
+        if ((!discoverable && !allowedByMyDevice && !tempDiscoveryActive()) || boundPeer != null) {
             runCatching {
                 conn.sendJson(
                     JSONObject()
@@ -1724,10 +1756,16 @@ class InterconnectManager(
                 }
                 discoveryLog("responder bind ok port=$DISCOVERY_PORT")
                 responderSocket = socket
+                // 取消/条件失效可能发生在 bind 与赋值之间，补偿关闭避免泄漏阻塞的协程
+                if (!isActive || (!discoverable && myDevice == null)) {
+                    runCatching { socket.close() }
+                    if (responderSocket === socket) responderSocket = null
+                    break
+                }
                 try {
                     val buffer = ByteArray(2048)
                     while (isActive && (discoverable || myDevice != null)) {
-                        socket.soTimeout = 500
+                        // 阻塞等待：不再用 500ms 超时轮询唤醒；退出时由 stopResponder 关闭 socket 打断
                         val packet = DatagramPacket(buffer, buffer.size)
                         try {
                             socket.receive(packet)
@@ -1752,7 +1790,7 @@ class InterconnectManager(
                             discoveryLog("responder skip self discover")
                             continue
                         }
-                        if (!discoverable && senderId != myDevice?.deviceId) {
+                        if (!discoverable && !tempDiscoveryActive() && senderId != myDevice?.deviceId) {
                             discoveryLog("responder skip discover from=$senderId not my device")
                             continue
                         }
@@ -1948,6 +1986,9 @@ class InterconnectManager(
     }
 
     fun cancelOutgoingPair() {
+        // 只取消“用户可见的发起配对”；静默的“我的设备”自动连接没有 outgoingPair，
+        // 不能在页面/状态变化时被误取消（会打断 attachSession 导致刚连上就断开）
+        if (outgoingPair == null) return
         onMain { outgoingPair = null }
         pairJob?.cancel()
         pairJob = null
@@ -1989,6 +2030,7 @@ class InterconnectManager(
     // ---------------- 连接会话 ----------------
 
     private suspend fun attachSession(conn: Connection, clientSide: Boolean, newBinding: BoundPeer?) {
+        discoveryLog("attachSession clientSide=$clientSide peer=${newBinding?.name ?: boundPeer?.name}")
         // 一次成功连接全局只记 1 次：只由发起连接的客户端一侧计数
         if (clientSide) stats.incrementConnect()
         val snapshotToSend: PlaybackSnapshot? = withContext(Dispatchers.Main.immediate) {
@@ -2065,7 +2107,11 @@ class InterconnectManager(
     private suspend fun readActiveLoop(conn: Connection) {
         try {
             while (currentCoroutineContext().isActive) {
-                val frame = conn.readFrame() ?: break
+                val frame = conn.readFrame()
+                if (frame == null) {
+                    discoveryLog("readActiveLoop EOF closed=${conn.closed}")
+                    break
+                }
                 // 单条消息处理失败只忽略该条，避免一条异常消息直接断开整条连接
                 try {
                     when (frame) {
@@ -2081,10 +2127,12 @@ class InterconnectManager(
                     }
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    discoveryLog("handleActiveMessage error type=${(frame as? Frame.Json)?.obj?.optString("type")}: ${t.message}")
                 }
             }
         } finally {
+            discoveryLog("readActiveLoop exit closed=${conn.closed} active=${activeSession === conn}")
             conn.close()
             onMain {
                 if (activeSession === conn) {
@@ -2303,6 +2351,7 @@ class InterconnectManager(
                             persistConfig()
                             networkWatchJob?.cancel()
                             networkWatchJob = null
+                            if (!discoverable) stopResponder()
                         }
                     }
                 }
@@ -4094,7 +4143,7 @@ class InterconnectManager(
         reconnectJob?.cancel()
         pairJob?.cancel()
         searchJob?.cancel()
-        responderJob?.cancel()
+        stopResponder()
         serverJob?.cancel()
         syncJob?.cancel()
         positionTickerJob?.cancel()

@@ -12,8 +12,8 @@ kotlin {
 
 dependencies {
     implementation(compose.desktop.currentOs)
-    // 图标：只打包 Glyphs.kt 用到的图标，避免 material-icons-extended 的 36MB 全量图标库撑大安装包
-    implementation("org.jetbrains.compose.material:material-icons-core:1.7.3")
+    // 图标：只打包 Glyphs.kt 用到的图标类（合并自 material-icons-core / extended），
+    // 不再依赖 material-icons-core，避免把整套核心图标都打进安装包
     implementation(files(layout.projectDirectory.file("libs/material-icons-selected.jar")))
     // 与手机端一致的 SaltUI 主题与组件（该库提供 desktop 目标）
     implementation("io.github.moriafly:salt-ui:2.8.6")
@@ -50,7 +50,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Msi, TargetFormat.Exe)
             packageName = "Mizu"
-            packageVersion = "0.5.0"
+            packageVersion = "0.5.2"
             description = "Mizu 桌面版"
             vendor = "RainWhisper"
             windows {

@@ -2,6 +2,9 @@ package com.rainw.saltui.data
 
 import android.content.ContentUris
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -420,6 +423,11 @@ class InterconnectManager(context: Context, player: PlayerController) {
 
     @Volatile
     private var discoverable = false
+    // 启动后临时开放局域网发现的截止时间戳（0 表示未开放）：
+    // “我的设备”未连接时一边找对方，一边短暂允许局域网内任意设备发现本机
+    @Volatile
+    private var tempDiscoverUntil = 0L
+    private var tempDiscoverJob: Job? = null
     private var lastDiscoveryTargets = ""
 
     @Volatile
@@ -455,6 +463,8 @@ class InterconnectManager(context: Context, player: PlayerController) {
     private var reconnectJob: Job? = null
     private var myDeviceJob: Job? = null
     private var networkWatchJob: Job? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastNetworkSignature: String? = null
     private var lastMyDeviceAutoAttemptAt = 0L
     private var myDeviceAutoMutedUntil = prefs.getLong("my_device_auto_muted_until", 0L)
     private var positionTickerJob: Job? = null
@@ -918,8 +928,8 @@ class InterconnectManager(context: Context, player: PlayerController) {
         if (myDevice?.deviceId == deviceId) {
             myDevice = null
             saveMyDevice()
-            networkWatchJob?.cancel()
-            networkWatchJob = null
+            stopNetworkWatch()
+            if (!discoverable) stopResponder()
             val conn = activeSession
             if (conn != null && boundPeer?.deviceId == deviceId) {
                 ioScope.launch {
@@ -967,8 +977,8 @@ class InterconnectManager(context: Context, player: PlayerController) {
             val old = myDevice ?: return@onMain
             myDevice = null
             saveMyDevice()
-            networkWatchJob?.cancel()
-            networkWatchJob = null
+            stopNetworkWatch()
+            if (!discoverable) stopResponder()
             toast("已取消设为我的设备")
             val conn = activeSession
             if (conn != null && boundPeer?.deviceId == old.deviceId) {
@@ -1010,6 +1020,8 @@ class InterconnectManager(context: Context, player: PlayerController) {
             }
             if (myDeviceJob?.isActive == true) return@onMain
             lastMyDeviceAutoAttemptAt = now
+            // 在尝试寻找“我的设备”的同时，开放 15 秒局域网可发现窗口，方便两端同时开软件时互相发现
+            openTempDiscovery(15_000L)
             if (!auto) toast("正在连接「${target.name}」…")
             myDeviceConnecting = true
             myDeviceJob = ioScope.launch {
@@ -1027,19 +1039,88 @@ class InterconnectManager(context: Context, player: PlayerController) {
         }
     }
 
-    /** 网络变化监听：只检查本机 IP 是否变化，不持续发包 */
+    /** 临时开放窗口是否生效中 */
+    private fun tempDiscoveryActive(): Boolean = System.currentTimeMillis() < tempDiscoverUntil
+
+    /**
+     * “我的设备”未连接时临时开放一小段局域网可发现窗口：拉起源码应答，到期自动失效。
+     * 不修改 discoverable（那是“停在互联页”的持久状态），窗口过期后回落到原有规则（仅应答我的设备）。
+     */
+    private fun openTempDiscovery(durationMs: Long) {
+        if (myDevice == null) return
+        if (activeSession != null || boundPeer != null) return
+        tempDiscoverUntil = System.currentTimeMillis() + durationMs
+        startResponder()
+        tempDiscoverJob?.cancel()
+        tempDiscoverJob = ioScope.launch {
+            delay(durationMs)
+            tempDiscoverUntil = 0L
+        }
+    }
+
+    /**
+     * 网络变化监听：事件驱动（ConnectivityManager 默认网络回调），不再每 5 秒轮询唤醒；
+     * 仍只在本机 IP 签名真正变化时触发一次自动连接。注册失败时退回 15 秒低频轮询兜底。
+     */
     private fun startNetworkWatch() {
-        if (networkWatchJob?.isActive == true) return
-        networkWatchJob = ioScope.launch {
-            var last = localNetworkSignature()
-            while (isActive) {
-                delay(5000)
-                if (myDevice == null) break
+        if (myDevice == null) return
+        if (networkCallback != null || networkWatchJob?.isActive == true) return
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm == null) return
+        lastNetworkSignature = localNetworkSignature()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private fun checkChange() {
+                if (myDevice == null) return
                 val current = localNetworkSignature()
-                if (current != last) {
-                    last = current
+                val previous = lastNetworkSignature
+                lastNetworkSignature = current
+                if (previous != null && current != previous) {
+                    dbg("network signature changed, retry my device")
                     connectMyDeviceNow(auto = true)
                 }
+            }
+
+            override fun onAvailable(network: Network) {
+                checkChange()
+            }
+
+            override fun onLost(network: Network) {
+                checkChange()
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                // 仅网络能力变化，IP 未变时不触发扫描
+            }
+        }
+        val ok = runCatching { cm.registerDefaultNetworkCallback(callback) }.isSuccess
+        if (ok) {
+            networkCallback = callback
+        } else {
+            networkWatchJob?.cancel()
+            networkWatchJob = ioScope.launch {
+                var last = localNetworkSignature()
+                while (isActive) {
+                    delay(15_000)
+                    if (myDevice == null) break
+                    val current = localNetworkSignature()
+                    if (current != last) {
+                        last = current
+                        connectMyDeviceNow(auto = true)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopNetworkWatch() {
+        networkWatchJob?.cancel()
+        networkWatchJob = null
+        val callback = networkCallback
+        networkCallback = null
+        if (callback != null) {
+            runCatching {
+                (appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+                    ?.unregisterNetworkCallback(callback)
             }
         }
     }
@@ -1605,7 +1686,8 @@ class InterconnectManager(context: Context, player: PlayerController) {
                                 val host = socket.inetAddress?.hostAddress ?: device.host
                                 val peerName = msg.optString("name").ifBlank { device.name }
                                 val peerId = msg.optString("deviceId").ifBlank { device.deviceId }
-                                onMain {
+                                dbg("requestPair result ok peer=$peerName id=$peerId")
+                                withContext(Dispatchers.Main.immediate) {
                                     outgoingPair = null
                                     if (pairConnection === conn) pairConnection = null
                                     boundPeer = BoundPeer(
@@ -1635,10 +1717,13 @@ class InterconnectManager(context: Context, player: PlayerController) {
                                     outputDeviceId = if (remote) deviceId else peerId
                                     persistBinding()
                                     toast("已与「$peerName」互联")
+                                    dbg("requestPair bound done peer=$peerName mode=$mode")
                                 }
                                 verified = true
                                 socket.soTimeout = 0
+                                dbg("requestPair attach start")
                                 attachSession(conn, clientSide = true)
+                                dbg("requestPair attach done")
                             } else {
                                 when (msg.optString("error")) {
                                     "wrong_code" -> onMain {
@@ -1661,6 +1746,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
                 }
             } catch (t: Throwable) {
                 if (isActive) endedReason = "连接失败：${t.message ?: "未知错误"}"
+                dbgWarn("requestPair error: ${t.javaClass.simpleName}: ${t.message}")
             } finally {
                 if (!verified) {
                     runCatching { conn.close() }
@@ -1724,6 +1810,9 @@ class InterconnectManager(context: Context, player: PlayerController) {
     }
 
     fun cancelOutgoingPair() {
+        // 只取消“用户可见的发起配对”或远程配对；静默的“我的设备”自动连接没有 outgoingPair，
+        // 不能在页面/状态变化时被误取消（会打断 attachSession 导致刚连上就断开）
+        if (outgoingPair == null && !pairingRemote) return
         val wasRemote = pairingRemote
         onMain { outgoingPair = null }
         pairJob?.cancel()
@@ -1938,6 +2027,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
     fun release() {
         discoverable = false
         stopResponder()
+        stopNetworkWatch()
         searchingActive = false
         searchJob?.cancel()
         runCatching { searchSocket?.close() }
@@ -2088,7 +2178,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
             return
         }
         val allowedByMyDevice = myDevice != null && reqDeviceId == myDevice?.deviceId
-        if ((!discoverable && !remoteHosting && !allowedByMyDevice) || boundPeer != null) {
+        if ((!discoverable && !remoteHosting && !allowedByMyDevice && !tempDiscoveryActive()) || boundPeer != null) {
             runCatching {
                 conn.sendJson(JSONObject().apply {
                     put("type", "pair_result")
@@ -2268,6 +2358,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
     }
 
     private suspend fun attachSession(conn: Connection, clientSide: Boolean) {
+        dbg("attachSession enter clientSide=$clientSide peer=${boundPeer?.name} link=$linkState")
         // 一次成功连接全局只记 1 次：只由发起连接的客户端一侧计数
         if (clientSide) stats.incrementConnect()
         val snapshotToSend: PlaybackSnapshot? = withContext(Dispatchers.Main.immediate) {
@@ -2291,6 +2382,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
             val send = mode != InterconnectMode.Independent
             if (send) player.currentSnapshot().copy(revision = ++outgoingRevision) else null
         }
+        dbg("attachSession state set active=${activeSession === conn} link=$linkState peer=${boundPeer?.name}")
         ioScope.launch { readActiveLoop(conn) }
         startPingLoop(conn)
         // 断线/解绑会取消位置轮询，每次建立连接后都要重新启动
@@ -2332,17 +2424,29 @@ class InterconnectManager(context: Context, player: PlayerController) {
     }
 
     private suspend fun readActiveLoop(conn: Connection) {
+        dbg("readActiveLoop start")
         try {
             while (true) {
-                val frame = conn.readFrame() ?: break
-                when (frame) {
-                    is Frame.Json -> handleActiveMessage(conn, frame.obj)
-                    is Frame.Chunk -> handleFileChunk(frame)
+                val frame = conn.readFrame()
+                if (frame == null) {
+                    dbg("readActiveLoop EOF closed=${conn.closed}")
+                    break
+                }
+                try {
+                    when (frame) {
+                        is Frame.Json -> handleActiveMessage(conn, frame.obj)
+                        is Frame.Chunk -> handleFileChunk(frame)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    dbgWarn("handleActiveMessage error type=${(frame as? Frame.Json)?.obj?.optString("type")}: ${t.message}")
                 }
             }
         } finally {
             val wasActive = withContext(Dispatchers.Main.immediate) {
                 if (activeSession === conn) {
+                    dbg("readActiveLoop exit active=true")
                     onConnectionLost(conn)
                     true
                 } else {
@@ -2443,10 +2547,16 @@ class InterconnectManager(context: Context, player: PlayerController) {
                 }
                 dbg("discover responder bind ok port=$DISCOVERY_PORT")
                 responderSocket = socket
+                // 取消/条件失效可能发生在 bind 与赋值之间，补偿关闭避免泄漏阻塞的协程
+                if (!isActive || (!discoverable && myDevice == null)) {
+                    runCatching { socket.close() }
+                    if (responderSocket === socket) responderSocket = null
+                    break
+                }
                 try {
                     val buffer = ByteArray(2048)
                     while (isActive && (discoverable || myDevice != null)) {
-                        socket.soTimeout = 500
+                        // 阻塞等待：不再用 500ms 超时轮询唤醒；退出时由 stopResponder 关闭 socket 打断
                         val packet = DatagramPacket(buffer, buffer.size)
                         try {
                             socket.receive(packet)
@@ -2471,7 +2581,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
                             dbg("discover responder skip self discover")
                             continue
                         }
-                        if (!discoverable && senderId != myDevice?.deviceId) {
+                        if (!discoverable && !tempDiscoveryActive() && senderId != myDevice?.deviceId) {
                             dbg("discover responder skip discover from=$senderId not my device")
                             continue
                         }
@@ -2712,8 +2822,8 @@ class InterconnectManager(context: Context, player: PlayerController) {
                         if (activeSession === conn && myDevice?.deviceId == id) {
                             myDevice = null
                             saveMyDevice()
-                            networkWatchJob?.cancel()
-                            networkWatchJob = null
+                            stopNetworkWatch()
+                            if (!discoverable) stopResponder()
                         }
                     }
                 }

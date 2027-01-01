@@ -15,8 +15,8 @@ android {
         applicationId = "com.rainw.rainwy"
         minSdk = 29
         targetSdk = 36
-        versionCode = 27
-        versionName = "0.5.1"
+        versionCode = 28
+        versionName = "0.5.2"
 
         ndk {
             // 远程互联内置的 EasyTier 原生库只有 arm64 版本

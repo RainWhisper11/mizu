@@ -53,6 +53,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -147,6 +148,9 @@ fun SidebarScaffold(
     onOpenSettings: (() -> Unit)? = null,
     // 手机模式下是否允许左右拖动拉出侧栏：内置网页等需要横向手势的页面要关掉
     drawerGesturesEnabled: Boolean = true,
+    // 临时挂起侧栏拖动（如播放页展开期间）：不改动 draggable 修饰符结构，
+    // 只在手势回调里实时忽略，避免手势进行中修饰符变化把手势打断
+    drawerGestureSuspended: Boolean = false,
     content: @Composable () -> Unit
 ) {
     BoxWithConstraints(
@@ -197,31 +201,37 @@ fun SidebarScaffold(
         } else {
             val scope = rememberCoroutineScope()
             val progress = remember { Animatable(0f) }
+            // 播放页展开等场景实时挂起侧栏拖动：只读状态，不改修饰符结构
+            val suspended by rememberUpdatedState(drawerGestureSuspended)
             // 在组合中读取进度，保证拖动/动画的每一帧都会重组，外层浮层才能逐帧跟随
             val drawerProgressValue = progress.value
             SideEffect { onDrawerProgress(drawerProgressValue) }
             val panelPx = with(LocalDensity.current) { PanelWidth.toPx() }
             val shadowWidthPx = with(LocalDensity.current) { 16.dp.toPx() }
             val dragState = rememberDraggableState { delta ->
-                scope.launch {
-                    progress.snapTo((progress.value + delta / panelPx).coerceIn(0f, 1f))
+                if (!suspended) {
+                    scope.launch {
+                        progress.snapTo((progress.value + delta / panelPx).coerceIn(0f, 1f))
+                    }
                 }
             }
             val dragStartedOpen = remember { mutableStateOf(false) }
             val settle: () -> Unit = {
-                val target = if (dragStartedOpen.value) {
-                    if (progress.value < 1f - SnapThreshold) 0f else 1f
-                } else {
-                    if (progress.value > SnapThreshold) 1f else 0f
-                }
-                scope.launch {
-                    progress.animateTo(
-                        targetValue = target,
-                        animationSpec = spring(
-                            dampingRatio = 0.9f,
-                            stiffness = Spring.StiffnessMediumLow
+                if (!suspended) {
+                    val target = if (dragStartedOpen.value) {
+                        if (progress.value < 1f - SnapThreshold) 0f else 1f
+                    } else {
+                        if (progress.value > SnapThreshold) 1f else 0f
+                    }
+                    scope.launch {
+                        progress.animateTo(
+                            targetValue = target,
+                            animationSpec = spring(
+                                dampingRatio = 0.9f,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
                         )
-                    )
+                    }
                 }
                 Unit
             }
@@ -243,7 +253,9 @@ fun SidebarScaffold(
                     .draggable(
                         state = dragState,
                         orientation = Orientation.Horizontal,
-                        onDragStarted = { dragStartedOpen.value = progress.value > 0.5f },
+                        onDragStarted = {
+                            if (!suspended) dragStartedOpen.value = progress.value > 0.5f
+                        },
                         onDragStopped = { settle() }
                     )
             ) {
@@ -317,7 +329,9 @@ fun SidebarScaffold(
                             Modifier.draggable(
                                 state = dragState,
                                 orientation = Orientation.Horizontal,
-                                onDragStarted = { dragStartedOpen.value = progress.value > 0.5f },
+                                onDragStarted = {
+                                    if (!suspended) dragStartedOpen.value = progress.value > 0.5f
+                                },
                                 onDragStopped = { settle() }
                             )
                         } else {
@@ -349,7 +363,9 @@ fun SidebarScaffold(
                             .draggable(
                                 state = dragState,
                                 orientation = Orientation.Horizontal,
-                                onDragStarted = { dragStartedOpen.value = progress.value > 0.5f },
+                                onDragStarted = {
+                                    if (!suspended) dragStartedOpen.value = progress.value > 0.5f
+                                },
                                 onDragStopped = { settle() }
                             )
                             .pointerInput(Unit) {

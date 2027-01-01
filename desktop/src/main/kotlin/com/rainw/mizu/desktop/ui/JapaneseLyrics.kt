@@ -2,25 +2,13 @@ package com.rainw.mizu.desktop.ui
 
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
-import androidx.compose.ui.text.font.FontVariation
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.intl.LocaleList
-import androidx.compose.ui.text.platform.Font
 
 /**
- * 歌词用日文字体：Noto Sans JP（SIL OFL 1.1）。
- * 主界面仍用 MiSans；只有日文歌词原文切到这套字体，避免同一行里假名是日文、
- * 汉字却落到中文字形。可变字体默认实例偏细，显式选 500（Medium）与 MiSans 常规观感接近。
+ * 歌词用日文区域字体：为控制分发包体积只内嵌 MiSans 两个常用字重（见 AppFonts.kt），
+ * 日文歌词沿用同一套字体并配合 ja-JP 区域设置，不再单独内嵌 Noto Sans JP。
  */
-val JapaneseLyricFontFamily: FontFamily = FontFamily(
-    Font(
-        "fonts/NotoSansJP-VF.ttf",
-        weight = FontWeight.Medium,
-        style = FontStyle.Normal,
-        variationSettings = FontVariation.Settings(FontVariation.weight(500))
-    )
-)
+val JapaneseLyricFontFamily: FontFamily = AppFontFamily
 
 val JapaneseLocale: LocaleList = LocaleList("ja-JP")
 

@@ -1,3 +1,0 @@
-本应用使用 Noto Sans JP 字体渲染日文歌词，版权归 Google 所有。
-Noto Sans JP 采用 SIL Open Font License 1.1 授权，可免费商用，详细条款见：
-https://openfontlicense.org
