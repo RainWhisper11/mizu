@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,6 +32,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -41,6 +43,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -52,6 +56,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.zIndex
@@ -92,7 +97,6 @@ fun PlayerQueuePage(
         initialFirstVisibleItemIndex = currentIndex.coerceIn(0, (queue.size - 1).coerceAtLeast(0))
     )
     val rowHeightPx = with(LocalDensity.current) { OverlayQueueRowHeight.toPx() }
-    val art = rememberAlbumArt(current)
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(heartbeatEnabled) {
@@ -106,34 +110,30 @@ fun PlayerQueuePage(
 
     var dragIndex by remember { mutableIntStateOf(-1) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
+    var dragPointerY by remember { mutableFloatStateOf(0f) }
+    val density = LocalDensity.current
+    val hotZonePx = with(density) { 72.dp.toPx() }
+    val maxAutoScrollSpeed = with(density) { 680.dp.toPx() }
 
-    // 拖到列表上下边缘时自动滚动；列表滚了多少就补偿拖动位移，让鼠标下的行保持不动
+    // 拖到列表上下边缘时自动滚动；上下对称、限速，按实际滚动量补偿拖动位移
     LaunchedEffect(dragIndex) {
         if (dragIndex < 0) return@LaunchedEffect
-        while (isActive) {
-            val info = listState.layoutInfo
-            val item = info.visibleItemsInfo.firstOrNull { it.index == dragIndex }
-            if (item != null) {
-                val visualTop = item.offset + dragOffset
-                val visualBottom = visualTop + item.size
-                val edge = rowHeightPx * 1.1f
-                val scroll = when {
-                    visualTop < info.viewportStartOffset + edge ->
-                        -((info.viewportStartOffset + edge - visualTop) / 4f)
-                            .coerceIn(-rowHeightPx * 0.8f, 0f)
+        autoScrollForDrag(
+            listState = listState,
+            pointerYProvider = { dragPointerY },
+            hotZonePx = hotZonePx,
+            maxSpeedPxPerSec = maxAutoScrollSpeed
+        ) { actual -> dragOffset += actual }
+    }
 
-                    visualBottom > info.viewportEndOffset - edge ->
-                        ((visualBottom - info.viewportEndOffset + edge) / 4f)
-                            .coerceIn(0f, rowHeightPx * 0.8f)
-
-                    else -> 0f
-                }
-                if (scroll != 0f) {
-                    listState.scrollBy(scroll)
-                    dragOffset += scroll
-                }
+    // 拖动位移钳在视口内：排序目标与浮动行显示都用它，指针拖出窗口外时目标停在边界
+    val clampedDragOffset by remember {
+        derivedStateOf {
+            if (dragIndex < 0) {
+                0f
+            } else {
+                clampDragTranslation(listState, dragIndex, rowHeightPx, dragOffset)
             }
-            delay(16)
         }
     }
 
@@ -152,6 +152,8 @@ fun PlayerQueuePage(
                 available: Offset,
                 source: NestedScrollSource
             ): Offset {
+                // 正在拖动队列行排序：绝不让列表到底后的剩余手势带动返回歌词页
+                if (dragIndex >= 0) return if (available.y != 0f) Offset(0f, available.y) else Offset.Zero
                 if (!fingerDown || !pageDragging) return Offset.Zero
                 if (available.y != 0f) {
                     nestedTotal += available.y
@@ -166,6 +168,7 @@ fun PlayerQueuePage(
                 available: Offset,
                 source: NestedScrollSource
             ): Offset {
+                if (dragIndex >= 0) return if (available.y > 0f) Offset(0f, available.y) else Offset.Zero
                 if (available.y <= 0.5f || !fingerDown) return Offset.Zero
                 if (!nestedActive) {
                     nestedActive = true
@@ -186,6 +189,7 @@ fun PlayerQueuePage(
             .fillMaxSize()
             .nestedScroll(nestedConnection)
             .draggable(
+                enabled = dragIndex < 0,
                 state = rememberDraggableState { delta ->
                     // 双向跟手：往回滑时把页面推回队列页（外层会按 0..1 截断）
                     if (delta != 0f) onVerticalDrag(delta)
@@ -218,36 +222,7 @@ fun PlayerQueuePage(
             }
             .padding(horizontal = 20.dp)
     ) {
-        Spacer(modifier = Modifier.height(16.dp))
-        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Text(
-                text = "此处向下轻扫以返回播放界面",
-                color = Color.White.copy(alpha = 0.42f),
-                fontSize = 12.sp
-            )
-        }
-        Spacer(modifier = Modifier.height(18.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            AlbumCover(art = art, size = 42.dp, corner = 6.dp)
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = current.title,
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = current.artist,
-                    color = Color.White.copy(alpha = 0.5f),
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-        Spacer(modifier = Modifier.height(18.dp))
+        Spacer(modifier = Modifier.height(24.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = "${(currentIndex + 1).coerceAtLeast(0)} / ${queue.size}",
@@ -283,54 +258,101 @@ fun PlayerQueuePage(
                 .background(Color.White.copy(alpha = 0.12f))
         )
         Spacer(modifier = Modifier.height(6.dp))
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f).smoothScroll(listState)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clipToBounds()
         ) {
-            items(
-                count = queue.size,
-                key = { index -> "${index}_${queue[index].key}" }
-            ) { index ->
-                val song = queue[index]
-                val targetIndex = if (dragIndex >= 0) {
-                    (dragIndex + (dragOffset / rowHeightPx).roundToInt())
-                        .coerceIn(0, queue.lastIndex)
-                } else {
-                    -1
-                }
-                val shiftTarget = when {
-                    dragIndex < 0 || index == dragIndex -> 0f
-                    dragIndex < targetIndex && index in (dragIndex + 1)..targetIndex -> -rowHeightPx
-                    targetIndex < dragIndex && index in targetIndex until dragIndex -> rowHeightPx
-                    else -> 0f
-                }
-                val shift by animateFloatAsState(
-                    targetValue = shiftTarget,
-                    animationSpec = tween(160),
-                    label = "overlayQueueShift$index"
-                )
-                OverlayQueueRow(
-                    song = song,
-                    current = song.key == current.key,
-                    dragging = dragIndex == index,
-                    dragOffset = if (dragIndex == index) dragOffset else shift,
-                    onDragStart = {
-                        dragIndex = index
-                        dragOffset = 0f
-                    },
-                    onDrag = { dragOffset += it },
-                    onDragEnd = {
-                        if (dragIndex >= 0) {
-                            val target = (dragIndex + (dragOffset / rowHeightPx).roundToInt())
-                                .coerceIn(0, queue.lastIndex)
-                            controller.moveInQueue(dragIndex, target)
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .smoothScroll(listState)
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            dragPointerY = down.position.y
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                dragPointerY = change.position.y
+                                if (!change.pressed) break
+                            }
                         }
-                        dragIndex = -1
-                        dragOffset = 0f
-                    },
-                    onClick = { controller.playFromQueue(song) },
-                    onRemove = { controller.removeFromQueue(song) }
-                )
+                    }
+            ) {
+                items(
+                    count = queue.size,
+                    key = { index -> "${index}_${queue[index].key}" }
+                ) { index ->
+                    val song = queue[index]
+                    val targetIndex = if (dragIndex >= 0) {
+                        (dragIndex + (clampedDragOffset / rowHeightPx).roundToInt())
+                            .coerceIn(0, queue.lastIndex)
+                    } else {
+                        -1
+                    }
+                    val shiftTarget = when {
+                        dragIndex < 0 || index == dragIndex -> 0f
+                        dragIndex < targetIndex && index in (dragIndex + 1)..targetIndex -> -rowHeightPx
+                        targetIndex < dragIndex && index in targetIndex until dragIndex -> rowHeightPx
+                        else -> 0f
+                    }
+                    val shift by animateFloatAsState(
+                        targetValue = shiftTarget,
+                        animationSpec = tween(160),
+                        label = "overlayQueueShift$index"
+                    )
+                    OverlayQueueRow(
+                        song = song,
+                        current = song.key == current.key,
+                        modifier = Modifier
+                            .zIndex(if (dragIndex == index) 1f else 0f)
+                            .graphicsLayer {
+                                // 被拖行原位隐藏，由列表上方浮动的视觉副本显示
+                                if (dragIndex == index) alpha = 0f else translationY = shift
+                            },
+                        onDragStart = {
+                            dragIndex = index
+                            dragOffset = 0f
+                        },
+                        onDrag = { dragOffset += it },
+                        onDragEnd = {
+                            if (dragIndex >= 0) {
+                                val target = (dragIndex + (clampedDragOffset / rowHeightPx).roundToInt())
+                                    .coerceIn(0, queue.lastIndex)
+                                controller.moveInQueue(dragIndex, target)
+                            }
+                            dragIndex = -1
+                            dragOffset = 0f
+                        },
+                        onClick = { controller.playFromQueue(song) },
+                        onRemove = { controller.removeFromQueue(song) }
+                    )
+                }
+            }
+            // 浮动拖动行：独立于 LazyColumn 渲染，列表滚多远都不会被回收而消失；
+            // 显示位置 = 行布局位置 + 钳制后的拖动位移，拖出窗口时停在列表边界
+            val dragSong = queue.getOrNull(dragIndex)
+            val dragItemOffset = if (dragIndex >= 0) {
+                lazyItemViewportOffset(listState, dragIndex, rowHeightPx)
+            } else {
+                null
+            }
+            if (dragSong != null && dragItemOffset != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .offset { IntOffset(0, (dragItemOffset + clampedDragOffset).roundToInt()) }
+                        .fillMaxWidth()
+                ) {
+                    OverlayQueueRow(
+                        song = dragSong,
+                        current = dragSong.key == current.key,
+                        visualOnly = true
+                    )
+                }
             }
         }
         Spacer(modifier = Modifier.height(12.dp))
@@ -477,38 +499,48 @@ private fun OverlayInfoDialog(title: String, message: String, onDismiss: () -> U
 private fun OverlayQueueRow(
     song: com.rainw.mizu.desktop.data.Song,
     current: Boolean,
-    dragging: Boolean,
-    dragOffset: Float,
-    onDragStart: () -> Unit,
-    onDrag: (Float) -> Unit,
-    onDragEnd: () -> Unit,
-    onClick: () -> Unit,
-    onRemove: () -> Unit
+    modifier: Modifier = Modifier,
+    visualOnly: Boolean = false,
+    onDragStart: () -> Unit = {},
+    onDrag: (Float) -> Unit = {},
+    onDragEnd: () -> Unit = {},
+    onClick: () -> Unit = {},
+    onRemove: () -> Unit = {}
 ) {
     val interaction = remember { MutableInteractionSource() }
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .height(OverlayQueueRowHeight)
-            .zIndex(if (dragging) 1f else 0f)
-            .graphicsLayer { translationY = dragOffset }
             .clip(RoundedCornerShape(10.dp))
-            .clickable(
-                interactionSource = interaction,
-                indication = null,
-                onClick = onClick
+            .then(
+                if (visualOnly) {
+                    Modifier
+                } else {
+                    Modifier.clickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        onClick = onClick
+                    )
+                }
             )
-            .pointerInput(song.key) {
-                detectShortLongPressDrag(
-                    onDragStart = { onDragStart() },
-                    onDrag = { change, amount ->
-                        change.consume()
-                        onDrag(amount.y)
-                    },
-                    onDragEnd = { onDragEnd() },
-                    onDragCancel = { onDragEnd() }
-                )
-            }
+            .then(
+                if (visualOnly) {
+                    Modifier
+                } else {
+                    Modifier.pointerInput(song.key) {
+                        detectShortLongPressDrag(
+                            onDragStart = { onDragStart() },
+                            onDrag = { change, amount ->
+                                change.consume()
+                                onDrag(amount.y)
+                            },
+                            onDragEnd = { onDragEnd() },
+                            onDragCancel = { onDragEnd() }
+                        )
+                    }
+                }
+            )
     ) {
         Box(
             modifier = Modifier
@@ -523,14 +555,6 @@ private fun OverlayQueueRow(
                         .background(Color.White.copy(alpha = 0.10f))
                 )
             }
-            PressRipple(
-                interactionSource = interaction,
-                color = Color.Black.copy(alpha = 0.16f),
-                haloColor = Color.Black.copy(alpha = 0.28f),
-                quickFadeMs = 320,
-                fullFadeMs = 480,
-                modifier = Modifier.matchParentSize()
-            )
         }
         Row(
             modifier = Modifier
@@ -559,16 +583,22 @@ private fun OverlayQueueRow(
                 modifier = Modifier
                     .size(36.dp)
                     .clip(RoundedCornerShape(18.dp))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onRemove
+                    .then(
+                        if (visualOnly) {
+                            Modifier
+                        } else {
+                            Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onRemove
+                            )
+                        }
                     ),
                 contentAlignment = Alignment.Center
             ) {
                 GlyphIcon(
                     glyph = Glyph.Remove,
-                    color = Color.White.copy(alpha = 0.5f),
+                    color = Color.White.copy(alpha = if (visualOnly) 0.65f else 0.5f),
                     modifier = Modifier.size(18.dp)
                 )
             }

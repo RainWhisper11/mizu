@@ -36,16 +36,24 @@ class LibraryStore(private val settings: SettingsStore) {
     /** 当前配置的音乐文件夹（只读视图，便于界面显示） */
     val folders: List<String> get() = settings.folders
 
-    /** 排序方式（标题 / 艺术家 / 专辑 / 添加时间） */
+    /** 排序方式：与安卓端保持一致（标题 / 歌手 / 专辑 / 时长 / 添加日期 / 播放次数） */
     enum class Sort(val label: String) {
-        Title("标题"),
-        Artist("艺术家"),
+        Title("标题 A → Z"),
+        TitleDesc("标题 Z → A"),
+        Artist("歌手"),
         Album("专辑"),
-        AddedAt("添加时间")
+        Duration("时长（短 → 长）"),
+        AddedAsc("添加日期（早 → 晚）"),
+        AddedAt("添加日期（晚 → 早）"),
+        PlayCountDesc("播放次数（高 → 低）"),
+        PlayCountAsc("播放次数（低 → 高）")
     }
 
     var sort by mutableStateOf(settings.librarySort)
         private set
+
+    /** 统一统计存储，用于播放次数排序 */
+    var stats: ListenStatsStore? = null
 
     init {
         loadCache()
@@ -56,27 +64,15 @@ class LibraryStore(private val settings: SettingsStore) {
         settings.updateLibrarySort(value)
     }
 
-    private var sortedCacheKey: Pair<List<Song>, Sort>? = null
+    private var sortedCacheKey: Triple<List<Song>, Sort, Int>? = null
     private var sortedCache: List<Song> = emptyList()
 
     val sortedSongs: List<Song>
         get() {
-            val key = songs to sort
+            val statsRev = stats?.revision ?: 0
+            val key = Triple(songs, sort, statsRev)
             if (sortedCacheKey != key) {
-                sortedCache = when (sort) {
-                    Sort.Title -> songs.sortedWith(
-                        compareBy<Song, String>(String.CASE_INSENSITIVE_ORDER) { it.title }
-                    )
-                    Sort.Artist -> songs.sortedWith(
-                        compareBy<Song, String>(String.CASE_INSENSITIVE_ORDER) { it.artist }
-                            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
-                    )
-                    Sort.Album -> songs.sortedWith(
-                        compareBy<Song, String>(String.CASE_INSENSITIVE_ORDER) { it.album }
-                            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
-                    )
-                    Sort.AddedAt -> songs.sortedByDescending { it.addedAtMs }
-                }
+                sortedCache = sortSongs(songs, sort, stats)
                 sortedCacheKey = key
             }
             return sortedCache

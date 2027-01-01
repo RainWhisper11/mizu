@@ -599,6 +599,16 @@ fun App() {
         val historySongs = remember(PlayHistoryStore.entries, library.songs) {
             PlayHistoryStore.resolve(library.songs)
         }
+        // 统计裁剪：媒体库歌曲永久保留，非媒体库歌曲只保留在最近播放记录里的那些
+        LaunchedEffect(library.songs, PlayHistoryStore.entries, OnlineMatchStore.version) {
+            val store = interconnect.stats
+            val keep = HashSet<String>()
+            library.songs.forEach { keep += store.statKey(it) }
+            PlayHistoryStore.entries.forEach { entry ->
+                keep += store.statKeyFromRaw(entry.key, entry.online)
+            }
+            store.prune(keep)
+        }
         // 去除重复歌曲：扫描出结果后弹出确认框
         var dedupeReport by remember { mutableStateOf<DedupeReport?>(null) }
         // 删除时 MediaStore 里别人的文件必须由系统弹窗确认，删完再刷新一次
@@ -676,6 +686,7 @@ fun App() {
         var actionTarget by remember { mutableStateOf<SongActionTarget?>(null) }
         // 单曲删除的二次确认
         var pendingDeleteSong by remember { mutableStateOf<Song?>(null) }
+        var playInfoMessage by remember { mutableStateOf<String?>(null) }
         // 联网歌曲的分享弹窗：分享媒体文件 / 复制分享链接
         var shareDialogSong by remember { mutableStateOf<Song?>(null) }
         // 绑定过网易云数据的本地歌曲分享弹窗：分享媒体文件 / 复制网易云链接
@@ -1005,10 +1016,12 @@ fun App() {
                 navBackward = true
                 openedNeteaseSheet = null
             }
-            // 设置子页面按返回：先回到设置列表
+            // 设置子页面按返回：许可详情回到许可列表，其它回到设置列表
             BackHandler(enabled = current == SaltPage.Settings && settingsSubPage != null) {
                 navBackward = true
-                settingsSubName = null
+                settingsSubName = if (settingsSubName == SettingsSub.LicenseDetail.name) {
+                    SettingsSub.Licenses.name
+                } else null
             }
             // 艺术家页按返回：回到进入前的页面
             BackHandler(enabled = artistName != null) {
@@ -1143,7 +1156,9 @@ fun App() {
                     current == SaltPage.Settings && settingsSubPage != null -> {
                         {
                             navBackward = true
-                            settingsSubName = null
+                            settingsSubName = if (settingsSubName == SettingsSub.LicenseDetail.name) {
+                                SettingsSub.Licenses.name
+                            } else null
                         }
                     }
                     current == SaltPage.Interconnect &&
@@ -1379,8 +1394,10 @@ fun App() {
                         interconnect.connectMyDeviceNow(auto = false)
                     }
                 },
-                // 内置网页登录页需要横向手势，临时关掉侧栏拖动
-                drawerGesturesEnabled = settingsSubPage != SettingsSub.Netease
+                // 内置网页登录页需要横向手势，临时关掉侧栏拖动；
+                // 播放页浮在侧栏之上，标题栏等区域没有消费横向手势时会穿透到下层，
+                // 展开播放页期间一并关掉，避免在播放页顶部横滑意外拉出侧栏
+                drawerGesturesEnabled = settingsSubPage != SettingsSub.Netease && !overlayMounted
             ) {
                 // 整页切换：前进时新页面从右往左滑入，返回时从左往右
                 AnimatedContent(
@@ -1793,10 +1810,18 @@ fun App() {
                             },
                             onHeartbeatEnabledChange = { enabled ->
                                 if (!enabled) player.useHeartbeatMode(false)
-                            }
+                            },
+                            stats = interconnect.stats
                         )
 
-                        SaltPage.About -> AboutPage()
+                        SaltPage.About -> AboutPage(
+                            onOpenLicenses = {
+                                // 与歌词样式入口一致：切到设置页并直接落在开源许可子页
+                                navBackward = false
+                                settingsSubName = SettingsSub.Licenses.name
+                                pageName = SaltPage.Settings.name
+                            }
+                        )
                     }
                     }
                 }
@@ -2589,6 +2614,18 @@ fun App() {
                             }
                         )
                     }
+                    add(
+                        SongAction(Glyph.Info, "播放信息") {
+                            actionTarget = null
+                            val infoSong = song
+                            scope.launch {
+                                val text = withContext(Dispatchers.IO) {
+                                    buildPlayInfoText(context, infoSong, interconnect.stats)
+                                }
+                                playInfoMessage = text
+                            }
+                        }
+                    )
                     // 正在播放的这首歌有假名标注时，允许手改读音
                     if (song.key == player.current?.key && hasFuriganaLines(player.lyrics)) {
                         add(
@@ -2862,6 +2899,14 @@ fun App() {
                         navBackward = false
                         matchFailedOpen = true
                     }
+                )
+            }
+
+            playInfoMessage?.let { info ->
+                MessageDialog(
+                    title = "播放信息",
+                    message = info,
+                    onDismiss = { playInfoMessage = null }
                 )
             }
 

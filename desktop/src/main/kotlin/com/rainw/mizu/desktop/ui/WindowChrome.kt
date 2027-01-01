@@ -107,7 +107,47 @@ fun applyRoundedWindowCorners(window: ComposeWindow) {
     setWindowCornerPreference(window, 2) // 2 = DWMWCP_ROUND
 }
 
+/**
+ * 全屏时关闭 DWM 圆角与窗口描边，退出全屏时恢复：
+ * 否则无边框窗口贴满显示器时四角会被 DWM 裁成圆角、边缘还会保留一圈窗口描边/空隙。
+ */
+fun applyFullscreenWindowAppearance(window: ComposeWindow, fullscreen: Boolean) {
+    setWindowCornerPreference(window, if (fullscreen) 1 else 2) // 1 = DWMWCP_DONOTROUND
+    val handle = window.windowHandle
+    if (handle == 0L) return
+    val api = dwmApi ?: return
+    runCatching {
+        val value = Memory(4).apply {
+            // DWMWA_BORDER_COLOR(34)：0xFFFFFFFE = 不绘制边框，0xFFFFFFFF = 恢复默认
+            setInt(0, if (fullscreen) -2 else -1)
+        }
+        try {
+            api.DwmSetWindowAttribute(handle, 34, value, 4)
+        } finally {
+            value.close()
+        }
+    }
+}
+
 private val WindowBoundsEasing = CubicBezierEasing(0.2f, 0.9f, 0.25f, 1f)
+
+/**
+ * 全屏切换（Main.kt）与 WindowMaximizeController 之间的桥：
+ * 全屏期间挂起普通窗口边界的记录，并向全屏逻辑暴露「最大化前的普通窗口大小」。
+ */
+object WindowStateBridge {
+    /** 全屏期间为 true：挂起普通窗口边界的记录与清除，避免全屏尺寸被当成普通窗口大小 */
+    @Volatile
+    var boundsTrackingSuppressed: Boolean = false
+
+    /** 全屏期间为 true：窗口处于自管全屏，最大化状态监听据此保持 resizable=false */
+    @Volatile
+    var fullscreenActive: Boolean = false
+
+    /** 读取控制器当前记录的普通窗口边界（最大化前的窗口大小）；无记录时返回 null */
+    @Volatile
+    var peekNormalBounds: (() -> java.awt.Rectangle?)? = null
+}
 
 private fun isWindowMaximized(window: ComposeWindow): Boolean {
     return (window.extendedState and Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH
@@ -134,7 +174,16 @@ class WindowMaximizeController internal constructor(
         val nowMaximized = (event.newState and Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH
         maximized = nowMaximized
         setWindowCornerPreference(window, if (nowMaximized) 1 else 2)
-        if (!nowMaximized && !animating) normalBounds = null
+        // 最大化时摘掉缩放边框样式位，屏蔽贴屏幕边缘的拖动改大小；还原时补回
+        NativeWindowFrame.setMaximized(window.windowHandle, nowMaximized)
+        // Compose 的 UndecoratedWindowResizer 在内容边缘放缩放热区、用 Java 层光标并直接改窗口
+        // bounds，完全绕过原生 WndProc 拦截；最大化 / 全屏时关掉 resizable 停用整个 resizer
+        val targetResizable = !nowMaximized && !WindowStateBridge.fullscreenActive
+        if (window.isResizable != targetResizable) {
+            window.isResizable = targetResizable
+            NativeFrameLog.log("resizable -> $targetResizable (maximized=$nowMaximized fullscreen=${WindowStateBridge.fullscreenActive})")
+        }
+        if (!nowMaximized && !animating && !WindowStateBridge.boundsTrackingSuppressed) normalBounds = null
     }
 
     private val componentListener = object : ComponentAdapter() {
@@ -147,17 +196,25 @@ class WindowMaximizeController internal constructor(
         }
     }
 
+    private var normalBoundsLogCount = 0
+
     private fun updateNormalBounds() {
-        if (!maximized && !animating && !isWindowMaximized(window) &&
+        if (!WindowStateBridge.boundsTrackingSuppressed &&
+            !maximized && !animating && !isWindowMaximized(window) &&
             (window.extendedState and Frame.ICONIFIED) == 0 && window.isVisible
         ) {
             normalBounds = Rectangle(window.bounds)
+            if (normalBoundsLogCount < 15) {
+                normalBoundsLogCount++
+                NativeFrameLog.log("记录普通边界 normalBounds=$normalBounds")
+            }
         }
     }
 
     init {
         window.addWindowStateListener(stateListener)
         window.addComponentListener(componentListener)
+        WindowStateBridge.peekNormalBounds = { normalBounds }
     }
 
     private fun workArea(): Rectangle {
@@ -174,6 +231,7 @@ class WindowMaximizeController internal constructor(
     }
 
     fun toggle() {
+        NativeFrameLog.log("toggle maximized=$maximized zoomed=${isWindowMaximized(window)} installed=${NativeWindowFrame.isInstalled(window.windowHandle)} normalBounds=$normalBounds")
         if (NativeWindowFrame.isInstalled(window.windowHandle)) {
             animationJob?.cancel()
             animationJob = null
@@ -219,8 +277,12 @@ class WindowMaximizeController internal constructor(
         }
     }
 
-    /** 最大化状态下拖动标题栏：取消动画并立刻回到普通窗口尺寸，由标题栏继续拖动 */
-    fun restoreForDrag(): Boolean {
+    /**
+     * 最大化状态下拖动标题栏：取消动画并立刻回到普通窗口尺寸，由标题栏继续拖动。
+     * 传入当前鼠标坐标时，会把还原后的窗口摆到鼠标下方（保持光标在标题栏上的相对位置），
+     * 否则窗口会跳回最大化前的位置，出现鼠标按着标题栏却像在拖空气的错位。
+     */
+    fun restoreForDrag(cursorX: Int = -1, cursorY: Int = -1): Boolean {
         if (!isWindowMaximized(window) && !maximized) return false
         animationJob?.cancel()
         animationJob = null
@@ -229,14 +291,38 @@ class WindowMaximizeController internal constructor(
         maximized = false
         val hwnd = window.windowHandle
         val native = NativeWindowFrame.isInstalled(hwnd)
+        val maximizedBounds = Rectangle(window.bounds)
         if (native) {
             // 直接切换为普通窗口，不播放系统还原动画，随后由拖动逻辑接管窗口位置
             transitionResetJob?.cancel()
             NativeWindowFrame.setTransitionsDisabled(hwnd, true)
             window.extendedState = window.extendedState and Frame.MAXIMIZED_BOTH.inv()
         }
-        if (target != null) window.bounds = target
-        normalBounds = target
+        var restored: Rectangle? = null
+        if (target != null) {
+            restored = if (cursorX >= 0 && cursorY >= 0 &&
+                maximizedBounds.width > 0 && maximizedBounds.height > 0
+            ) {
+                val ratioX = ((cursorX - maximizedBounds.x).toFloat() / maximizedBounds.width)
+                    .coerceIn(0f, 1f)
+                // 保持光标在标题栏内的高度偏移（不超过标题栏高度）
+                val offsetY = (cursorY - maximizedBounds.y).coerceIn(0, 40)
+                val work = workArea()
+                var nx = (cursorX - ratioX * target.width).roundToInt()
+                var ny = cursorY - offsetY
+                if (target.width <= work.width) {
+                    nx = nx.coerceIn(work.x, work.x + work.width - target.width)
+                }
+                if (target.height <= work.height) {
+                    ny = ny.coerceIn(work.y, work.y + work.height - target.height)
+                }
+                Rectangle(nx, ny, target.width, target.height)
+            } else {
+                target
+            }
+        }
+        if (restored != null) window.bounds = restored
+        normalBounds = restored
         setWindowCornerPreference(window, 2)
         if (native) {
             transitionResetJob = scope.launch {
@@ -282,6 +368,9 @@ class WindowMaximizeController internal constructor(
         transitionResetJob?.cancel()
         window.removeWindowStateListener(stateListener)
         window.removeComponentListener(componentListener)
+        if (WindowStateBridge.peekNormalBounds != null) {
+            WindowStateBridge.peekNormalBounds = null
+        }
     }
 }
 
@@ -307,11 +396,100 @@ fun DesktopTitleBar(
     onMinimize: () -> Unit,
     onToggleMaximize: () -> Unit,
     onClose: () -> Unit,
-    onRestoreForDrag: () -> Boolean = { false }
+    fullscreen: Boolean = false,
+    onToggleFullscreen: (() -> Unit)? = null,
+    onRestoreForDrag: (Int, Int) -> Boolean = { _, _ -> false }
 ) {
     val currentToggleMaximize by rememberUpdatedState(onToggleMaximize)
     val currentMaximized by rememberUpdatedState(maximized)
+    val currentFullscreen by rememberUpdatedState(fullscreen)
     val currentRestoreForDrag by rememberUpdatedState(onRestoreForDrag)
+    val captionDragModifier = Modifier.pointerInput(window) {
+            val doubleClickInterval = (
+                Toolkit.getDefaultToolkit().getDesktopProperty("awt.multiClickInterval") as? Int
+                )?.toLong() ?: 500L
+            var lastClickTime = 0L
+            var lastClickPosition = Offset.Unspecified
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                if (!currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+                down.consume()
+                if (currentFullscreen) {
+                    // 全屏时标题栏不能拖动窗口，也不响应双击最大化
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        change.consume()
+                        if (!change.pressed) break
+                    }
+                    return@awaitEachGesture
+                }
+                val now = System.currentTimeMillis()
+                val isDoubleClick = now - lastClickTime <= doubleClickInterval &&
+                    lastClickPosition != Offset.Unspecified &&
+                    (down.position - lastClickPosition).getDistance() <= 8.dp.toPx()
+                if (isDoubleClick) {
+                    lastClickTime = 0L
+                    lastClickPosition = Offset.Unspecified
+                    // 等松开再切换，避免切换瞬间丢失抬起事件
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        change.consume()
+                        if (!change.pressed) break
+                    }
+                    currentToggleMaximize()
+                } else {
+                    val startMouse = MouseInfo.getPointerInfo()?.location
+                    if (startMouse != null) {
+                        var restored = !currentMaximized
+                        var originMouseX = startMouse.x
+                        var originMouseY = startMouse.y
+                        var originWindowX = window.x
+                        var originWindowY = window.y
+                        var moved = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            val mouse = MouseInfo.getPointerInfo()?.location
+                            if (mouse != null) {
+                                val dx = mouse.x - originMouseX
+                                val dy = mouse.y - originMouseY
+                                if (!moved && (dx != 0 || dy != 0)) moved = true
+                                if (moved) {
+                                    if (!restored) {
+                                        // 最大化状态下拖动：先还原窗口并让标题栏留在鼠标下方，再以当前位置为基准移动
+                                        currentRestoreForDrag(mouse.x, mouse.y)
+                                        restored = true
+                                        originMouseX = mouse.x
+                                        originMouseY = mouse.y
+                                        originWindowX = window.x
+                                        originWindowY = window.y
+                                    } else {
+                                        window.setLocation(
+                                            originWindowX + dx,
+                                            originWindowY + dy
+                                        )
+                                    }
+                                }
+                            }
+                            change.consume()
+                        }
+                        if (moved) {
+                            lastClickTime = 0L
+                            lastClickPosition = Offset.Unspecified
+                        } else {
+                            lastClickTime = System.currentTimeMillis()
+                            lastClickPosition = down.position
+                        }
+                    }
+                }
+            }
+        }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -327,82 +505,7 @@ fun DesktopTitleBar(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .pointerInput(window) {
-                        val doubleClickInterval = (
-                            Toolkit.getDefaultToolkit().getDesktopProperty("awt.multiClickInterval") as? Int
-                            )?.toLong() ?: 500L
-                        var lastClickTime = 0L
-                        var lastClickPosition = Offset.Unspecified
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            if (!currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
-                            down.consume()
-                            val now = System.currentTimeMillis()
-                            val isDoubleClick = now - lastClickTime <= doubleClickInterval &&
-                                lastClickPosition != Offset.Unspecified &&
-                                (down.position - lastClickPosition).getDistance() <= 8.dp.toPx()
-                            if (isDoubleClick) {
-                                lastClickTime = 0L
-                                lastClickPosition = Offset.Unspecified
-                                // 等松开再切换，避免切换瞬间丢失抬起事件
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                    change.consume()
-                                    if (!change.pressed) break
-                                }
-                                currentToggleMaximize()
-                            } else {
-                                val startMouse = MouseInfo.getPointerInfo()?.location
-                                if (startMouse != null) {
-                                    var restored = !currentMaximized
-                                    var originMouseX = startMouse.x
-                                    var originMouseY = startMouse.y
-                                    var originWindowX = window.x
-                                    var originWindowY = window.y
-                                    var moved = false
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                        if (!change.pressed) {
-                                            change.consume()
-                                            break
-                                        }
-                                        val mouse = MouseInfo.getPointerInfo()?.location
-                                        if (mouse != null) {
-                                            val dx = mouse.x - originMouseX
-                                            val dy = mouse.y - originMouseY
-                                            if (!moved && (dx != 0 || dy != 0)) moved = true
-                                            if (moved) {
-                                                if (!restored) {
-                                                    // 最大化状态下拖动：先还原窗口，再以当前位置为基准移动
-                                                    currentRestoreForDrag()
-                                                    restored = true
-                                                    originMouseX = mouse.x
-                                                    originMouseY = mouse.y
-                                                    originWindowX = window.x
-                                                    originWindowY = window.y
-                                                } else {
-                                                    window.setLocation(
-                                                        originWindowX + dx,
-                                                        originWindowY + dy
-                                                    )
-                                                }
-                                            }
-                                        }
-                                        change.consume()
-                                    }
-                                    if (moved) {
-                                        lastClickTime = 0L
-                                        lastClickPosition = Offset.Unspecified
-                                    } else {
-                                        lastClickTime = System.currentTimeMillis()
-                                        lastClickPosition = down.position
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    .then(captionDragModifier)
                     .padding(start = 22.dp),
                 contentAlignment = Alignment.CenterStart
             ) {
@@ -418,7 +521,9 @@ fun DesktopTitleBar(
                 maximized = maximized,
                 onMinimize = onMinimize,
                 onToggleMaximize = onToggleMaximize,
-                onClose = onClose
+                onClose = onClose,
+                fullscreen = fullscreen,
+                onToggleFullscreen = onToggleFullscreen
             )
         }
         Box(
@@ -440,7 +545,9 @@ fun DesktopWindowControls(
     modifier: Modifier = Modifier,
     onDarkBackground: Boolean = false,
     alpha: Float = 1f,
-    interactive: Boolean = true
+    interactive: Boolean = true,
+    fullscreen: Boolean = false,
+    onToggleFullscreen: (() -> Unit)? = null
 ) {
     Row(
         modifier = modifier
@@ -454,12 +561,22 @@ fun DesktopWindowControls(
             onDarkBackground = onDarkBackground,
             enabled = interactive
         )
-        TitleBarButton(
-            icon = if (maximized) TitleBarIcon.Restore else TitleBarIcon.Maximize,
-            onClick = onToggleMaximize,
-            onDarkBackground = onDarkBackground,
-            enabled = interactive
-        )
+        // 全屏时中间键固定显示为退出全屏，不做最大化/还原切换
+        if (fullscreen && onToggleFullscreen != null) {
+            TitleBarButton(
+                icon = TitleBarIcon.ExitFullscreen,
+                onClick = onToggleFullscreen,
+                onDarkBackground = onDarkBackground,
+                enabled = interactive
+            )
+        } else {
+            TitleBarButton(
+                icon = if (maximized) TitleBarIcon.Restore else TitleBarIcon.Maximize,
+                onClick = onToggleMaximize,
+                onDarkBackground = onDarkBackground,
+                enabled = interactive
+            )
+        }
         TitleBarButton(
             icon = TitleBarIcon.Close,
             onClick = onClose,
@@ -524,7 +641,7 @@ private fun TitleBarButton(
     }
 }
 
-private enum class TitleBarIcon { Minimize, Maximize, Restore, Close }
+private enum class TitleBarIcon { Minimize, Maximize, Restore, Close, ExitFullscreen }
 
 @Composable
 private fun TitleBarIconView(icon: TitleBarIcon, color: Color) {
@@ -569,6 +686,18 @@ private fun TitleBarIconView(icon: TitleBarIcon, color: Color) {
                     cornerRadius = CornerRadius(1.5.dp.toPx()),
                     style = Stroke(stroke)
                 )
+            }
+            TitleBarIcon.ExitFullscreen -> {
+                // 退出全屏：四边箭头指向中心（Material fullscreen_exit 同款语义）
+                val c = size.width / 2f
+                val inset = 2.5.dp.toPx()
+                val len = 3.5.dp.toPx()
+                val cap = StrokeCap.Round
+                // 上、下、左、右各一条指向中心的短线
+                drawLine(color, Offset(c, inset), Offset(c, inset + len), stroke, cap = cap)
+                drawLine(color, Offset(c, size.height - inset), Offset(c, size.height - inset - len), stroke, cap = cap)
+                drawLine(color, Offset(inset, c), Offset(inset + len, c), stroke, cap = cap)
+                drawLine(color, Offset(size.width - inset, c), Offset(size.width - inset - len, c), stroke, cap = cap)
             }
             TitleBarIcon.Close -> {
                 drawLine(

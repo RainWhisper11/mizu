@@ -16,6 +16,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Indication
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.rememberScrollState
@@ -57,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
@@ -669,7 +671,14 @@ private fun SidebarMoreMenu(
     val gapPx = with(density) { 6.dp.toPx() }.roundToInt()
     val light = SaltTheme.colors.background.luminance() > 0.5f
     val fill = if (light) RippleColorLight else Color(0xFF3A3A3C)
+    // 菜单浮在侧栏上方：底色要比侧栏明显亮一档，并加上描边和投影，
+    // 否则会和侧栏底色（暗色 #151515 / 浅色近白）糊成一片，看不出浮层边界
+    val menuShape = RoundedCornerShape(14.dp)
+    val menuBg = if (light) Color.White else Color(0xFF2B2B2E)
+    val menuBorder = if (light) Color.Black.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.10f)
     val slidePx = with(density) { 4.dp.toPx() }
+    // Popup 窗口按内容尺寸裁剪，四周留出投影所需的空白，避免阴影被窗口边缘切掉
+    val shadowPadPx = with(density) { 12.dp.toPx() }.roundToInt()
     val progress = remember { Animatable(0f) }
     LaunchedEffect(visible) {
         if (visible) {
@@ -682,8 +691,8 @@ private fun SidebarMoreMenu(
     }
     Popup(
         alignment = Alignment.TopStart,
-        // 菜单挂在“更多”键正下方，左右对齐
-        offset = IntOffset(0, rowHeightPx + gapPx),
+        // 菜单挂在“更多”键正下方，左右对齐；扣掉投影占用的四周空白
+        offset = IntOffset(-shadowPadPx, rowHeightPx + gapPx - shadowPadPx),
         onDismissRequest = onDismiss,
         properties = PopupProperties(focusable = true)
     ) {
@@ -698,12 +707,15 @@ private fun SidebarMoreMenu(
                     scaleY = 0.90f + 0.10f * p
                     translationY = -(1f - p) * slidePx
                 }
+                .padding(with(density) { 12.dp })
         ) {
             Column(
                 modifier = Modifier
                     .width(with(density) { rowWidthPx.toDp() })
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(SaltTheme.colors.popup)
+                    .shadow(12.dp, menuShape, clip = false)
+                    .clip(menuShape)
+                    .background(menuBg)
+                    .border(1.dp, menuBorder, menuShape)
                     .padding(vertical = 6.dp)
             ) {
                 entries.forEachIndexed { index, entry ->

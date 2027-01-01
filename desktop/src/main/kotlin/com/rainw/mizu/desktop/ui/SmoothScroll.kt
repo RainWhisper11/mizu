@@ -139,7 +139,10 @@ private class SmoothWheelController(
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-fun Modifier.smoothScroll(state: ScrollableState): Modifier {
+fun Modifier.smoothScroll(
+    state: ScrollableState,
+    onUserScroll: (() -> Unit)? = null
+): Modifier {
     val scope = rememberCoroutineScope()
     val controller = remember(state, scope) { SmoothWheelController(state, scope) }
     return this.pointerInput(controller) {
@@ -151,6 +154,8 @@ fun Modifier.smoothScroll(state: ScrollableState): Modifier {
                         var scrollY = 0f
                         event.changes.forEach { scrollY += it.scrollDelta.y }
                         if (scrollY == 0f) continue
+                        // 先通知调用方用户主动滚动（歌词页据此暂停自动跟随并在稍后平滑回归）
+                        onUserScroll?.invoke()
                         val awt = event.awtEventOrNull as? MouseWheelEvent
                         // Compose 把 preciseWheelRotation（单位：格）直接作为 scrollDelta，
                         // 触控板每次只发很小的分数值，必须直接按格数换算，不能用滚轮步进再缩一遍。

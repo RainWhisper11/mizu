@@ -956,6 +956,8 @@ private fun LyricsPage(
     var autoFollowSuspended by remember { mutableStateOf(false) }
     // 本次自动跟随时是否处于手动滑动后的回归阶段
     var pendingReturn by remember { mutableStateOf(false) }
+    // 点击歌词跳转进度时递增，立即结束手动滚动后的暂停并回归自动跟随
+    var followRequest by remember { mutableStateOf(0) }
     LaunchedEffect(lyricDragging) {
         if (lyricDragging) {
             autoFollowSuspended = true
@@ -1057,7 +1059,7 @@ private fun LyricsPage(
     }
 
     // 仅在高亮行切换时回归当前播放行；若用户刚滑动过歌词（2 秒内）则跳过本次回归
-    LaunchedEffect(currentIndex, anchorPx, lyrics) {
+    LaunchedEffect(currentIndex, anchorPx, lyrics, followRequest) {
         if (lyrics == null || !lyrics.synced || anchorPx <= 0 || autoFollowSuspended) {
             return@LaunchedEffect
         }
@@ -1237,6 +1239,10 @@ private fun LyricsPage(
                                     },
                                     onClick = {
                                         if (lyrics.synced && line.timeMs >= 0) {
+                                            // 点歌词跳转进度后立即回归自动跟随，不再等手动滚动后的 2 秒暂停
+                                            autoFollowSuspended = false
+                                            pendingReturn = true
+                                            followRequest++
                                             controller.seekTo(line.timeMs)
                                         }
                                     }

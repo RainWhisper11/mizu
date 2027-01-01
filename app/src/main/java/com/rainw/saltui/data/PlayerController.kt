@@ -197,6 +197,13 @@ class PlayerController(private val context: Context) {
 
     private var sleepJob: Job? = null
 
+    /** 统一统计（由 InterconnectManager 注入） */
+    var stats: ListenStatsStore? = null
+    /** 本机是否负责记录统计：流转非输出端 / 一起听非 leader 为 false，避免共享播放重复记 */
+    var statsLocalRecorder: (() -> Boolean)? = null
+    private var statsPlayCounted = false
+    private var statsLastTickAt = 0L
+
     init {
         // 队列 / 当前歌曲 / 播放模式变化时自动落盘；合并短时间内的连续改动（如拖动排序）。
         // 必须放在所有被 snapshotFlow 读取的状态属性声明之后，否则构造期间会读到未初始化的委托
@@ -404,6 +411,15 @@ class PlayerController(private val context: Context) {
         if (current != null) pause()
     }
 
+    /** 断开互联时调用：清掉一起听延迟起播状态，避免断开后补起播 */
+    fun clearDeferredSyncStart() {
+        synchronized(lock) {
+            deferredStartKey = null
+            pendingResume = false
+            autoPlayWhenPrepared = false
+        }
+    }
+
     /** 外部同步（如网易云一起听）使用：直接继续播放，不经过互联指令拦截 */
     fun resumeForSync() {
         if (current != null) resume()
@@ -417,6 +433,8 @@ class PlayerController(private val context: Context) {
             runCatching { player?.pause() }
         }
         isPlaying = false
+        statsLastTickAt = SystemClock.elapsedRealtime()
+        stats?.flush(notify = true)
         saveState()
         publishMedia()
         notifyChanged()
@@ -508,6 +526,8 @@ class PlayerController(private val context: Context) {
         error = null
         lyrics = null
         loading = false
+        statsPlayCounted = false
+        statsLastTickAt = SystemClock.elapsedRealtime()
         saveState()
         media.updateMetadata(song)
         publishMedia()
@@ -705,6 +725,8 @@ class PlayerController(private val context: Context) {
         lyrics = null
         loading = false
         error = null
+        statsPlayCounted = false
+        stats?.flush(notify = true)
         // 清掉上次播放记录与队列存档，重启后也不会再恢复
         PlaybackStore.save(context, null, 0L)
         PlaybackStore.saveQueue(context, emptyList(), null, playMode, null)
@@ -732,6 +754,42 @@ class PlayerController(private val context: Context) {
         if (now - lastSaveAt > 2000L) saveState()
         // 每秒把进度同步给系统，保证通知 / 锁屏上的进度准确
         publishMedia(repost = false)
+        statsTick()
+    }
+
+    /** 听歌时长与「播放过半记一次」统计；只在本机负责记录时累计 */
+    private fun statsTick() {
+        val store = stats ?: return
+        val now = SystemClock.elapsedRealtime()
+        val song = current
+        val allowed = statsLocalRecorder?.invoke() ?: true
+        val playing = synchronized(lock) { player != null && prepared && isPlaying }
+        if (song == null || !allowed || !playing) {
+            statsLastTickAt = now
+            return
+        }
+        val delta = (now - statsLastTickAt).coerceIn(0L, 2000L)
+        statsLastTickAt = now
+        if (delta > 0L) store.addListenMs(delta)
+        if (!statsPlayCounted) {
+            val total = durationMs.takeIf { it > 0L } ?: song.durationMs
+            if (total > 0L && positionMs >= total / 2L) {
+                statsPlayCounted = true
+                store.recordPlay(store.statKey(song))
+            }
+        }
+    }
+
+    /** 播完时兜底记一次（例如时长未知或刚过一半就结束时） */
+    private fun statsOnCompletion() {
+        val store = stats ?: return
+        val song = current ?: return
+        val allowed = statsLocalRecorder?.invoke() ?: true
+        if (!allowed) return
+        if (!statsPlayCounted) {
+            statsPlayCounted = true
+            store.recordPlay(store.statKey(song))
+        }
     }
 
     /** 高频刷新歌词位置：不落盘，也不影响进度条用的 positionMs */
@@ -775,6 +833,7 @@ class PlayerController(private val context: Context) {
     fun currentLyricLine(leadMs: Long = 0L): String? = currentLyric(leadMs)?.text
 
     fun release() {
+        stats?.flush(notify = true)
         saveState()
         lyricJob?.cancel()
         sleepJob?.cancel()
@@ -805,12 +864,14 @@ class PlayerController(private val context: Context) {
             }
         }
         if (started) {
+            statsLastTickAt = SystemClock.elapsedRealtime()
             publishMedia()
             notifyChanged()
         }
     }
 
     private fun start(song: Song, autoPlay: Boolean = true, startAtMs: Long = 0L) {
+        stats?.flush(notify = true)
         // 用户已开始播放新内容：之后的队列变化都要落盘
         persistReady = true
         currentStartSilent = applyingRemote || applyingTogether
@@ -827,6 +888,8 @@ class PlayerController(private val context: Context) {
         error = null
         lyrics = null
         loading = false
+        statsPlayCounted = false
+        statsLastTickAt = SystemClock.elapsedRealtime()
         saveState()
         media.updateMetadata(song)
         publishMedia()
@@ -1124,6 +1187,7 @@ class PlayerController(private val context: Context) {
                                 }
                             }
                         }
+                        if (startedNow) statsLastTickAt = SystemClock.elapsedRealtime()
                         // 准备完成后才能拿到真实时长，补一次系统媒体信息
                         media.updateMetadata(song, durationMs)
                         publishMedia()
@@ -1131,6 +1195,7 @@ class PlayerController(private val context: Context) {
                     }
                 }
                 mp.setOnCompletionListener {
+                    statsOnCompletion()
                     // 定时停止选了「延长到整首歌播完」：这首放完就停，不再切下一首
                     if (stopAtTrackEnd) {
                         stopAtTrackEnd = false
@@ -1143,6 +1208,8 @@ class PlayerController(private val context: Context) {
                     if (playMode == PlayMode.RepeatOne) {
                         positionMs = 0L
                         lyricPositionMs = 0L
+                        statsPlayCounted = false
+                        statsLastTickAt = SystemClock.elapsedRealtime()
                         synchronized(lock) {
                             runCatching {
                                 player?.seekTo(0)

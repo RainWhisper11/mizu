@@ -4,7 +4,10 @@ package com.rainw.mizu.desktop
 
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.awt.ComposeWindow
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -28,11 +31,15 @@ import com.rainw.mizu.desktop.ui.TextInputFocusTracker
 import com.rainw.mizu.desktop.ui.NativeWindowFrame
 import com.rainw.mizu.desktop.ui.PlayerShortcutAction
 import com.rainw.mizu.desktop.ui.PlayerShortcutFeedback
+import com.rainw.mizu.desktop.ui.applyFullscreenWindowAppearance
 import com.rainw.mizu.desktop.ui.applyRoundedWindowCorners
+import com.rainw.mizu.desktop.ui.WindowsAppIdentity
 import com.sun.jna.Library
 import com.sun.jna.Native
+import kotlinx.coroutines.delay
 import java.awt.Dimension
 import java.awt.Frame
+import java.awt.Rectangle
 import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -134,6 +141,8 @@ private fun focusMainWindow(window: ComposeWindow) {
 }
 
 fun main() {
+    // 必须在创建任何窗口之前设置显式 AUMID，否则 Windows 媒体浮层显示“未知应用”
+    WindowsAppIdentity.apply()
     // 单实例：已有进程在运行时把激活请求发给它并退出，避免出现多个主窗口
     val clientChannel = runCatching {
         FileChannel.open(
@@ -168,6 +177,60 @@ fun main() {
         application {
             val state = remember { DesktopState() }
             val windowState = rememberWindowState(size = DpSize(1120.dp, 760.dp))
+            // 自管全屏（不交给 Compose 的 WindowPlacement.Fullscreen）：保存进入前的窗口位置/状态，
+            // 覆盖整个显示器（含任务栏区域）并关闭 DWM 圆角与边框，避免全屏时四周留缝和圆角。
+            var fullscreen by remember { mutableStateOf(false) }
+            val fullscreenSaved = remember { arrayOfNulls<Any>(2) }
+            val toggleFullscreen: () -> Unit = {
+                val win = primaryWindow.get()
+                if (win != null) {
+                    if (!fullscreen) {
+                        val monitorBounds = runCatching { win.graphicsConfiguration?.bounds }.getOrNull()
+                            ?: Rectangle(0, 0, 1920, 1080)
+                        val wasMaximized = (win.extendedState and Frame.MAXIMIZED_BOTH) == Frame.MAXIMIZED_BOTH
+                        // 最大化状态下进全屏：记住最大化前的普通窗口大小，
+                        // 退出全屏时直接回到该大小，而不是回退到最大化状态
+                        val preFullscreenBounds = if (wasMaximized) {
+                            com.rainw.mizu.desktop.ui.WindowStateBridge.peekNormalBounds?.invoke()
+                                ?: Rectangle(win.bounds)
+                        } else {
+                            Rectangle(win.bounds)
+                        }
+                        fullscreenSaved[0] = preFullscreenBounds
+                        fullscreenSaved[1] = win.extendedState
+                        // 全屏期间挂起普通边界记录，避免全屏尺寸被 WindowMaximizeController 记成普通窗口大小
+                        com.rainw.mizu.desktop.ui.WindowStateBridge.boundsTrackingSuppressed = true
+                        com.rainw.mizu.desktop.ui.WindowStateBridge.fullscreenActive = true
+                        // 关掉 resizable：Compose 的 UndecoratedWindowResizer 缩放热区随之停用
+                        win.isResizable = false
+                        com.rainw.mizu.desktop.ui.NativeFrameLog.log("全屏进入 saved=$preFullscreenBounds wasMaximized=$wasMaximized monitor=$monitorBounds")
+                        if (wasMaximized) {
+                            win.extendedState = win.extendedState and Frame.MAXIMIZED_BOTH.inv()
+                        }
+                        applyFullscreenWindowAppearance(win, true)
+                        com.rainw.mizu.desktop.ui.NativeWindowFrame.setResizeLocked(win.windowHandle, true)
+                        win.isAlwaysOnTop = true
+                        win.bounds = monitorBounds
+                        win.toFront()
+                        win.requestFocus()
+                        fullscreen = true
+                    } else {
+                        applyFullscreenWindowAppearance(win, false)
+                        com.rainw.mizu.desktop.ui.NativeWindowFrame.setResizeLocked(win.windowHandle, false)
+                        win.isAlwaysOnTop = false
+                        com.rainw.mizu.desktop.ui.WindowStateBridge.fullscreenActive = false
+                        // 退出全屏一律回到普通窗口：最大化前进的全屏，回到最大化前的普通窗口大小
+                        val savedBounds = fullscreenSaved[0] as? Rectangle
+                        com.rainw.mizu.desktop.ui.NativeFrameLog.log("全屏退出 saved=$savedBounds current=${win.bounds}")
+                        if (savedBounds != null) win.bounds = savedBounds
+                        win.isResizable = true
+                        win.toFront()
+                        win.requestFocus()
+                        com.rainw.mizu.desktop.ui.WindowStateBridge.boundsTrackingSuppressed = false
+                        fullscreen = false
+                    }
+                }
+            }
             val trayIconRef = remember { AtomicReference<NativeTrayHandle?>(null) }
             val quitApp: () -> Unit = {
                 runCatching { state.player.release() }
@@ -195,6 +258,14 @@ fun main() {
                 // 空格键全局暂停 / 播放：在预览阶段拦截，避免被当前聚焦的按钮或列表项当成“选中”
                 onPreviewKeyEvent = { event ->
                     if (event.type == KeyEventType.KeyDown &&
+                        event.key == Key.F11 &&
+                        !event.isCtrlPressed &&
+                        !event.isAltPressed &&
+                        !event.isMetaPressed
+                    ) {
+                        toggleFullscreen()
+                        true
+                    } else if (event.type == KeyEventType.KeyDown &&
                         event.key == Key.Spacebar &&
                         !event.isCtrlPressed &&
                         !event.isAltPressed &&
@@ -238,8 +309,13 @@ fun main() {
                 LaunchedEffect(Unit) {
                     primaryWindow.set(window)
                     window.minimumSize = Dimension(900, 620)
-                    // 补齐原生标题栏样式位并接管 WndProc，使最大化/还原/最小化走 Windows 原生动画
-                    NativeWindowFrame.install(window.windowHandle)
+                    // 补齐原生标题栏样式位并接管 WndProc，使最大化/还原/最小化/双击标题栏走 Windows 原生动画
+                    var attempts = 0
+                    while (!NativeWindowFrame.isInstalled(window.windowHandle) && attempts < 50) {
+                        if (NativeWindowFrame.install(window.windowHandle)) break
+                        delay(50)
+                        attempts++
+                    }
                     applyRoundedWindowCorners(window)
                     if (pendingActivate.getAndSet(false)) {
                         focusMainWindow(window)
@@ -256,7 +332,13 @@ fun main() {
                         runCatching { trayIconRef.getAndSet(null)?.remove() }
                     }
                 }
-                DesktopApp(state, window = window, onCloseWindow = { handleClose(window) })
+                DesktopApp(
+                    state,
+                    window = window,
+                    fullscreen = fullscreen,
+                    onToggleFullscreen = toggleFullscreen,
+                    onCloseWindow = { handleClose(window) }
+                )
             }
         }
     } finally {

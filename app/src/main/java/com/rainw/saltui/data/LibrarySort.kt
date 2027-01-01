@@ -16,13 +16,24 @@ enum class SortMode(val label: String) {
     AlbumAsc("专辑"),
     DurationAsc("时长（短 → 长）"),
     AddedAsc("添加日期（早 → 晚）"),
-    AddedDesc("添加日期（晚 → 早）")
+    AddedDesc("添加日期（晚 → 早）"),
+    PlayCountDesc("播放次数（高 → 低）"),
+    PlayCountAsc("播放次数（低 → 高）")
 }
 
 fun sortSongs(songs: List<Song>, mode: SortMode): List<Song> {
     val byTitle = compareBy(String.CASE_INSENSITIVE_ORDER) { song: Song -> song.title }
     val byArtist = compareBy(String.CASE_INSENSITIVE_ORDER) { song: Song -> song.artist }
     val byAlbum = compareBy(String.CASE_INSENSITIVE_ORDER) { song: Song -> song.album }
+    val stats = ListenStatsAccess.store
+    val playCounts: Map<Song, Long> = if (stats != null &&
+        (mode == SortMode.PlayCountDesc || mode == SortMode.PlayCountAsc)
+    ) {
+        songs.associateWith { song -> stats.totalPlayCount(stats.statKey(song)) }
+    } else {
+        emptyMap()
+    }
+    fun playCountOf(song: Song): Long = playCounts[song] ?: 0L
     return when (mode) {
         SortMode.TitleAsc -> songs.sortedWith(byTitle)
         SortMode.TitleDesc -> songs.sortedWith(byTitle.reversed())
@@ -33,6 +44,12 @@ fun sortSongs(songs: List<Song>, mode: SortMode): List<Song> {
         SortMode.AddedAsc -> songs.sortedWith(compareBy<Song> { it.addedAtMs }.then(byTitle))
         SortMode.AddedDesc -> songs.sortedWith(
             compareByDescending<Song> { it.addedAtMs }.then(byTitle)
+        )
+        SortMode.PlayCountDesc -> songs.sortedWith(
+            compareByDescending<Song> { playCountOf(it) }.then(byTitle)
+        )
+        SortMode.PlayCountAsc -> songs.sortedWith(
+            compareBy<Song> { playCountOf(it) }.then(byTitle)
         )
     }
 }

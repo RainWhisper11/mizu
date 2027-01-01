@@ -237,12 +237,13 @@ private fun lyricRowSpacingDp(
     progress: Float,
     hasTranslation: Boolean,
     hiddenGap: Float,
-    lineSpacing: Float
-): Float = if (hasTranslation) {
+    lineSpacing: Float,
+    extraSpacing: Float = 0f
+): Float = (if (hasTranslation) {
     hiddenGap + (lineSpacing - hiddenGap) * progress.coerceIn(0f, 1f)
 } else {
     11f
-}
+}) + extraSpacing
 
 /**
  * 歌词行的上下间距：只在布局阶段读取译文进度，避免动画期间每个可见行重组。
@@ -253,10 +254,11 @@ private fun Modifier.lyricRowSpacing(
     hasTranslation: Boolean,
     hiddenGap: Float,
     lineSpacing: Float,
-    hasRuby: Boolean
+    hasRuby: Boolean,
+    extraSpacing: Float = 0f
 ): Modifier = layout { measurable, constraints ->
     val p = progress().coerceIn(0f, 1f)
-    val spacing = lyricRowSpacingDp(p, hasTranslation, hiddenGap, lineSpacing)
+    val spacing = lyricRowSpacingDp(p, hasTranslation, hiddenGap, lineSpacing, extraSpacing)
     val growTop = if (hasRuby) 0f else minOf(6f, spacing).coerceAtLeast(0f)
     val growBottom = minOf(6f, spacing).coerceAtLeast(0f)
     val top = (spacing - growTop).dp.roundToPx()
@@ -279,10 +281,11 @@ private fun Modifier.lyricPressPadding(
     hasTranslation: Boolean,
     hiddenGap: Float,
     lineSpacing: Float,
-    hasRuby: Boolean
+    hasRuby: Boolean,
+    extraSpacing: Float = 0f
 ): Modifier = layout { measurable, constraints ->
     val p = progress().coerceIn(0f, 1f)
-    val spacing = lyricRowSpacingDp(p, hasTranslation, hiddenGap, lineSpacing)
+    val spacing = lyricRowSpacingDp(p, hasTranslation, hiddenGap, lineSpacing, extraSpacing)
     val growTop = if (hasRuby) 0f else minOf(6f, spacing).coerceAtLeast(0f)
     val growBottom = minOf(6f, spacing).coerceAtLeast(0f)
     val top = growTop.dp.roundToPx()
@@ -578,71 +581,98 @@ fun PlayerScreen(
         }
 
         PlayerLayoutMode.Tablet -> {
-            // 平板：左侧封面下方是控件，右侧始终显示歌词
-            Row(modifier = modifier.fillMaxSize()) {
-                Column(
-                    modifier = Modifier
-                        .weight(PlayerTabletLeftWeight)
-                        .fillMaxHeight()
-                ) {
-                    PlayerHeader(
-                        song = song,
-                        onArtistClick = onArtistClick,
-                        headerAlpha = chromeAlpha,
-                        interactive = interactive,
-                        compact = true,
-                        onClose = onClose
-                    )
-                    Box(
+            // 平板：左侧封面下方是控件，右侧始终显示歌词。
+            // 实测窗口像素 1680×1140 仍处于舒适区，2155×1393 左右开始明显需要更多留白；
+            // 这里按物理像素判断（不受 Windows 显示缩放影响），1680×1140 及以下 large 恒为 0，
+            // 布局与原来完全一致；到约 2155×1393 时 large≈1，增加留白、限制封面，行距只略放宽。
+            BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+                val densityScale = LocalDensity.current.density
+                val widthPx = maxWidth.value * densityScale
+                val heightPx = maxHeight.value * densityScale
+                val extraWidth = ((widthPx - 1680f) / 475f).coerceAtLeast(0f)
+                val extraHeight = ((heightPx - 1140f) / 253f).coerceAtLeast(0f)
+                val large = maxOf(extraWidth, extraHeight).coerceIn(0f, 1.5f)
+                val coverWidthFraction = (0.86f - 0.16f * large).coerceAtLeast(0.62f)
+                val coverHeightFraction = (0.94f - 0.10f * large).coerceAtLeast(0.79f)
+                Row(modifier = Modifier.fillMaxSize()) {
+                    Column(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f)
-                            .graphicsLayer { alpha = contentAlpha.value }
+                            .weight(PlayerTabletLeftWeight)
+                            .fillMaxHeight()
                     ) {
-                        CoverPage(
+                        PlayerHeader(
                             song = song,
-                            loading = controller.loading,
-                            widthFraction = 0.86f
+                            onArtistClick = onArtistClick,
+                            headerAlpha = chromeAlpha,
+                            interactive = interactive,
+                            compact = true,
+                            onClose = onClose,
+                            extraTopPadding = (large * 14f).dp,
+                            extraHorizontalPadding = (large * 12f).dp
                         )
-                    }
-                    PlayerBottom(
-                        controller = controller,
-                        song = song,
-                        onOpenQueue = onOpenQueue,
-                        onMore = onMore,
-                        onArtistClick = onArtistClick,
-                        onOpenComments = onOpenComments,
-                        onOpenSleepTimer = onOpenSleepTimer,
-                        chromeAlpha = chromeAlpha,
-                        interactive = interactive,
-                        onToggleImmersive = toggleImmersive
-                    )
-                }
-                BoxWithConstraints(
-                    modifier = Modifier
-                        .weight(PlayerTabletRightWeight)
-                        .fillMaxHeight()
-                        .clipToBounds()
-                ) {
-                    val paneHeightPx = constraints.maxHeight.toFloat()
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            // 平板队列只从右侧歌词区滑入：歌词区上移，左侧封面保持不动
-                            .offset { IntOffset(0, -(queueProgress() * paneHeightPx).roundToInt()) }
-                    ) {
-                        LyricsPage(
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .graphicsLayer { alpha = contentAlpha.value }
+                        ) {
+                            CoverPage(
+                                song = song,
+                                loading = controller.loading,
+                                widthFraction = coverWidthFraction,
+                                heightFraction = coverHeightFraction,
+                                metaBottomExtra = (large * 14f).dp
+                            )
+                        }
+                        PlayerBottom(
                             controller = controller,
-                            onOpenLyricStyle = onOpenLyricStyle,
-                            showTranslation = showLyricTranslation,
-                            onToggleTranslation = onToggleLyricTranslation,
-                            dragModifier = lyricDragModifier,
+                            song = song,
+                            onOpenQueue = onOpenQueue,
+                            onMore = onMore,
+                            onArtistClick = onArtistClick,
+                            onOpenComments = onOpenComments,
+                            onOpenSleepTimer = onOpenSleepTimer,
                             chromeAlpha = chromeAlpha,
                             interactive = interactive,
+                            onToggleImmersive = toggleImmersive,
+                            horizontalPadding = 24.dp + (large * 18f).dp,
+                            bottomPaddingExtra = (large * 14f).dp
+                        )
+                    }
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .weight(PlayerTabletRightWeight)
+                            .fillMaxHeight()
+                            .clipToBounds()
+                    ) {
+                        val paneHeightPx = constraints.maxHeight.toFloat()
+                        Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .graphicsLayer { alpha = contentAlpha.value }
-                        )
+                                // 平板队列只从右侧歌词区滑入：歌词区上移，左侧封面保持不动
+                                .offset { IntOffset(0, -(queueProgress() * paneHeightPx).roundToInt()) }
+                        ) {
+                            LyricsPage(
+                                controller = controller,
+                                onOpenLyricStyle = onOpenLyricStyle,
+                                showTranslation = showLyricTranslation,
+                                onToggleTranslation = onToggleLyricTranslation,
+                                dragModifier = lyricDragModifier,
+                                chromeAlpha = chromeAlpha,
+                                interactive = interactive,
+                                extraSidePadding = (large * 18f).dp,
+                                // 大窗口行距只比原来略宽一点，不再把可见歌词拉稀
+                                extraLineSpacing = large * 3f,
+                                // 上下留白加大，收窄歌词区域的有效垂直高度
+                                extraTopPadding = (large * 36f).dp,
+                                extraBottomPadding = (large * 26f).dp,
+                                // 边界淡出衰减更慢（过渡带更宽）
+                                fadeSpan = 32.dp + (large * 36f).dp,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer { alpha = contentAlpha.value }
+                            )
+                        }
                     }
                 }
             }
@@ -662,10 +692,12 @@ private fun PlayerHeader(
     showLyricsToggle: Boolean = false,
     lyricsShown: Boolean = false,
     onToggleLyrics: () -> Unit = {},
-    onClose: (() -> Unit)? = null
+    onClose: (() -> Unit)? = null,
+    extraTopPadding: Dp = 0.dp,
+    extraHorizontalPadding: Dp = 0.dp
 ) {
     // 桌面端没有系统状态栏，标题栏顶部留出舒适的窗口边距
-    val topPadding = if (compact) 18.dp else 48.dp
+    val topPadding = (if (compact) 18.dp else 48.dp) + extraTopPadding
 
     Row(
         modifier = Modifier
@@ -675,12 +707,12 @@ private fun PlayerHeader(
                     landscape -> 20.dp
                     compact -> 18.dp
                     else -> 24.dp
-                },
+                } + extraHorizontalPadding,
                 end = when {
                     landscape -> 32.dp
                     compact -> 12.dp
                     else -> 24.dp
-                },
+                } + extraHorizontalPadding,
                 top = topPadding
             )
             .graphicsLayer { alpha = headerAlpha },
@@ -794,7 +826,9 @@ private fun CoverPage(
     song: Song,
     loading: Boolean,
     widthFraction: Float = 0.75f,
-    showMeta: Boolean = true
+    showMeta: Boolean = true,
+    heightFraction: Float = 0.94f,
+    metaBottomExtra: Dp = 0.dp
 ) {
     val art = rememberAlbumArt(song)
     Column(modifier = Modifier.fillMaxSize()) {
@@ -803,7 +837,7 @@ private fun CoverPage(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center
             ) {
-                val cardSize = minOf(maxWidth * widthFraction, maxHeight * 0.94f)
+                val cardSize = minOf(maxWidth * widthFraction, maxHeight * heightFraction)
                 Box(
                     modifier = Modifier
                         .size(cardSize)
@@ -832,7 +866,7 @@ private fun CoverPage(
                     maxLines = 1
                 )
             }
-            Spacer(modifier = Modifier.height(22.dp))
+            Spacer(modifier = Modifier.height(22.dp + metaBottomExtra))
         }
     }
 }
@@ -854,13 +888,19 @@ private fun LyricsPage(
     dragModifier: Modifier = Modifier,
     chromeAlpha: Float = 1f,
     interactive: Boolean = true,
+    extraSidePadding: Dp = 0.dp,
+    extraLineSpacing: Float = 0f,
+    extraTopPadding: Dp = 0.dp,
+    extraBottomPadding: Dp = 0.dp,
+    fadeSpan: Dp = 32.dp,
     modifier: Modifier = Modifier
 ) {
     val style = LyricStyleHolder.style
     val lyrics = controller.lyrics
     val position = controller.lyricPositionMs + style.leadMs
-    // 桌面 pad 布局固定用输入设置的歌词行间距
+    // 桌面 pad 布局固定用输入设置的歌词行间距；大窗口额外增加行距以减少可见歌词行数
     val activeLineSpacing = style.lineSpacing
+    val sidePaddingDp = style.sidePadding.dp + extraSidePadding
     // 译文展开进度：自定义驱动动画，便于每帧在布局前同步补偿滚动位置
     val translationAnim = remember { Animatable(if (showTranslation) 1f else 0f) }
     val translationProgress: () -> Float = remember(translationAnim) {
@@ -872,6 +912,16 @@ private fun LyricsPage(
     var autoFollowSuspended by remember { mutableStateOf(false) }
     // 本次自动跟随时是否处于手动滑动后的回归阶段
     var pendingReturn by remember { mutableStateOf(false) }
+    // 桌面端歌词主要用滚轮 / 触控板滚动，collectIsDraggedAsState 感知不到，
+    // 由 smoothScroll 回调用户滚动事件，同样暂停 2 秒后恢复跟随并播放回归动画。
+    var userScrollSeq by remember { mutableStateOf(0) }
+    // 点击歌词跳转进度时递增，立即结束手动滚动后的暂停并回归自动跟随
+    var followRequest by remember { mutableStateOf(0) }
+    fun noteUserScroll() {
+        autoFollowSuspended = true
+        pendingReturn = true
+        userScrollSeq++
+    }
     LaunchedEffect(lyricDragging) {
         if (lyricDragging) {
             autoFollowSuspended = true
@@ -880,6 +930,11 @@ private fun LyricsPage(
             delay(2000)
             autoFollowSuspended = false
         }
+    }
+    LaunchedEffect(userScrollSeq) {
+        if (userScrollSeq == 0) return@LaunchedEffect
+        delay(2000)
+        autoFollowSuspended = false
     }
     var anchorPx by remember { mutableStateOf(0) }
     var viewportPx by remember { mutableStateOf(0) }
@@ -913,7 +968,7 @@ private fun LyricsPage(
         val hasRuby = rowHasRuby[lineIndex] == true
         fun heightAt(progress: Float): Int {
             val p = progress.coerceIn(0f, 1f)
-            val spacing = lyricRowSpacingDp(p, true, hiddenGap, activeLineSpacing)
+            val spacing = lyricRowSpacingDp(p, true, hiddenGap, activeLineSpacing, extraLineSpacing)
             val growTop = if (hasRuby) 0f else minOf(6f, spacing).coerceAtLeast(0f)
             val growBottom = minOf(6f, spacing).coerceAtLeast(0f)
             val translationHeight = (natural * p).roundToInt()
@@ -973,7 +1028,7 @@ private fun LyricsPage(
     }
 
     // 仅在高亮行切换时回归当前播放行；若用户刚滑动过歌词（2 秒内）则跳过本次回归
-    LaunchedEffect(currentIndex, anchorPx, lyrics) {
+    LaunchedEffect(currentIndex, anchorPx, lyrics, followRequest) {
         if (lyrics == null || !lyrics.synced || anchorPx <= 0 || autoFollowSuspended) {
             return@LaunchedEffect
         }
@@ -1066,7 +1121,7 @@ private fun LyricsPage(
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             // 标题作者行到歌词淡出区上缘留一点距离
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(12.dp + extraTopPadding))
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1078,22 +1133,23 @@ private fun LyricsPage(
                     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                     .drawWithContent {
                         drawContent()
-                        // 顶部较快地渐隐到背景
+                        val fadePx = fadeSpan.toPx().coerceAtMost(size.height / 2f)
+                        // 顶部渐隐到背景；大窗口过渡带更宽，衰减更平缓
                         drawRect(
                             brush = Brush.verticalGradient(
                                 0f to Color.Transparent,
                                 1f to Color.Black,
                                 startY = 0f,
-                                endY = 32.dp.toPx()
+                                endY = fadePx
                             ),
                             blendMode = BlendMode.DstIn
                         )
-                        // 底部较快地渐隐到背景
+                        // 底部渐隐到背景
                         drawRect(
                             brush = Brush.verticalGradient(
                                 0f to Color.Black,
                                 1f to Color.Transparent,
-                                startY = size.height - 32.dp.toPx(),
+                                startY = size.height - fadePx,
                                 endY = size.height
                             ),
                             blendMode = BlendMode.DstIn
@@ -1111,10 +1167,11 @@ private fun LyricsPage(
                 } else {
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxSize().then(dragModifier).smoothScroll(listState),
+                        modifier = Modifier.fillMaxSize().then(dragModifier)
+                            .smoothScroll(listState) { noteUserScroll() },
                         contentPadding = PaddingValues(
-                            start = style.sidePadding.dp,
-                            end = style.sidePadding.dp
+                            start = sidePaddingDp,
+                            end = sidePaddingDp
                         )
                     ) {
                         // 首尾占位：让第一行/最后一行也能停在锚点上（用真实 item，偏移更可靠）。
@@ -1143,6 +1200,7 @@ private fun LyricsPage(
                                     selected = index == currentIndex,
                                     style = style,
                                     lineSpacing = activeLineSpacing,
+                                    baseExtraSpacing = extraLineSpacing,
                                     translationProgress = translationProgress,
                                     onTranslationNaturalHeight = { height ->
                                         translationExtraPx[index] = height
@@ -1152,6 +1210,10 @@ private fun LyricsPage(
                                     },
                                     onClick = {
                                         if (lyrics.synced && line.timeMs >= 0) {
+                                            // 点歌词跳转进度后立即回归自动跟随，不再等手动滚动后的 2 秒暂停
+                                            autoFollowSuspended = false
+                                            pendingReturn = true
+                                            followRequest++
                                             controller.seekTo(line.timeMs)
                                         }
                                     }
@@ -1177,14 +1239,14 @@ private fun LyricsPage(
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
-                            .width(style.sidePadding.dp)
+                            .width(sidePaddingDp)
                             .then(dragModifier)
                     )
                     Spacer(modifier = Modifier.weight(1f))
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
-                            .width(style.sidePadding.dp)
+                            .width(sidePaddingDp)
                             .then(dragModifier)
                     )
                 }
@@ -1195,10 +1257,10 @@ private fun LyricsPage(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(
-                        start = style.sidePadding.dp,
+                        start = sidePaddingDp,
                         // 横屏译文开关再往左收一点，避免贴右边缘太近
-                        end = style.sidePadding.dp,
-                        bottom = 7.dp
+                        end = sidePaddingDp,
+                        bottom = 7.dp + extraBottomPadding
                     ),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -1272,6 +1334,8 @@ private fun LyricRow(
     style: LyricStyle,
     // 当前布局实际使用的行间距（竖屏 / 横屏分开设置）
     lineSpacing: Float = style.lineSpacing,
+    // 大窗口下所有歌词行额外增加的行距
+    baseExtraSpacing: Float = 0f,
     // 译文显示进度：0 收起、1 展开（只在布局 / 绘制阶段读取，避免动画时整行重组）
     translationProgress: () -> Float = { 1f },
     // 译文块量出自然高度后回调，供歌词页计算展开 / 收起时的高亮行居中补偿
@@ -1318,7 +1382,8 @@ private fun LyricRow(
                 hasTranslation = hasTranslation,
                 hiddenGap = hiddenGap,
                 lineSpacing = lineSpacing,
-                hasRuby = hasRuby
+                hasRuby = hasRuby,
+                extraSpacing = baseExtraSpacing
             )
             .clip(RoundedCornerShape(10.dp))
             .combinedClickable(
@@ -1345,7 +1410,8 @@ private fun LyricRow(
                     hasTranslation = hasTranslation,
                     hiddenGap = hiddenGap,
                     lineSpacing = lineSpacing,
-                    hasRuby = hasRuby
+                    hasRuby = hasRuby,
+                    extraSpacing = baseExtraSpacing
                 )
                 .padding(start = 8.dp)
         ) {
@@ -1417,7 +1483,8 @@ private fun PlayerBottom(
     onToggleImmersive: () -> Unit,
     modifier: Modifier = Modifier,
     // 显式指定左右留白；不传时按可用宽度自动收窄
-    horizontalPadding: Dp? = null
+    horizontalPadding: Dp? = null,
+    bottomPaddingExtra: Dp = 0.dp
 ) {
     val duration = controller.durationMs.takeIf { it > 0L } ?: song.durationMs
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
@@ -1428,7 +1495,7 @@ private fun PlayerBottom(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = resolvedHorizontalPadding)
-                .padding(bottom = 14.dp)
+                .padding(bottom = 14.dp + bottomPaddingExtra)
         ) {
         // 进度条与时间行：间距滑块为负时整体压缩，与三大键轻微重叠（控件自身留白吸收）
         Column(

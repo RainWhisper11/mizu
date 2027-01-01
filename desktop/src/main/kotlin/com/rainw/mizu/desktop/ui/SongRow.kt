@@ -237,14 +237,15 @@ fun QueueRow(
     modifier: Modifier = Modifier,
     onDragStart: (() -> Unit)? = null,
     onDrag: ((Float) -> Unit)? = null,
-    onDragEnd: (() -> Unit)? = null
+    onDragEnd: (() -> Unit)? = null,
+    /** 纯视觉副本（长按拖动时浮在列表上方显示）：不带点击/右键/拖动等任何交互 */
+    visualOnly: Boolean = false
 ) {
     val art = rememberAlbumArt(song)
     val light = isLightTheme()
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val accent = SaltTheme.colors.highlight
-    val rippleColor = if (light) RippleColorLight else RippleColorDark
     val selectAlpha by animateFloatAsState(
         targetValue = if (selected) 1f else 0f,
         animationSpec = tween(HoverFadeMs),
@@ -262,15 +263,27 @@ fun QueueRow(
             .padding(horizontal = 6.dp, vertical = 2.dp)
             .background(accent.copy(alpha = 0.10f * selectAlpha))
             .background(hoverFill(light).copy(alpha = hoverAlpha))
-            .hoverable(interactionSource = interaction)
-            .combinedClickable(
-                interactionSource = interaction,
-                indication = null,
-                onLongClick = { if (onDragStart == null) onMore?.invoke() },
-                onClick = onClick
+            .then(
+                if (visualOnly) {
+                    Modifier
+                } else {
+                    Modifier.hoverable(interactionSource = interaction)
+                }
             )
             .then(
-                if (onMore != null && onDragStart == null) {
+                if (visualOnly) {
+                    Modifier
+                } else {
+                    Modifier.combinedClickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        onLongClick = { if (onDragStart == null) onMore?.invoke() },
+                        onClick = onClick
+                    )
+                }
+            )
+            .then(
+                if (!visualOnly && onMore != null && onDragStart == null) {
                     Modifier.pointerInput(song.key) {
                         awaitPointerEventScope {
                             while (true) {
@@ -289,7 +302,7 @@ fun QueueRow(
                 }
             )
             .then(
-                if (onDragStart != null && onDrag != null && onDragEnd != null) {
+                if (!visualOnly && onDragStart != null && onDrag != null && onDragEnd != null) {
                     Modifier.pointerInput(song.key) {
                         detectShortLongPressDrag(
                             onDragStart = { onDragStart() },
@@ -306,11 +319,6 @@ fun QueueRow(
                 }
             )
     ) {
-        PressRipple(
-            interactionSource = interaction,
-            color = rippleColor,
-            modifier = Modifier.matchParentSize()
-        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -343,13 +351,21 @@ fun QueueRow(
                 fontSize = 12.sp
             )
             Spacer(modifier = Modifier.width(4.dp))
-            GlyphButton(
-                glyph = Glyph.Close,
-                onClick = onRemove,
-                size = 30.dp,
-                iconSize = 16.dp,
-                tint = SaltTheme.colors.subText
-            )
+            if (visualOnly) {
+                GlyphIcon(
+                    glyph = Glyph.Close,
+                    color = SaltTheme.colors.subText,
+                    modifier = Modifier.size(16.dp)
+                )
+            } else {
+                GlyphButton(
+                    glyph = Glyph.Close,
+                    onClick = onRemove,
+                    size = 30.dp,
+                    iconSize = 16.dp,
+                    tint = SaltTheme.colors.subText
+                )
+            }
         }
     }
 }

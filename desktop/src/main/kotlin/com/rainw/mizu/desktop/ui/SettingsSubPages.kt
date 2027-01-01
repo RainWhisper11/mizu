@@ -29,6 +29,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -67,7 +68,46 @@ enum class DesktopSettingsSub(val title: String) {
     Netease("网易云账号"),
     LyricStyle("歌词样式"),
     SidebarKeys("自定义侧栏按键"),
-    Debug("功能调试")
+    Debug("功能调试"),
+    Stats("听歌统计"),
+    Licenses("开源许可"),
+    LicenseDetail("许可证")
+}
+
+/** 听歌统计子页面：听歌时长（按小时显示）、互联次数与播放次数 */
+@Composable
+fun StatsSubPage(stats: com.rainw.mizu.desktop.data.ListenStatsStore) {
+    val revision = stats.revision
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        SectionTitle("听歌统计")
+        SettingRow(
+            title = "听歌时长",
+            sub = remember(revision) {
+                com.rainw.mizu.desktop.data.formatListenHours(stats.totalListenMs())
+            },
+            onClick = null,
+            showArrow = false
+        )
+        SettingRow(
+            title = "互联次数",
+            sub = remember(revision) { "${stats.totalConnects()} 次" },
+            onClick = null,
+            showArrow = false
+        )
+        SettingRow(
+            title = "累计播放",
+            sub = remember(revision) { "${stats.totalPlays()} 次" },
+            onClick = null,
+            showArrow = false
+        )
+        SettingRow(
+            title = "已记录歌曲",
+            sub = remember(revision) { "${stats.trackedSongCount()} 首" },
+            onClick = null,
+            showArrow = false
+        )
+        SettingTip("将设备设为“我的设备”后，互联时会与其同步并共享数据")
+    }
 }
 
 /** 网易云账号子页面：登录 / 退出登录 + 心动模式设置（移植自安卓 NeteaseAccountPage） */
@@ -170,35 +210,31 @@ fun SidebarKeysSubPage() {
     val rowHeightPx = with(LocalDensity.current) { SidebarKeyRowHeight.toPx() }
     var dragIndex by remember { mutableIntStateOf(-1) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
+    var dragPointerY by remember { mutableFloatStateOf(0f) }
+    val density = LocalDensity.current
+    val hotZonePx = with(density) { 72.dp.toPx() }
+    val maxAutoScrollSpeed = with(density) { 380.dp.toPx() }
     var editingId by remember { mutableStateOf<String?>(null) }
     var confirmReset by remember { mutableStateOf(false) }
 
     LaunchedEffect(dragIndex) {
         if (dragIndex < 0) return@LaunchedEffect
-        while (isActive) {
-            val info = listState.layoutInfo
-            val item = info.visibleItemsInfo.firstOrNull { it.index == dragIndex }
-            if (item != null) {
-                val visualTop = item.offset + dragOffset
-                val visualBottom = visualTop + item.size
-                val edge = rowHeightPx * 1.1f
-                val scroll = when {
-                    visualTop < info.viewportStartOffset + edge ->
-                        -((info.viewportStartOffset + edge - visualTop) / 4f)
-                            .coerceIn(-rowHeightPx * 0.8f, 0f)
+        autoScrollForDrag(
+            listState = listState,
+            pointerYProvider = { dragPointerY },
+            hotZonePx = hotZonePx,
+            maxSpeedPxPerSec = maxAutoScrollSpeed
+        ) { actual -> dragOffset += actual }
+    }
 
-                    visualBottom > info.viewportEndOffset - edge ->
-                        ((visualBottom - info.viewportEndOffset + edge) / 4f)
-                            .coerceIn(0f, rowHeightPx * 0.8f)
-
-                    else -> 0f
-                }
-                if (scroll != 0f) {
-                    listState.scrollBy(scroll)
-                    dragOffset += scroll
-                }
+    // 拖动位移钳在视口内：排序目标用它，指针拖出窗口外时目标停在边界
+    val clampedDragOffset by remember {
+        derivedStateOf {
+            if (dragIndex < 0) {
+                0f
+            } else {
+                clampDragTranslation(listState, dragIndex, rowHeightPx, dragOffset)
             }
-            delay(16)
         }
     }
 
@@ -221,7 +257,7 @@ fun SidebarKeysSubPage() {
                 val item = items[index]
                 val enabled = !item.isMore || hasCollapsed
                 val targetIndex = if (dragIndex >= 0) {
-                    (dragIndex + (dragOffset / rowHeightPx).roundToInt())
+                    (dragIndex + (clampedDragOffset / rowHeightPx).roundToInt())
                         .coerceIn(0, (normalCount - 1).coerceAtLeast(0))
                 } else {
                     -1
@@ -263,20 +299,38 @@ fun SidebarKeysSubPage() {
                         .height(SidebarKeyRowHeight)
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                         .zIndex(if (dragging) 1f else 0f)
-                        .graphicsLayer { translationY = if (dragging) dragOffset else shift }
+                        .graphicsLayer {
+                            // 只钳被拖的行；普通行（含边界处半截显示的）保持原样
+                            translationY = if (dragging) {
+                                clampDragTranslation(listState, index, rowHeightPx, dragOffset)
+                            } else {
+                                shift
+                            }
+                        }
                         .background(if (dragging) SaltTheme.colors.subBackground else Color.Transparent)
                         .then(
                             if (!item.isMore) {
                                 Modifier.pointerInput(item.id) {
                                     detectShortLongPressDrag(
-                                        onDragStart = { dragIndex = index },
+                                        onDragStart = {
+                                            dragIndex = index
+                                            dragOffset = 0f
+                                            val rowOffset = listState.layoutInfo.visibleItemsInfo
+                                                .firstOrNull { it.index == index }?.offset ?: 0
+                                            dragPointerY = rowOffset.toFloat()
+                                        },
                                         onDrag = { change, amount ->
                                             change.consume()
                                             dragOffset += amount.y
+                                            val rowOffset = listState.layoutInfo.visibleItemsInfo
+                                                .firstOrNull { it.index == dragIndex }?.offset
+                                            if (rowOffset != null) {
+                                                dragPointerY = rowOffset + change.position.y
+                                            }
                                         },
                                         onDragEnd = {
                                             if (dragIndex >= 0) {
-                                                val target = (dragIndex + (dragOffset / rowHeightPx).roundToInt())
+                                                val target = (dragIndex + (clampedDragOffset / rowHeightPx).roundToInt())
                                                     .coerceIn(0, (normalCount - 1).coerceAtLeast(0))
                                                 items.getOrNull(dragIndex)?.let { SidebarKeyStore.move(it.id, target) }
                                             }

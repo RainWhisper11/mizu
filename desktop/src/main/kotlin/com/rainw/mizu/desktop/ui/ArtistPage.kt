@@ -39,6 +39,8 @@ import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.mizu.desktop.data.ArtistSongs
 import com.rainw.mizu.desktop.data.LibraryStore
+import com.rainw.mizu.desktop.data.ListenStatsAccess
+import com.rainw.mizu.desktop.data.sortSongs
 import com.rainw.mizu.desktop.data.Song
 import kotlinx.coroutines.launch
 
@@ -120,13 +122,16 @@ fun ArtistPage(
 
     val tab = states[selected]
     val listState = rememberLazyListState()
+    val statsRevision = ListenStatsAccess.store?.revision ?: 0
     val songs = when (selected) {
-        "local" -> remember(localSongs, library.sort) {
-            sortArtistSongs(localSongs, library.sort)
+        "local" -> remember(localSongs, library.sort, statsRevision) {
+            sortSongs(localSongs, library.sort, ListenStatsAccess.store)
         }
         else -> {
             val raw = tab?.songs.orEmpty()
-            remember(raw, library.sort) { sortArtistSongs(raw, library.sort) }
+            remember(raw, library.sort, statsRevision) {
+                sortSongs(raw, library.sort, ListenStatsAccess.store)
+            }
         }
     }
 
@@ -325,19 +330,3 @@ fun ArtistChoiceDialog(
         }
     }
 }
-
-private fun sortArtistSongs(songs: List<Song>, sort: LibraryStore.Sort): List<Song> =
-    when (sort) {
-        LibraryStore.Sort.Title -> songs.sortedWith(
-            compareBy<Song, String>(String.CASE_INSENSITIVE_ORDER) { it.title }
-        )
-        LibraryStore.Sort.Artist -> songs.sortedWith(
-            compareBy<Song, String>(String.CASE_INSENSITIVE_ORDER) { it.artist }
-                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
-        )
-        LibraryStore.Sort.Album -> songs.sortedWith(
-            compareBy<Song, String>(String.CASE_INSENSITIVE_ORDER) { it.album }
-                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
-        )
-        LibraryStore.Sort.AddedAt -> songs.sortedByDescending { it.addedAtMs }
-    }

@@ -109,7 +109,9 @@ import com.rainw.mizu.desktop.data.Playlist
 import com.rainw.mizu.desktop.data.ProgressBarSettings
 import com.rainw.mizu.desktop.data.PlaylistStore
 import com.rainw.mizu.desktop.data.SettingsStore
+import com.rainw.mizu.desktop.data.ListenStatsStore
 import com.rainw.mizu.desktop.data.SidebarKeyStore
+import com.rainw.mizu.desktop.data.TagReader
 import com.rainw.mizu.desktop.data.Song
 import com.rainw.mizu.desktop.data.ThemeMode
 import com.rainw.mizu.desktop.data.UpdateManager
@@ -127,6 +129,7 @@ import kotlinx.coroutines.withContext
 import java.awt.Desktop
 import java.awt.FileDialog
 import java.awt.MouseInfo
+import java.awt.Toolkit
 import kotlin.math.roundToInt
 import java.io.File
 import javax.swing.SwingUtilities
@@ -140,10 +143,12 @@ class DesktopState {
     val player = DesktopPlayer(settings, history)
     val controller = PlayerController(player)
     val interconnect = InterconnectManager(playlists, library, player)
+    val stats: ListenStatsStore = interconnect.stats
     val progressBar = ProgressBarSettings()
     val lyricOverlay = LyricOverlaySettings()
 
     init {
+        library.stats = interconnect.stats
         // 心动模式续拉：桌面端通过回调注入，复用网易云推荐接口
         player.heartbeatRefill = {
             NeteaseHeartbeat.fetch(
@@ -274,6 +279,8 @@ private data class MessageDialogState(
 fun DesktopApp(
     state: DesktopState,
     window: ComposeWindow,
+    fullscreen: Boolean = false,
+    onToggleFullscreen: () -> Unit = {},
     onCloseWindow: () -> Unit
 ) {
     val settings = state.settings
@@ -334,7 +341,17 @@ fun DesktopApp(
         }
     }
     LaunchedEffect(window) {
-        val hwnd = runCatching { window.windowHandle }.getOrDefault(0L)
+        // 首次组合时窗口 peer 可能还没创建，windowHandle 为 0；等窗口真正显示后再初始化 SMTC，
+        // 否则系统媒体控制里既没有歌曲信息也无法响应播放键（互联播放时表现尤其明显）
+        var hwnd = 0L
+        var attempts = 0
+        while (hwnd == 0L && attempts < 100) {
+            hwnd = runCatching { window.windowHandle }.getOrDefault(0L)
+            if (hwnd == 0L) {
+                delay(100)
+                attempts++
+            }
+        }
         if (hwnd == 0L) return@LaunchedEffect
         val smtc = SystemMediaControls(
             hwnd = hwnd,
@@ -345,16 +362,21 @@ fun DesktopApp(
             onStop = { SwingUtilities.invokeLater { if (player.isPlaying) player.toggle() } }
         )
         smtcHolder[0] = smtc
+        smtcLog("SMTC 对象已创建 hwnd=$hwnd available=${smtc.available}")
         var lastKey: String? = null
+        var lastMeta: Triple<String, String, String>? = null
         fun syncState() {
             val song = player.current
             if (song == null) {
                 smtc.setStopped()
                 lastKey = null
+                lastMeta = null
             } else {
-                if (song.key != lastKey) {
+                val meta = Triple(song.title, song.artist, song.album)
+                if (song.key != lastKey || meta != lastMeta) {
                     smtc.updateMetadata(song.title, song.artist, song.album)
                     lastKey = song.key
+                    lastMeta = meta
                 }
                 smtc.updatePlayback(player.isPlaying)
             }
@@ -391,6 +413,15 @@ fun DesktopApp(
             // 启动时清理历史遗留：歌单里引用但媒体库已不存在的歌曲
             playlists.retainSongs(library.songs)
         }
+    }
+
+    // 统计裁剪：媒体库歌曲永久保留，非媒体库歌曲只保留在最近播放记录里的那些
+    LaunchedEffect(library.songs, history.entries, com.rainw.mizu.desktop.data.OnlineMatchStore.version) {
+        val statsStore = state.stats
+        val keep = HashSet<String>()
+        library.songs.forEach { keep += statsStore.statKey(it) }
+        history.entries.forEach { keep += statsStore.statKey(it) }
+        statsStore.prune(keep)
     }
 
     var page by remember { mutableStateOf<DesktopPage>(DesktopPage.Library) }
@@ -769,10 +800,10 @@ fun DesktopApp(
         }
         actions += SongAction(
             glyph = Glyph.Info,
-            label = "歌曲信息",
+            label = "播放信息",
             onClick = {
                 actionSheet = null
-                messageDialog = MessageDialogState("歌曲信息", songInfoText(song))
+                messageDialog = MessageDialogState("播放信息", songInfoText(song, settings.lyricSource))
             }
         )
         actionSheet = ActionSheetState(title = "${song.title} · ${song.artist}", actions = actions)
@@ -937,7 +968,9 @@ fun DesktopApp(
                         onMinimize = { minimizeWindow(window) },
                         onToggleMaximize = { maximizeController.toggle() },
                         onClose = onCloseWindow,
-                        onRestoreForDrag = { maximizeController.restoreForDrag() }
+                        fullscreen = fullscreen,
+                        onToggleFullscreen = onToggleFullscreen,
+                        onRestoreForDrag = { x, y -> maximizeController.restoreForDrag(x, y) }
                     )
                 }
                 Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -1253,7 +1286,12 @@ fun DesktopApp(
                                 onMessage = showToast
                             )
 
-                            DesktopPage.About -> AboutPage()
+                            DesktopPage.About -> AboutPage(
+                                onOpenLicenses = {
+                                    settingsSub = DesktopSettingsSub.Licenses
+                                    navigate(DesktopPage.Settings, PageAnim.SubPage(forward = true))
+                                }
+                            )
 
                             DesktopPage.Settings -> SettingsPage(
                                 settings = settings,
@@ -1261,7 +1299,12 @@ fun DesktopApp(
                                 player = player,
                                 subPage = settingsSub,
                                 onOpenSubPage = { settingsSub = it },
-                                onBackSub = { settingsSub = null },
+                                onBackSub = {
+                                    // 许可详情返回回到许可列表，其它子页返回回设置列表
+                                    settingsSub = if (settingsSub == DesktopSettingsSub.LicenseDetail) {
+                                        DesktopSettingsSub.Licenses
+                                    } else null
+                                },
                                 onAddFolder = addFolder,
                                 onRemoveFolder = { folder ->
                                     settings.removeFolder(folder)
@@ -1282,6 +1325,7 @@ fun DesktopApp(
                                 },
                                 onOpenNeteaseAccount = { neteaseLoginOpen = true },
                                 onDedupeSongs = openDedupe,
+                                stats = state.stats,
                                 onClearPlayback = {
                                     player.clearPlayback()
                                     showToast("已清除播放状态")
@@ -1409,18 +1453,39 @@ fun DesktopApp(
                 )
             }
 
-            // 播放页展开后，顶部留白区（14dp 外框 + 头部 18dp 顶部留白）按住可拖动窗口
-            if (overlayExpanded && player.current != null) {
+            // 播放页展开后，顶部留白区按住可拖动窗口、双击可最大化/还原；全屏时不挂拖动
+            if (overlayExpanded && player.current != null && !fullscreen) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .fillMaxWidth()
                         .height(32.dp)
                         .pointerInput(window) {
+                            val doubleClickInterval = (
+                                Toolkit.getDefaultToolkit().getDesktopProperty("awt.multiClickInterval") as? Int
+                                )?.toLong() ?: 500L
+                            var lastClickTime = 0L
+                            var lastClickPosition = androidx.compose.ui.geometry.Offset.Unspecified
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
                                 if (!currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
                                 down.consume()
+                                val now = System.currentTimeMillis()
+                                val isDoubleClick = now - lastClickTime <= doubleClickInterval &&
+                                    lastClickPosition != androidx.compose.ui.geometry.Offset.Unspecified &&
+                                    (down.position - lastClickPosition).getDistance() <= 8.dp.toPx()
+                                if (isDoubleClick) {
+                                    lastClickTime = 0L
+                                    lastClickPosition = androidx.compose.ui.geometry.Offset.Unspecified
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        change.consume()
+                                        if (!change.pressed) break
+                                    }
+                                    maximizeController.toggle()
+                                    return@awaitEachGesture
+                                }
                                 val startMouse = MouseInfo.getPointerInfo()?.location
                                 if (startMouse != null) {
                                     var pendingRestore = true
@@ -1445,7 +1510,7 @@ fun DesktopApp(
                                                 if (pendingRestore) {
                                                     pendingRestore = false
                                                     // 最大化状态下拖动：立即取消最大化（无过渡动画），再以当前位置为基准移动
-                                                    if (maximizeController.restoreForDrag()) {
+                                                    if (maximizeController.restoreForDrag(mouse.x, mouse.y)) {
                                                         originMouseX = mouse.x
                                                         originMouseY = mouse.y
                                                         originWindowX = window.x
@@ -1461,6 +1526,13 @@ fun DesktopApp(
                                             }
                                         }
                                         change.consume()
+                                    }
+                                    if (moved) {
+                                        lastClickTime = 0L
+                                        lastClickPosition = androidx.compose.ui.geometry.Offset.Unspecified
+                                    } else {
+                                        lastClickTime = System.currentTimeMillis()
+                                        lastClickPosition = down.position
                                     }
                                 }
                             }
@@ -1478,7 +1550,9 @@ fun DesktopApp(
                     onMinimize = { minimizeWindow(window) },
                     onToggleMaximize = { maximizeController.toggle() },
                     onClose = onCloseWindow,
-                    modifier = Modifier.align(Alignment.TopEnd)
+                    modifier = Modifier.align(Alignment.TopEnd),
+                    fullscreen = fullscreen,
+                    onToggleFullscreen = onToggleFullscreen
                 )
             }
 
@@ -1781,7 +1855,9 @@ private fun DesktopOverlayWindowControls(
     onMinimize: () -> Unit,
     onToggleMaximize: () -> Unit,
     onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    fullscreen: Boolean = false,
+    onToggleFullscreen: (() -> Unit)? = null
 ) {
     // 展开完成前先跟随播放页展开进度淡入，完全展开后只受鼠标靠近控制
     val alpha = reveal * smoothstep(0.55f, 0.85f, overlayProgress.value)
@@ -1793,7 +1869,9 @@ private fun DesktopOverlayWindowControls(
         modifier = modifier,
         onDarkBackground = true,
         alpha = alpha,
-        interactive = interactive
+        interactive = interactive,
+        fullscreen = fullscreen,
+        onToggleFullscreen = onToggleFullscreen
     )
 }
 
@@ -2274,32 +2352,94 @@ private fun revealInExplorer(song: Song): Boolean {
     }.getOrDefault(false)
 }
 
-/** 歌曲信息的展示文本 */
-private fun songInfoText(song: Song): String {
+private fun infoPlatformName(prefix: String?): String = when (prefix) {
+    "wy" -> "网易云"
+    "kw" -> "酷我"
+    "tx" -> "QQ音乐"
+    "kg" -> "酷狗"
+    else -> "网络"
+}
+
+private fun infoLyricSourceLabel(value: String): String = when (value) {
+    "auto" -> "自动（跟随原平台）"
+    "wy" -> "网易云"
+    "kw" -> "酷我"
+    "tx" -> "QQ音乐"
+    "kg" -> "酷狗"
+    else -> "自动（跟随原平台）"
+}
+
+/** 播放信息的展示文本 */
+private fun songInfoText(song: Song, lyricSourcePref: String): String {
+    val stats = com.rainw.mizu.desktop.data.ListenStatsAccess.store
+    val playCount = stats?.let { it.totalPlayCount(it.statKey(song)) } ?: 0L
     if (song.isOnline) {
+        val platform = infoPlatformName(song.onlineId?.substringBefore('|'))
         return buildString {
             appendLine("标题：${song.title}")
             appendLine("艺术家：${song.artist}")
             if (song.album.isNotBlank()) appendLine("专辑：${song.album}")
             appendLine("时长：${com.rainw.mizu.desktop.data.formatDuration(song.durationMs)}")
-            append("来源：网易云音乐（${song.onlineId}）")
+            appendLine("来源：$platform 网络歌曲（${song.onlineId}）")
+            appendLine(
+                if (song.formatInfo.isNotBlank()) "格式：${song.formatInfo}"
+                else "格式：播放时按实际音源读取"
+            )
+            appendLine("歌词来源：联网歌词（${infoLyricSourceLabel(lyricSourcePref)}）")
+            append("播放次数：$playCount 次")
         }
     }
+    val file = File(song.filePath)
+    val tag = runCatching { TagReader.read(file) }.getOrNull()
     val sizeText = runCatching {
-        val length = File(song.filePath).length()
+        val length = file.length()
         when {
             length >= 1024 * 1024 -> String.format("%.2f MB", length / 1024.0 / 1024.0)
             length >= 1024 -> String.format("%.1f KB", length / 1024.0)
             else -> "$length B"
         }
     }.getOrDefault("-")
+    val format = song.formatInfo.ifBlank {
+        if (tag != null) {
+            com.rainw.mizu.desktop.data.formatAudioInfo(
+                com.rainw.mizu.desktop.data.codecOf(file.name),
+                tag.sampleRate,
+                tag.bitrate
+            )
+        } else {
+            ""
+        }
+    }
+    val lrc = File(song.filePath.substringBeforeLast('.', song.filePath) + ".lrc")
+    val lyricSource = when {
+        lrc.isFile -> "外挂 LRC 文件"
+        !tag?.lyrics.isNullOrBlank() -> "内嵌歌词"
+        com.rainw.mizu.desktop.data.OnlineMatchStore.get(song.key) != null ->
+            "联网歌词（${infoLyricSourceLabel(lyricSourcePref)}）"
+        else -> "无"
+    }
+    val dateFormat = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
     return buildString {
         appendLine("标题：${song.title}")
         appendLine("艺术家：${song.artist}")
         if (song.album.isNotBlank()) appendLine("专辑：${song.album}")
         appendLine("时长：${com.rainw.mizu.desktop.data.formatDuration(song.durationMs)}")
-        if (song.formatInfo.isNotBlank()) appendLine("格式：${song.formatInfo}")
+        if (format.isNotBlank()) appendLine("格式：$format")
+        if (tag != null && (tag.sampleRate > 0 || tag.bitrate > 0)) {
+            val parts = ArrayList<String>()
+            if (tag.sampleRate > 0) parts += "${tag.sampleRate} Hz"
+            if (tag.bitrate > 0) parts += "${tag.bitrate / 1000} kbps"
+            appendLine("音频参数：${parts.joinToString(" · ")}")
+        }
+        appendLine("歌词来源：$lyricSource")
         appendLine("大小：$sizeText")
-        append("路径：${song.filePath}")
+        if (file.isFile) {
+            runCatching { appendLine("修改时间：${dateFormat.format(java.util.Date(file.lastModified()))}") }
+        }
+        if (song.addedAtMs > 0L) {
+            appendLine("添加时间：${dateFormat.format(java.util.Date(song.addedAtMs))}")
+        }
+        appendLine("路径：${song.filePath}")
+        append("播放次数：$playCount 次")
     }
 }

@@ -38,7 +38,9 @@ object TagReader {
             album = album,
             durationMs = (runCatching { header?.trackLength }.getOrNull() ?: 0) * 1000L,
             sampleRate = runCatching { header?.sampleRateAsNumber }.getOrNull() ?: 0,
-            bitrate = runCatching { header?.bitRateAsNumber?.toInt() }.getOrNull() ?: 0,
+            // jaudiotagger 的 getBitRateAsNumber() 单位是 kbps（如 320），这里统一转成 bps
+            bitrate = (runCatching { header?.bitRateAsNumber?.toInt() }.getOrNull() ?: 0)
+                .coerceAtLeast(0) * 1000,
             artwork = artwork,
             lyrics = lyrics
         )

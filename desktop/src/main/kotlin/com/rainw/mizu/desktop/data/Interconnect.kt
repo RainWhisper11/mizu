@@ -150,6 +150,8 @@ private const val CHUNK_SIZE = 64 * 1024
 private const val CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 private const val MAX_CACHE_COUNT = 20
 private const val MAX_CACHE_BYTES = 1024L * 1024L * 1024L
+/** 用户手动断开“我的设备”后，12 小时内不自动重连，除非期间主动尝试手动连接 */
+private const val MY_DEVICE_AUTO_MUTE_MS = 12L * 60 * 60 * 1000
 
 private fun JSONObject.strOrNull(name: String): String? =
     if (!has(name) || isNull(name)) null else optString(name)
@@ -306,6 +308,9 @@ class InterconnectManager(
     val deviceId: String = loadOrCreateDeviceId()
     val deviceName: String = resolveDeviceName()
 
+    /** 统一统计（听歌时长 / 播放次数 / 互联次数），通过 stats_sync 在设备间同步 */
+    val stats: ListenStatsStore = ListenStatsStore(AppPaths.statsFile, deviceId)
+
     var boundPeer by mutableStateOf<BoundPeer?>(null)
         private set
     var mode by mutableStateOf(InterconnectMode.Independent)
@@ -393,6 +398,7 @@ class InterconnectManager(
     private var myDeviceJob: Job? = null
     private var networkWatchJob: Job? = null
     private var lastMyDeviceAutoAttemptAt = 0L
+    private var myDeviceAutoMutedUntil = 0L
     private var syncJob: Job? = null
     private var pingJob: Job? = null
     private var positionTickerJob: Job? = null
@@ -426,6 +432,7 @@ class InterconnectManager(
     private val cache = HashMap<String, CacheEntry>()
 
     init {
+        ListenStatsAccess.store = stats
         cacheDir.mkdirs()
         loadCacheIndex()
         InterconnectFileCache.resolver = { key -> cacheFile(key) }
@@ -487,6 +494,7 @@ class InterconnectManager(
             if (!AppPaths.interconnectFile.isFile) return@runCatching null
             JSONObject(AppPaths.interconnectFile.readText(Charsets.UTF_8))
         }.getOrNull() ?: return
+        myDeviceAutoMutedUntil = json.optLong("myDeviceAutoMutedUntil", 0L)
         // 免密设备列表与是否绑定无关，先读取
         val trustedList = ArrayList<TrustedDevice>()
         val trustedArr = json.optJSONArray("trustedDevices")
@@ -571,6 +579,7 @@ class InterconnectManager(
                 json.put("mode", mode.name)
                 json.put("outputDeviceId", outputDeviceId)
             }
+            json.put("myDeviceAutoMutedUntil", myDeviceAutoMutedUntil)
             AppPaths.interconnectFile.writeText(json.toString(), Charsets.UTF_8)
         }
     }
@@ -688,6 +697,12 @@ class InterconnectManager(
                 return@onMain
             }
             val now = System.currentTimeMillis()
+            // 手动断开后的 12 小时静默期内不自动连接；期间任意手动连接尝试立即解除静默
+            if (auto && now < myDeviceAutoMutedUntil) return@onMain
+            if (!auto && myDeviceAutoMutedUntil != 0L) {
+                myDeviceAutoMutedUntil = 0L
+                persistConfig()
+            }
             if (auto && now - lastMyDeviceAutoAttemptAt < 8000L) return@onMain
             if (boundPeer != null) clearStaleBindingIfDisconnected()
             if (boundPeer != null) {
@@ -941,6 +956,9 @@ class InterconnectManager(
             requestOnlineLyric(onlineId, remoteJson)
         }
         player.autoAdvanceAllowed = { autoAdvanceAllowed() }
+        player.stats = stats
+        player.statsLocalRecorder = { localStatsRecorder() }
+        stats.onChange = { urgent -> sendStatsAsync(urgent) }
         player.commandInterceptor = { cmd ->
             val conn = activeSession
             if (mode == InterconnectMode.Flow &&
@@ -955,6 +973,33 @@ class InterconnectManager(
             }
         }
         updateOutputSilent()
+    }
+
+    /** 共享播放只由一端记录统计：流转看输出端，一起听看 leader（deviceId 字典序小的一侧） */
+    private fun localStatsRecorder(): Boolean {
+        val peer = boundPeer ?: return true
+        val conn = activeSession ?: return true
+        if (linkState != LinkState.Connected) return true
+        return when (mode) {
+            InterconnectMode.Independent -> true
+            InterconnectMode.Flow -> outputDeviceId == deviceId
+            InterconnectMode.Together -> deviceId < peer.deviceId
+        }
+    }
+
+    private fun sendStatsAsync(urgent: Boolean) {
+        val conn = activeSession ?: return
+        if (conn.closed) return
+        ioScope.launch {
+            if (!urgent) delay(1200)
+            if (conn.closed || activeSession !== conn) return@launch
+            runCatching { conn.sendJson(statsMessage()) }
+        }
+    }
+
+    private fun statsMessage(): JSONObject = JSONObject().apply {
+        put("type", "stats_sync")
+        put("origins", stats.exportOriginsJson())
     }
 
     private fun togetherSyncActive(): Boolean {
@@ -1122,6 +1167,9 @@ class InterconnectManager(
         // 流转/一起听模式下真正断开已建立的会话时，两侧都自动暂停；独立模式不干涉播放
         val pauseOnDisconnect = activeSession != null &&
             (mode == InterconnectMode.Flow || mode == InterconnectMode.Together)
+        // 断开前先暂停：此刻连接仍在，本机暂停会顺带发出一次 isPlaying=false 的快照，
+        // 让对端即使还没收到 unbind 也能立刻停住，避免断开瞬间两边同时出声
+        if (pauseOnDisconnect) player.pauseForSync()
         activeSession = null
         linkState = LinkState.Disconnected
         linkLatencyMs = null
@@ -1149,7 +1197,11 @@ class InterconnectManager(
         searchSocket = null
         searching = false
         searchDevices = emptyList()
-        if (pauseOnDisconnect) player.pauseForSync()
+        // 清理完成后再确保一次暂停状态（防止清理期间有延迟回调把播放重新拉起来）
+        if (pauseOnDisconnect) {
+            player.pauseForSync()
+            player.clearDeferredSyncStart()
+        }
         player.setPlaybackSilent(false)
         protectedKey = null
         outgoingRevision = 0L
@@ -1937,6 +1989,8 @@ class InterconnectManager(
     // ---------------- 连接会话 ----------------
 
     private suspend fun attachSession(conn: Connection, clientSide: Boolean, newBinding: BoundPeer?) {
+        // 一次成功连接全局只记 1 次：只由发起连接的客户端一侧计数
+        if (clientSide) stats.incrementConnect()
         val snapshotToSend: PlaybackSnapshot? = withContext(Dispatchers.Main.immediate) {
             if (newBinding != null) {
                 boundPeer = newBinding
@@ -1998,6 +2052,8 @@ class InterconnectManager(
             runCatching { conn.sendJson(encodeSnapshot(snapshotToSend).put("initial", true)) }
             schedulePrefetch(snapshotToSend)
         }
+        // 连接成功后交换统计数据：离线期间的记录按 origin 合并，幂等不重复
+        runCatching { conn.sendJson(statsMessage()) }
         // 以 Together 重连/新连上时双方都需要重新完成一次就绪握手
         withContext(Dispatchers.Main.immediate) {
             if (activeSession === conn && mode == InterconnectMode.Together) {
@@ -2086,6 +2142,13 @@ class InterconnectManager(
                     }
                 }
                 if (applied) schedulePrefetch(snapshot)
+            }
+
+            "stats_sync" -> {
+                val origins = msg.optJSONObject("origins") ?: return
+                withContext(Dispatchers.Main.immediate) {
+                    stats.mergeFromJson(origins)
+                }
             }
 
             "source_ready" -> {
@@ -2410,12 +2473,14 @@ class InterconnectManager(
         resetBoundStateSync(null)
     }
 
-    /** 解除绑定并关闭连接 */
+    /** 用户主动解除绑定并关闭连接：随后 12 小时内不自动重连「我的设备」 */
     fun unbind() {
         if (boundPeer == null) return
         val conn = activeSession
         onMain {
             resetBoundStateSync(null)
+            myDeviceAutoMutedUntil = System.currentTimeMillis() + MY_DEVICE_AUTO_MUTE_MS
+            persistConfig()
             toast("已断开连接")
         }
         if (conn != null) {
@@ -4020,6 +4085,9 @@ class InterconnectManager(
     }
 
     fun release() {
+        stats.onChange = null
+        stats.flush(notify = false)
+        player.statsLocalRecorder = null
         searchingActive = false
         discoverable = false
         serverWanted = false

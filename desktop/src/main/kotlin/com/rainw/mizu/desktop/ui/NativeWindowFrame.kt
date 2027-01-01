@@ -15,10 +15,38 @@ import com.sun.jna.win32.StdCallLibrary
  * 自定义标题栏窗口都是这么做的）。这里在窗口创建后把这些样式补回去，再用 WndProc 子类化：
  * - WM_NCCALCSIZE 返回 0：让客户区铺满整个窗口，系统不绘制原生标题栏和边框；
  * - WM_GETMINMAXINFO：把最大化范围限制在当前显示器的可用工作区（扣除任务栏），
- *   避免无边框窗口最大化后盖住任务栏变成全屏。
+ *   避免无边框窗口最大化后盖住任务栏变成全屏；
+ * - WM_NCHITTEST：全屏 / 最大化时强制返回 HTCLIENT，连 Compose 的 SunAwtCanvas 子窗口
+ *   一起接管，彻底屏蔽屏幕四边的缩放热区；标题栏拖动和双击最大化交给自绘标题栏处理。
  *
  * 仅 Windows 生效；非 Windows 或安装失败时返回 false，由上层回退到手动边界动画。
  */
+/**
+ * 窗口行为诊断日志（%APPDATA%\Mizu\frame.log）：
+ * 记录窗口过程拦截、最大化/全屏状态与边界恢复，用于排查贴边缩放、全屏往返等问题。
+ */
+object NativeFrameLog {
+    private val lock = Any()
+
+    fun log(msg: String) {
+        try {
+            val appData = System.getenv("APPDATA") ?: return
+            val dir = java.nio.file.Path.of(appData, "Mizu")
+            java.nio.file.Files.createDirectories(dir)
+            val stamp = java.time.LocalTime.now().toString().take(8)
+            synchronized(lock) {
+                java.nio.file.Files.writeString(
+                    dir.resolve("frame.log"),
+                    "$stamp $msg\n",
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND
+                )
+            }
+        } catch (_: Throwable) {
+        }
+    }
+}
+
 object NativeWindowFrame {
     private const val GWL_STYLE = -16
     private const val GWLP_WNDPROC = -4
@@ -29,6 +57,11 @@ object NativeWindowFrame {
     private const val WS_MAXIMIZEBOX = 0x00010000
     private const val WM_GETMINMAXINFO = 0x0024
     private const val WM_NCCALCSIZE = 0x0083
+    private const val WM_NCHITTEST = 0x0084
+    private const val WM_SETCURSOR = 0x0020
+    private const val HTCLIENT = 1
+    private const val HTLEFT = 10
+    private const val HTBORDER = 18
     private const val WM_SYSKEYDOWN = 0x0104
     private const val WM_SYSKEYUP = 0x0105
     private const val WM_SYSCOMMAND = 0x0112
@@ -42,10 +75,15 @@ object NativeWindowFrame {
     private const val SWP_FRAMECHANGED = 0x0020
     private const val DWMWA_TRANSITIONS_FORCEDISABLED = 3
 
+    private interface ChildEnumCallback : StdCallLibrary.StdCallCallback {
+        fun callback(hWnd: Long, lParam: Pointer): Int
+    }
+
     private interface FrameWinApi : Library {
         fun GetWindowLongPtrW(hWnd: Long, nIndex: Int): Long
         fun SetWindowLongPtrW(hWnd: Long, nIndex: Int, newValue: Long): Long
         fun CallWindowProcW(previous: Long, hWnd: Long, msg: Int, wParam: Long, lParam: Long): Long
+        fun DefWindowProcW(hWnd: Long, msg: Int, wParam: Long, lParam: Long): Long
         fun SetWindowPos(
             hWnd: Long,
             insertAfter: Long,
@@ -59,6 +97,9 @@ object NativeWindowFrame {
         fun MonitorFromWindow(hWnd: Long, flags: Int): Long
         fun GetMonitorInfoW(hMonitor: Long, lpmi: Pointer): Int
         fun IsZoomed(hWnd: Long): Int
+        fun EnumChildWindows(hWnd: Long, lpEnumFunc: ChildEnumCallback, lParam: Pointer): Int
+        fun LoadCursorW(hInstance: Long, lpCursorName: Long): Long
+        fun SetCursor(hCursor: Long): Long
     }
 
     private interface WndProcCallback : StdCallLibrary.StdCallCallback {
@@ -92,7 +133,32 @@ object NativeWindowFrame {
 
     private var installedHwnd = 0L
     private var originalProc = 0L
+    /** 全屏时锁定边框缩放命中测试（最大化由 IsZoomed 自动判断） */
+    @Volatile
+    private var resizeLocked = false
+
+    /** 全屏期间的边框抑制请求（与最大化抑制取或，避免 AWT 异步事件与全屏开关互相覆盖） */
+    @Volatile
+    private var fullscreenLock = false
+
+    /** 最大化期间的边框抑制请求（由 WindowStateListener 维护） */
+    @Volatile
+    private var maximizedSuppressed = false
+
+    /** 两种抑制合并后的实际样式状态 */
+    @Volatile
+    private var thickFrameRemoved = false
     private var callbackAddress = 0L
+    /** 系统箭头光标句柄（懒加载，供 WM_SETCURSOR 拦截使用） */
+    @Volatile
+    private var arrowCursor = 0L
+    /** 子窗口原始 WndProc 与回调强引用，防止 GC 后原生崩溃 */
+    private val childOriginals = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+    private val childCallbacks = java.util.concurrent.CopyOnWriteArrayList<Pair<ChildEnumCallback, WndProcCallback>>()
+    private val hookLock = Any()
+
+    private var hitTestLogCount = 0
+    private var setCursorLogCount = 0
 
     private fun isWindows(): Boolean {
         return System.getProperty("os.name", "").startsWith("Windows", ignoreCase = true)
@@ -111,12 +177,45 @@ object NativeWindowFrame {
                 if (msg == WM_SYSCOMMAND && (wParam.toInt() and 0xFFF0) == SC_KEYMENU) {
                     return 0L
                 }
+                if (msg == WM_SETCURSOR && (fullscreenLock || maximizedSuppressed || isZoomed())) {
+                    // 最大化 / 全屏时贴边仍可能出现缩放光标：实测 WM_NCHITTEST 已返回 HTCLIENT
+                    // 仍挡不住（Compose 的 UndecoratedWindowResizer 用 Java 层光标绕过原生命中测试）。
+                    // 这里在 WM_SETCURSOR 层兜底：命中码是缩放类（HTLEFT..HTBORDER，lParam 低 16 位）
+                    // 时直接固定为箭头；HTCLIENT 等其余命中码照常交给 AWT，不影响文本框的 I 形光标。
+                    val hitTest = (lParam.toInt() and 0xFFFF)
+                    if (setCursorLogCount < 10) {
+                        setCursorLogCount++
+                        NativeFrameLog.log(
+                            "WM_SETCURSOR hwnd=0x${hWnd.toString(16)} under=0x${wParam.toString(16)} hitTest=$hitTest zoomed=${isZoomed()}"
+                        )
+                    }
+                    if (winApi != null && hitTest in HTLEFT..HTBORDER) {
+                        if (arrowCursor == 0L) {
+                            arrowCursor = winApi.LoadCursorW(0L, 32512L) // IDC_ARROW
+                        }
+                        if (arrowCursor != 0L) {
+                            winApi.SetCursor(arrowCursor)
+                            return 1L
+                        }
+                    }
+                }
+                if (msg == WM_NCHITTEST && (resizeLocked || isZoomed())) {
+                    if (hitTestLogCount < 10) {
+                        hitTestLogCount++
+                        NativeFrameLog.log("WM_NCHITTEST 强制 HTCLIENT hwnd=0x${hWnd.toString(16)} locked=$resizeLocked zoomed=${isZoomed()}")
+                    }
+                    // 全屏 / 最大化时不允许拖边框改变窗口大小：命中测试一律按客户区处理，
+                    // 鼠标到边缘不再出现缩放光标，也拖不动窗口大小。
+                    // Compose 的 SunAwtCanvas 子窗口也要一并处理，否则系统只问子窗口，
+                    // 最大化时贴左 / 贴上边缘仍会出现原生缩放热区。
+                    return HTCLIENT.toLong()
+                }
                 if (msg == WM_NCCALCSIZE && wParam != 0L) {
                     // 普通状态：客户区等于窗口整个矩形，不保留系统标题栏。
                     // 最大化状态：窗口矩形会被系统按不可见缩放边框向外扩一圈，
                     // 这里把客户区钳制到显示器工作区，避免内容盖住任务栏。
-                    if (winApi != null && lParam != 0L && winApi.IsZoomed(hWnd) != 0) {
-                        val work = workArea(winApi, hWnd)
+                    if (winApi != null && lParam != 0L && winApi.IsZoomed(installedHwnd) != 0) {
+                        val work = workArea(winApi, installedHwnd)
                         if (work != null) {
                             // NCCALCSIZE_PARAMS.rgrc[0]
                             val params = Pointer(lParam)
@@ -131,22 +230,36 @@ object NativeWindowFrame {
                 if (msg == WM_GETMINMAXINFO && lParam != 0L) {
                     // 先让 AWT 自己的窗口过程处理最小/最大尺寸约束，再覆盖最大化位置与大小
                     var result = 0L
-                    val previous = originalProc
+                    val previous = previousProc(hWnd)
                     if (winApi != null && previous != 0L) {
                         result = winApi.CallWindowProcW(previous, hWnd, msg, wParam, lParam)
                     }
-                    applyWorkAreaMaxInfo(winApi, hWnd, Pointer(lParam))
+                    applyWorkAreaMaxInfo(winApi, installedHwnd, Pointer(lParam))
                     return result
                 }
-                val previous = originalProc
+                val previous = previousProc(hWnd)
                 if (winApi != null && previous != 0L) {
                     return winApi.CallWindowProcW(previous, hWnd, msg, wParam, lParam)
+                }
+                // 未挂钩或未知的窗口（如刚创建、尚未被扫描到的子窗口）交给系统默认处理
+                if (winApi != null) {
+                    return winApi.DefWindowProcW(hWnd, msg, wParam, lParam)
                 }
             } catch (_: Throwable) {
                 // 原生回调里不能抛出异常，失败时交给系统默认处理
             }
             return 0L
         }
+    }
+
+    private fun isZoomed(): Boolean {
+        val winApi = api ?: return false
+        val hwnd = installedHwnd
+        return hwnd != 0L && winApi.IsZoomed(hwnd) != 0
+    }
+
+    private fun previousProc(hWnd: Long): Long {
+        return if (hWnd == installedHwnd) originalProc else childOriginals[hWnd] ?: 0L
     }
 
     /** 返回当前窗口所在显示器的工作区以及显示器原点：[workLeft, workTop, workRight, workBottom, monitorLeft, monitorTop] */
@@ -187,7 +300,7 @@ object NativeWindowFrame {
         info.setInt(20, workTop - monitorTop)
     }
 
-    /** 给窗口补上原生标题栏样式并接管消息；成功后系统最大化动画与工作区限制由 Windows 负责 */
+    /** 给窗口补上原生标题栏样式位并接管消息；成功后系统最大化动画与工作区限制由 Windows 负责 */
     fun install(hwnd: Long): Boolean {
         if (hwnd == 0L) return false
         val winApi = api ?: return false
@@ -220,11 +333,102 @@ object NativeWindowFrame {
                 0,
                 SWP_NOMOVE or SWP_NOSIZE or SWP_NOZORDER or SWP_NOACTIVATE or SWP_FRAMECHANGED
             )
+            NativeFrameLog.log(
+                "install hwnd=0x${hwnd.toString(16)} oldProc=0x${oldProc.toString(16)} cb=0x${callbackAddress.toString(16)} " +
+                    "procNow=0x${winApi.GetWindowLongPtrW(hwnd, GWLP_WNDPROC).toString(16)}"
+            )
+            hookChildren(hwnd)
+            // Compose 的 SkiaLayer 子窗口可能稍晚创建，补扫几轮
+            for (delay in longArrayOf(80, 250, 800, 1800)) {
+                Thread({
+                    try { Thread.sleep(delay) } catch (_: InterruptedException) { return@Thread }
+                    if (installedHwnd == hwnd) hookChildren(hwnd)
+                }, "Mizu-WindowChildScan").apply { isDaemon = true; start() }
+            }
             true
         }.getOrDefault(false)
     }
 
+    /** 给顶层窗口的所有子 HWND 挂钩，保证最大化/全屏时边缘缩放命中测试也被屏蔽 */
+    private fun hookChildren(topHwnd: Long) {
+        val winApi = api ?: return
+        val enumProc = object : ChildEnumCallback {
+            override fun callback(child: Long, lParam: Pointer): Int {
+                try {
+                    // 多轮补扫线程并发执行，必须串行检查+挂钩，避免两个线程都拿到
+                    // 对方刚写入的 callbackAddress 当作 originalProc，形成 CallWindowProc 自递归栈溢出
+                    synchronized(hookLock) {
+                        if (!childOriginals.containsKey(child)) {
+                            val prev = winApi.SetWindowLongPtrW(child, GWLP_WNDPROC, callbackAddress)
+                            if (prev != 0L && prev != callbackAddress) {
+                                childOriginals[child] = prev
+                            } else if (prev == callbackAddress) {
+                                // 已被本次或并发扫描挂钩过；还原为未知处理即可
+                                childOriginals[child] = 0L
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // 子窗口可能正在销毁，忽略
+                }
+                return 1
+            }
+        }
+        runCatching { winApi.EnumChildWindows(topHwnd, enumProc, Pointer.NULL) }
+    }
+
     fun isInstalled(hwnd: Long): Boolean {
         return hwnd != 0L && installedHwnd == hwnd && originalProc != 0L
+    }
+
+    /** 全屏进入 / 退出时锁定或恢复边框缩放 */
+    fun setResizeLocked(hwnd: Long, locked: Boolean) {
+        if (hwnd != 0L && hwnd == installedHwnd) {
+            resizeLocked = locked
+            fullscreenLock = locked
+            applyEdgeResizeSuppression(hwnd)
+        }
+    }
+
+    /** 最大化状态变化时更新边框抑制请求 */
+    fun setMaximized(hwnd: Long, maximized: Boolean) {
+        if (hwnd == 0L || hwnd != installedHwnd) return
+        maximizedSuppressed = maximized
+        applyEdgeResizeSuppression(hwnd)
+    }
+
+    /**
+     * 最大化 / 全屏时摘掉 WS_THICKFRAME（缩放边框样式位）：
+     * 没有 THICKFRAME，DefWindowProc 不会返回任何缩放命中码，Windows 11 的
+     * 「贴屏边缘拖动改窗口大小」手势也没有样式入口，双保险屏蔽边缘缩放；
+     * 还原普通窗口时补回样式，恢复正常拖边缩放。
+     * 全屏与最大化两条抑制请求取或：AWT 状态事件可能异步到达，先进入全屏
+     * 再触发状态回调时不会把全屏期间的样式又加回来。
+     */
+    private fun applyEdgeResizeSuppression(hwnd: Long) {
+        val winApi = api ?: return
+        val suppressed = fullscreenLock || maximizedSuppressed
+        if (suppressed == thickFrameRemoved) return
+        runCatching {
+            val style = winApi.GetWindowLongPtrW(hwnd, GWL_STYLE)
+            val target = if (suppressed) {
+                style and WS_THICKFRAME.inv().toLong()
+            } else {
+                style or WS_THICKFRAME.toLong()
+            }
+            if (target != style) {
+                winApi.SetWindowLongPtrW(hwnd, GWL_STYLE, target)
+                winApi.SetWindowPos(
+                    hwnd,
+                    0L,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE or SWP_NOSIZE or SWP_NOZORDER or SWP_NOACTIVATE or SWP_FRAMECHANGED
+                )
+            }
+            thickFrameRemoved = suppressed
+        }
     }
 }

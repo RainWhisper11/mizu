@@ -446,7 +446,8 @@ fun PlayerOverlay(
                 controller = controller,
                 page = 0,
                 onPageChange = {},
-                onOpenQueue = openQueue,
+                // 队列已打开时再点播放列表键直接收起回到歌词页
+                onOpenQueue = { if (queueProgress.value > 0.001f) closeQueue() else openQueue() },
                 onMore = onMore,
                 onArtistClick = onArtistClick,
                 onOpenLyricStyle = onOpenLyricStyle,

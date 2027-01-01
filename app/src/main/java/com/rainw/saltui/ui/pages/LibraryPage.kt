@@ -47,6 +47,7 @@ import com.moriafly.salt.ui.Text
 import com.moriafly.salt.ui.UnstableSaltUiApi
 import com.moriafly.salt.ui.dialog.BottomSheetDialog
 import com.rainw.saltui.data.LibraryState
+import com.rainw.saltui.data.ListenStatsAccess
 import com.rainw.saltui.data.SortMode
 import com.rainw.saltui.data.SortSettings
 import com.rainw.saltui.data.Song
@@ -111,7 +112,8 @@ fun LibraryPage(
         if (granted && !library.loading && library.localSongs.isEmpty()) library.reload()
     }
 
-    val songs = remember(library.songs, sortSettings.mode) {
+    val statsRevision = ListenStatsAccess.store?.revision ?: 0
+    val songs = remember(library.songs, sortSettings.mode, statsRevision) {
         sortSongs(library.songs, sortSettings.mode)
     }
     val needsPermission = library.folders.isEmpty() && !granted

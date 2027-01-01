@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
+import com.rainw.saltui.data.ListenStatsAccess
 import com.rainw.saltui.data.Song
 import com.rainw.saltui.data.SortSettings
 import com.rainw.saltui.data.sortSongs
@@ -44,7 +45,10 @@ fun PlaylistDetailPage(
     onShowActions: (Song, List<Song>) -> Unit
 ) {
     var sortOpen by remember { mutableStateOf(false) }
-    val sorted = remember(songs, sortSettings.mode) { sortSongs(songs, sortSettings.mode) }
+    val statsRevision = ListenStatsAccess.store?.revision ?: 0
+    val sorted = remember(songs, sortSettings.mode, statsRevision) {
+        sortSongs(songs, sortSettings.mode)
+    }
     val listState = rememberLazyListState()
 
     AutoHideToolbar(

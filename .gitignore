@@ -24,3 +24,6 @@ local.properties
 
 # 本地约定文件（不随仓库发布）
 AGENTS.md
+
+# WorkBuddy 本地数据（不随仓库发布）
+.workbuddy/

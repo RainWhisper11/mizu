@@ -56,7 +56,7 @@
 - 已绑定后的重连：客户端 `startReconnectLoop` → `tryConnect` 发 `hello {deviceId, secret}`；服务端 `handleHello` 校验 `boundPeer` 存在、`peer.isClient == false`、`senderId == peer.deviceId`、`secret == peer.secret`，失败回 `hello_fail` 并断开，成功回 `hello_ok` 后 `attachSession(clientSide=false)`。
 - 已知行为：**连接意外断开与对方主动解绑行为一致**——安卓 `onConnectionLost`、桌面 `readActiveLoop` 的 `finally` 都会调用 `resetBoundState` / `resetBoundStateSync(null)` 直接解除绑定并提示「连接已断开」。因此 `startReconnectLoop` 主要服务于「App/桌面重启后恢复客户端绑定」；已经建立过的会话一旦掉线会被解除，不会原地无限重连（远程中继也会一并停掉）。
 - 断开时的播放与页面行为：
-  - 两端 `resetBoundState` / `resetBoundStateSync` 在清理前先判断 `pauseOnDisconnect = activeSession != null && (mode == Flow || mode == Together)`；满足时调用本机 `player.pauseForSync()`，因此流转/一起听模式下无论是点「断开连接」发送 `unbind`、收到对方 `unbind`，还是心跳/连接意外断开，两侧都会各自暂停。`Independent` 模式不会触发暂停，互不干涉；`clearStaleBindingIfDisconnected` 这类没有活动会话（`activeSession == null`）的陈旧绑定清理不会误暂停。
+  - 两端 `resetBoundState` / `resetBoundStateSync` 在清理前先判断 `pauseOnDisconnect = activeSession != null && (mode == Flow || mode == Together)`；满足时在清会话**之前**先 `player.pauseForSync()` 一次（此时连接仍在，会顺带发出一次 `isPlaying=false` 的 `sync_state` 让对端立即暂停），清理完成后再次 `pauseForSync()` 并调用 `clearDeferredSyncStart()` 清掉一起听延迟起播状态，因此流转/一起听模式下无论是点「断开连接」发送 `unbind`、收到对方 `unbind`，还是心跳/连接意外断开，两侧都会各自暂停并保留当前歌曲与队列。`Independent` 模式不会触发暂停，互不干涉；`clearStaleBindingIfDisconnected` 这类没有活动会话（`activeSession == null`）的陈旧绑定清理不会误暂停。
   - 桌面与安卓界面：连接成功后子路由归 `Home`；断开（`boundPeer == null`）时安卓 `App.kt` 用 `interconnectWasConnected` 记录「曾真正 Connected」，从连接态掉线/解绑时无条件把 `interconnectRouteName` 重置回 `Home`（选择模式首页），避免停在搜索/等待/远程等旧子页；桌面 `InterconnectPage.kt` 用 `LaunchedEffect(connected, peer)` 的 `wasConnected` 做同样处理，且未连接时不会把正在进行的搜索/等待发现页弹回。
 
 ## 远程互联（EasyTier 中继，仅安卓端）
@@ -269,12 +269,13 @@
   - 应用回到前台 / 桌面窗口重新获得焦点（安卓 `Lifecycle.Event.ON_START`，桌面 `LaunchedEffect` + `windowGainedFocus`）调用 `onAppForeground()` → `connectMyDeviceNow(auto = true)`；
   - 网络变化监听 `startNetworkWatch()`：每 5 秒只比较 `localNetworkSignature()`（本机非 loopback IPv4 网卡 + IP 列表，不发任何网络包），签名变化才自动尝试连接；
   - 侧栏底部入口：绑定后显示设备名字（`Glyph.Devices`，不显示“我的设备”前缀），点击 `connectMyDeviceNow(auto = false)` 立即尝试；右侧 8dp 状态圆点：绿色 `isMyDeviceConnected`（与 myDevice 处于 Connected），黄色 `myDeviceConnecting`（正在短时扫描/连接），灰色为未连接；点击时若 `hasActiveOrConnectingLink` 为真（已有会话、正在配对/连接）则不弹任何提示，直接跳到互联页；
-  - `connectMyDeviceNow`：已存在 `activeSession` / `outgoingPair` / `pairJob` 时直接返回（不打断现有连接）；自动触发 8 秒节流 `lastMyDeviceAutoAttemptAt`；若 `boundPeer` 是陈旧绑定先 `clearStaleBindingIfDisconnected()`；随后 `discoverMyDevice(target, timeoutMs)` 短时发 UDP `discover`（广播 + 若记录过 `host` 则单播到该地址，2.5s/4s 超时），只接受 `deviceId == target.deviceId` 的 `offer`，找到后再 `requestPair(found, asMyDevice = true, silent = auto)`。手动触发无响应时 toast「未找到「名称」，请确认两台设备在同一局域网」；自动触发静默失败。
+  - `connectMyDeviceNow`：已存在 `activeSession` / `outgoingPair` / `pairJob` 时直接返回（不打断现有连接）；**手动断开静默期**：`myDeviceAutoMutedUntil`（桌面 `interconnect.json` 字段 `myDeviceAutoMutedUntil`；安卓 SharedPreferences `interconnect` 的 `my_device_auto_muted_until`）未过期时所有 `auto = true` 触发直接返回，任意 `auto = false` 手动连接尝试会清零该时间戳并持久化；自动触发另有 8 秒节流 `lastMyDeviceAutoAttemptAt`；若 `boundPeer` 是陈旧绑定先 `clearStaleBindingIfDisconnected()`；随后 `discoverMyDevice(target, timeoutMs)` 短时发 UDP `discover`（广播 + 若记录过 `host` 则单播到该地址，2.5s/4s 超时），只接受 `deviceId == target.deviceId` 的 `offer`，找到后再 `requestPair(found, asMyDevice = true, silent = auto)`。手动触发无响应时 toast「未找到「名称」，请确认两台设备在同一局域网」；自动触发静默失败。
+  - `unbind()`（互联页确认「断开连接」）：解除绑定并关闭连接的同时把 `myDeviceAutoMutedUntil` 设为 `now + 12h`（两端常量均为 `MY_DEVICE_AUTO_MUTE_MS`）并持久化；只有用户在 12 小时内主动点过一次手动连接（含 `connectMyDeviceNow(auto = false)`、`setMyDevice` 触发的立即连接）才提前解除静默。`clearMyDevice()` / 收到 `my_device_clear` 不设静默期。
 
 ## 数据文件与排查
 
 - 桌面数据目录：`%APPDATA%\Mizu`
-  - `interconnect.json`：`deviceId`（UUID，首次生成）、`boundPeer`、`mode`、`outputDeviceId`、`trustedDevices`、`myDevice`；设备名取 `COMPUTERNAME` / hostname，兜底「Windows 设备」
+  - `interconnect.json`：`deviceId`（UUID，首次生成）、`boundPeer`、`mode`、`outputDeviceId`、`trustedDevices`、`myDevice`、`myDeviceAutoMutedUntil`（手动断开后 12 小时自动重连静默截止毫秒时间戳）；设备名取 `COMPUTERNAME` / hostname，兜底「Windows 设备」
   - `interconnect_cache/`：远程歌曲文件缓存（`index.json` 索引 + `<SHA-256(key)>.<ext>` 文件 + `.part` 临时文件）
   - `synced_files/`：整库同步收到的音频
   - `sync_tmp/`：同步中的临时分块（`<syncId>/<fileId>.part`），完成后清理
@@ -297,3 +298,27 @@
   - `收到 file_request` 后没有 `serveFile 开始` → 对端 key 解析不到本地 URI 或远程绑定被拒绝（远程下 `serveFile 会直接回 file_error`）。
 - 安卓真机验证前先构建安装；桌面端日志目前直接看启动控制台输出。
 - 局域网双机联调、跨设备播放、远程连接和整库同步效果需真机实测，静态排查不要凭空推断。
+
+## 听歌 / 互联统计（stats_sync）
+
+- 两端实现：安卓 `app/.../data/ListenStats.kt`（`ListenStatsStore`），桌面 `desktop/.../data/ListenStats.kt`（同名），JSON 结构与合并规则完全一致。
+- 存储位置：安卓 SharedPreferences `listen_stats` 的 `data` 键；桌面 `%APPDATA%\Mizu\listen_stats.json`。
+- 格式：
+  ```json
+  {"origins":{"<deviceId>":{"plays":{"<歌曲统计键>":3},"listenMs":123456,"connects":2}}}
+  ```
+  - originId 固定使用互联 `deviceId`（安卓 `ANDROID_ID`，桌面 `interconnect.json` 里的 `deviceId`），每台设备只写自己的 origin。
+  - 歌曲统计键：在线歌曲或已绑定在线来源（`OnlineMatchStore`）的本地歌曲用 `online:<onlineId>`，其余本地歌曲用本机 `song.key`。
+  - 播放次数：歌曲实际播放到一半（`positionMs >= duration/2`）时记 1 次；单曲循环每轮重置后重新计；播放结束时若还没记过则兜底记 1 次。同一首歌在一次播放中只记 1 次。
+  - 听歌时长 `listenMs` 累计实际播放时间（毫秒，界面 `formatListenHours` 按小时显示，保留 1 位小数）；只在真正 `isPlaying` 且本机是记录方时累计，暂停 / 切歌会 `flush`。
+  - 互联次数 `connects`：每次成功建立连接只在**客户端一侧**（`attachSession(clientSide = true)`，包括局域网配对、免密“我的设备”、远程连接与重连）加 1，服务端侧不加，保证一次连接全局只 +1。
+- 共享播放记录规则：`localStatsRecorder()`（两端 Interconnect 内）决定本机是否记录统计——
+  - 无连接 / `Independent`：本机记录自己的播放与时长（两端各自记录，同步后累加）；
+  - `Flow`：仅输出端（`outputDeviceId == 本机`）记录；
+  - `Together`：仅 leader（`deviceId < peer.deviceId`）记录。
+  非记录端不累计，避免流转 / 一起听时同一份播放重复记。
+- 同步协议：`stats_sync {type:"stats_sync", origins:{...}}`。两端在 `attachSession` 成功后都会立即发送一次完整 `origins`；本地播放次数 / 连接次数变化和听歌时长每 5 秒落盘时，通过 `ListenStatsStore.onChange` 触发 `sendStatsAsync`（非紧急延迟 1.2 秒合并发送，连接会话失效则丢弃）。
+- 合并规则：收到 `stats_sync` 时按 originId 维度合并，`plays` 逐 key 取 `max`，`listenMs`、`connects` 取 `max`。该合并幂等、可累加离线数据，重复同步 / 两端互发不会重复计数；`Independent` 下两端的 `listenMs` 是各自 origin 的 max 后求和，同样不会因为同步多记一份。
+- 非媒体库歌曲清理：`prune(keepKeys)` 在媒体库或最近播放记录变化时调用（两端 App 的 `LaunchedEffect`）；`keepKeys` = 媒体库所有歌曲统计键 + 最近播放记录（安卓 `PlayHistoryStore.entries`、桌面 `history.entries`，最多 300 首）的统计键。媒体库歌曲永久保留，非媒体库歌曲只保留仍在最近播放里的，超出即从所有 origin 的 `plays` 中删除；空 origin 也会被移除。
+- 排序：两端排序方式统一为 标题 A→Z / Z→A、歌手、专辑、时长（短→长）、添加日期（早→晚 / 晚→早）、播放次数（高→低 / 低→高）；播放次数排序按 `totalPlayCount(statKey(song))` 排序，统计 `revision` 变化会触发列表重排。桌面 `LibraryStore.Sort` 保留旧枚举名 `Title/Artist/Album/AddedAt` 以兼容旧设置。
+- 互联消息为新增类型，旧版本会忽略 `stats_sync`，不影响原有连接流程。

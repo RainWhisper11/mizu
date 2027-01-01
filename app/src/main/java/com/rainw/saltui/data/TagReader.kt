@@ -50,6 +50,33 @@ object TagReader {
         }
     }
 
+    /** 歌词来源说明：外挂 LRC 文件 / 内嵌歌词 / 无 */
+    fun lyricSourceLabel(context: Context, song: Song): String {
+        val lrcUri = song.lrcUri
+        if (!lrcUri.isNullOrEmpty()) {
+            val text = runCatching {
+                context.contentResolver.openInputStream(Uri.parse(lrcUri))?.use { input ->
+                    readAtMost(input, MAX_TAG_BYTES).toString(Charsets.UTF_8)
+                }
+            }.getOrNull()
+            if (!text.isNullOrBlank()) return "外挂 LRC 文件"
+            if (siblingLrcText(song.uri) != null) return "外挂 LRC 文件"
+        } else if (siblingLrcText(song.uri) != null) {
+            return "外挂 LRC 文件"
+        }
+        if (song.uri.isEmpty() && song.id < 0L) return "无"
+        val source = if (song.uri.isNotEmpty()) {
+            Uri.parse(song.uri)
+        } else {
+            android.content.ContentUris.withAppendedId(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                song.id
+            )
+        }
+        val embedded = runCatching { readEmbeddedLyrics(context, source) }.getOrNull()
+        return if (!embedded.isNullOrBlank()) "内嵌歌词" else "无"
+    }
+
     /**
      * 读取歌词：优先同目录同名 .lrc，其次解析文件内嵌标签（ID3 USLT / FLAC / MP4）。
      */

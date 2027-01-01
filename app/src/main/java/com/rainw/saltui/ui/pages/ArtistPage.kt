@@ -38,6 +38,7 @@ import androidx.compose.ui.window.Dialog
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.ArtistSongs
+import com.rainw.saltui.data.ListenStatsAccess
 import com.rainw.saltui.data.OnlineMatchStore
 import com.rainw.saltui.data.Song
 import com.rainw.saltui.data.SortSettings
@@ -147,13 +148,16 @@ fun ArtistPage(
         if (state == null || !state.loaded) loadMore(selected, reset = true)
     }
 
-    val localSorted = remember(localSongs, sortSettings.mode) { sortSongs(localSongs, sortSettings.mode) }
+    val statsRevision = ListenStatsAccess.store?.revision ?: 0
+    val localSorted = remember(localSongs, sortSettings.mode, statsRevision) {
+        sortSongs(localSongs, sortSettings.mode)
+    }
     val tab = states[selected]
     val songs = if (selected == "local") {
         localSorted
     } else {
         val raw = tab?.songs.orEmpty()
-        remember(raw, sortSettings.mode) { sortSongs(raw, sortSettings.mode) }
+        remember(raw, sortSettings.mode, statsRevision) { sortSongs(raw, sortSettings.mode) }
     }
 
     Column(

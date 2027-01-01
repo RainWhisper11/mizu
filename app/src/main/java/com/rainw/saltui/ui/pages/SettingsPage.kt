@@ -52,6 +52,8 @@ import com.moriafly.salt.ui.UnstableSaltUiApi
 import com.rainw.saltui.data.AccentColor
 import com.rainw.saltui.data.AppIconStyle
 import com.rainw.saltui.data.LibraryState
+import com.rainw.saltui.data.ListenStatsStore
+import com.rainw.saltui.data.formatListenHours
 import com.rainw.saltui.data.LyricOverlaySettings
 import com.rainw.saltui.data.MediaFolderStore
 import com.rainw.saltui.data.OnlinePrefs
@@ -60,6 +62,7 @@ import com.rainw.saltui.data.ProgressBarSettings
 import com.rainw.saltui.data.UpdateManager
 import com.rainw.saltui.ui.AppOptionDialog
 import com.rainw.saltui.ui.DialogActionButton
+import com.rainw.saltui.ui.MessageDialog
 import com.rainw.saltui.ui.PressRippleArea
 import com.rainw.saltui.ui.RippleColorLight
 import kotlinx.coroutines.delay
@@ -72,7 +75,9 @@ enum class SettingsSub(val title: String) {
     ProgressBar("顶部进度条"),
     LyricStyle("歌词样式"),
     SidebarKeys("自定义侧栏按键"),
-    Debug("功能调试")
+    Debug("功能调试"),
+    Licenses("开源许可"),
+    LicenseDetail("许可证")
 }
 
 @OptIn(UnstableSaltUiApi::class)
@@ -102,7 +107,9 @@ fun SettingsPage(
     onNeteaseLogin: (String) -> Unit,
     onNeteaseLogout: () -> Unit,
     // 心动模式开关关闭时同步退出当前的心动模式
-    onHeartbeatEnabledChange: (Boolean) -> Unit
+    onHeartbeatEnabledChange: (Boolean) -> Unit,
+    // 统一统计
+    stats: ListenStatsStore
 ) {
     // 子页面的标题与返回键由外层顶栏承担，这里只渲染内容
     when (subPage) {
@@ -151,6 +158,16 @@ fun SettingsPage(
             return
         }
 
+        SettingsSub.Licenses -> {
+            LicensesPageContent(onOpenDetail = { onOpenSubPage(SettingsSub.LicenseDetail) })
+            return
+        }
+
+        SettingsSub.LicenseDetail -> {
+            LicenseDetailPageContent()
+            return
+        }
+
         null -> Unit
     }
 
@@ -176,6 +193,22 @@ fun SettingsPage(
     var iconDialogOpen by remember { mutableStateOf(false) }
     var accentDialogOpen by remember { mutableStateOf(false) }
     var signatureDialogOpen by remember { mutableStateOf(false) }
+    var statsDialogOpen by remember { mutableStateOf(false) }
+    if (statsDialogOpen) {
+        val statsRevision = stats.revision
+        MessageDialog(
+            title = "听歌统计",
+            message = remember(statsRevision) {
+                buildString {
+                    appendLine("听歌时长：${formatListenHours(stats.totalListenMs())}")
+                    appendLine("互联次数：${stats.totalConnects()} 次")
+                    appendLine("累计播放：${stats.totalPlays()} 次")
+                    append("已记录歌曲：${stats.trackedSongCount()} 首")
+                }
+            },
+            onDismiss = { statsDialogOpen = false }
+        )
+    }
     if (signatureDialogOpen) {
         TextInputDialog(
             title = "签名",
@@ -440,6 +473,21 @@ fun SettingsPage(
                     onClick = { signatureDialogOpen = true },
                     text = "签名",
                     sub = signature.ifBlank { "在侧栏下方显示自定义文本" },
+                    arrowType = ItemArrowType.Arrow
+                )
+            }
+        }
+        item { ItemSpacer() }
+        item { SectionTitle(text = "统计") }
+        item {
+            val statsRevision = stats.revision
+            RippleItem {
+                Item(
+                    onClick = { statsDialogOpen = true },
+                    text = "听歌统计",
+                    sub = remember(statsRevision) {
+                        "听歌时长 ${formatListenHours(stats.totalListenMs())} · 互联 ${stats.totalConnects()} 次"
+                    },
                     arrowType = ItemArrowType.Arrow
                 )
             }

@@ -23,6 +23,7 @@ object AppPaths {
     val libraryCacheFile: File get() = File(dataDir, "library.json")
     val playlistsFile: File get() = File(dataDir, "playlists.json")
     val historyFile: File get() = File(dataDir, "history.json")
+    val statsFile: File get() = File(dataDir, "listen_stats.json")
     val playbackSessionFile: File get() = File(dataDir, "playback_session.json")
     val onlineMatchesFile: File get() = File(dataDir, "online_matches.json")
     val onlineLyricsDir: File get() = File(dataDir, "online_lyrics").apply { mkdirs() }

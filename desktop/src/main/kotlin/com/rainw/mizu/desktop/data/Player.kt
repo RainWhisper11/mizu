@@ -141,6 +141,13 @@ class DesktopPlayer(
     private val shuffleHistory = ArrayList<Int>()
     private var lastSessionSaveMs = 0L
 
+    /** 统一统计（由 InterconnectManager 注入） */
+    var stats: ListenStatsStore? = null
+    /** 本机是否负责记录统计：流转非输出端 / 一起听非 leader 为 false */
+    var statsLocalRecorder: (() -> Boolean)? = null
+    private var statsPlayCounted = false
+    private var statsLastTickNanos = 0L
+
     /** 跳转后等待音频线程追上目标进度：期间忽略旧位置回调，避免进度条闪回 */
     private var pendingSeekTargetMs: Long? = null
     private var pendingSeekUntilMs = 0L
@@ -219,7 +226,15 @@ class DesktopPlayer(
         deferredStartKey = null
         engine?.pause()
         isPlaying = false
+        statsLastTickNanos = System.nanoTime()
+        stats?.flush(notify = true)
         notifyChanged()
+    }
+
+    /** 断开互联时调用：清掉一起听延迟起播状态，避免断开后补起播 */
+    fun clearDeferredSyncStart() {
+        pendingAutoPlay = false
+        deferredStartKey = null
     }
 
     /** 播放控制指令拦截：流转模式下非输出设备的操作转给对端 */
@@ -324,11 +339,13 @@ class DesktopPlayer(
         } else {
             engine?.resume()
             isPlaying = true
+            statsLastTickNanos = System.nanoTime()
         }
     }
 
     private fun startCurrent(startMs: Long, autoPlay: Boolean = true) {
         val song = queue.getOrNull(queueIndex) ?: return
+        stats?.flush(notify = true)
         engine?.release()
         engine = null
         loadJob?.cancel()
@@ -336,6 +353,8 @@ class DesktopPlayer(
         val token = ++loadToken
         current = song
         durationMs = song.durationMs
+        statsPlayCounted = false
+        statsLastTickNanos = System.nanoTime()
         pendingSeekTargetMs = null
         pendingSeekUntilMs = 0L
         positionMs = startMs.coerceAtLeast(0L)
@@ -445,6 +464,7 @@ class DesktopPlayer(
     }
 
     private fun startEngine(song: Song, audioFile: File, startMs: Long, autoPlay: Boolean) {
+        statsLastTickNanos = System.nanoTime()
         engine?.release()
         val playable = song.copy(filePath = audioFile.absolutePath)
         val newEngine = PlaybackEngine(
@@ -477,6 +497,7 @@ class DesktopPlayer(
                             positionMs = ms
                             saveSessionProgressIfNeeded()
                         }
+                        statsTick(ms)
                     }
                 }
             },
@@ -495,6 +516,42 @@ class DesktopPlayer(
         isPlaying = autoPlay
         pendingAutoPlay = autoPlay
         newEngine.start()
+    }
+
+    /** 听歌时长与「播放过半记一次」统计；只在本机负责记录时累计 */
+    private fun statsTick(position: Long) {
+        val store = stats ?: return
+        val song = current ?: return
+        val now = System.nanoTime()
+        val allowed = !silentOutput && (statsLocalRecorder?.invoke() ?: true)
+        if (!isPlaying || !allowed) {
+            statsLastTickNanos = now
+            return
+        }
+        // 只统计真实播放时间：暂停期间引擎不产生 tick，恢复后首帧的时间隙会很大，
+        // 超过 2 秒的隙说明中间经历过暂停/卡顿，直接重新计时而不是保底记 2 秒
+        val deltaMs = (now - statsLastTickNanos) / 1_000_000L
+        statsLastTickNanos = now
+        if (deltaMs in 1..2000L) store.addListenMs(deltaMs)
+        if (!statsPlayCounted) {
+            val total = durationMs.takeIf { it > 0L } ?: song.durationMs
+            if (total > 0L && position >= total / 2L) {
+                statsPlayCounted = true
+                store.recordPlay(store.statKey(song))
+            }
+        }
+    }
+
+    /** 播完时兜底记一次（例如时长未知或刚过一半就结束时） */
+    private fun statsOnCompletion() {
+        val store = stats ?: return
+        val song = current ?: return
+        val allowed = !silentOutput && (statsLocalRecorder?.invoke() ?: true)
+        if (!allowed) return
+        if (!statsPlayCounted) {
+            statsPlayCounted = true
+            store.recordPlay(store.statKey(song))
+        }
     }
 
     /** 一起听就绪握手完成后由互联层放行，开始播放当前等待中的歌曲 */
@@ -516,6 +573,7 @@ class DesktopPlayer(
     }
 
     private fun onTrackEnded() {
+        statsOnCompletion()
         if (playModeState == PlayMode.RepeatOne) {
             // 单曲循环：直接从头重播当前曲目
             startCurrent(0L, autoPlay = true)
@@ -529,6 +587,8 @@ class DesktopPlayer(
             engine = null
             positionMs = durationMs
             lyricPositionMs = durationMs
+            statsLastTickNanos = System.nanoTime()
+            stats?.flush(notify = true)
             return
         }
         nextInternal()
@@ -553,6 +613,8 @@ class DesktopPlayer(
             engine?.pause()
             isPlaying = false
             pendingAutoPlay = false
+            statsLastTickNanos = System.nanoTime()
+            stats?.flush(notify = true)
             notifyChanged()
             return
         }
@@ -839,6 +901,8 @@ class DesktopPlayer(
     }
 
     private fun clearPlaybackInternal() {
+        stats?.flush(notify = true)
+        statsPlayCounted = false
         engine?.release()
         engine = null
         loadJob?.cancel()
@@ -932,6 +996,8 @@ class DesktopPlayer(
                         if (isPlaying) {
                             engine?.pause()
                             isPlaying = false
+                            statsLastTickNanos = System.nanoTime()
+                            stats?.flush(notify = true)
                         }
                         seekInternal(targetPos)
                     } else {
@@ -987,6 +1053,7 @@ class DesktopPlayer(
 
     /** 窗口关闭时释放声卡 */
     fun release() {
+        stats?.flush(notify = true)
         saveSession()
         engine?.release()
         engine = null

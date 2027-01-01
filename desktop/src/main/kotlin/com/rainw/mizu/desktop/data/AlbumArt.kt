@@ -59,10 +59,8 @@ object AlbumArt {
         // 等缓存文件就绪、current 带上真实 filePath 或 InterconnectFileCache 命中后还会重新读取内嵌封面
         if (!song.isOnline && song.filePath.isBlank() && song.ownerId == null) return@withContext null
         cache[song.key]?.let { return@withContext it }
-        if (song.key in missing) return@withContext null
         decodePermits.withPermit {
             cache[song.key]?.let { return@withPermit it }
-            if (song.key in missing) return@withPermit null
             var bitmap: ImageBitmap? = null
             if (song.isOnline) {
                 // 网络歌曲优先使用同步时带来的封面地址；缺地址时从匹配记录 / remoteJson 兜底
@@ -81,13 +79,13 @@ object AlbumArt {
                 // 对端本地歌曲：current 以外的队列行没有 filePath，但缓存文件可能已经预取完成
                 val localFile = song.file.takeIf { it.isFile }
                     ?: song.ownerId?.let { InterconnectFileCache.resolve(song.key) }
-                if (localFile == null && song.filePath.isBlank()) return@withPermit null
                 val localBytes = localFile?.let { file ->
                     runCatching { TagReader.read(file)?.artwork }.getOrNull()
                 }
                 bitmap = localBytes?.let { decode(it) }
-                // 本地没有内嵌封面时，按网易云匹配结果下载封面（带磁盘缓存）
-                if (bitmap == null) {
+                // 没有可读的本地文件（对端歌曲音频还没缓存）或文件里没有内嵌封面时，
+                // 与常规列表一样按网易云匹配结果主动下载封面（带磁盘缓存）
+                if (bitmap == null && song.key !in missing) {
                     var url = OnlineMatchStore.get(song.key)?.artworkUrl.orEmpty()
                     // 还没匹配过才搜索；已经匹配过（封面缓存被淘汰）直接按记录的地址重新下载
                     if (url.isBlank() && onlineTried.add(song.key)) {
@@ -105,6 +103,8 @@ object AlbumArt {
                     missing += song.key
                 }
             } else {
+                // 匹配成功或后来拿到了带内嵌封面的缓存文件：解除失败标记，下次直接命中缓存
+                missing -= song.key
                 cache[song.key] = bitmap
             }
             bitmap

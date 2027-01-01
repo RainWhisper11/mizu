@@ -16,7 +16,10 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -42,6 +45,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -52,6 +56,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -73,6 +79,10 @@ import com.rainw.mizu.desktop.data.DesktopNeteasePlaylists
 import com.rainw.mizu.desktop.data.DesktopNeteaseSheet
 import com.rainw.mizu.desktop.data.DesktopPlayer
 import com.rainw.mizu.desktop.data.LibraryStore
+import com.rainw.mizu.desktop.data.ListenStatsAccess
+import com.rainw.mizu.desktop.data.ListenStatsStore
+import com.rainw.mizu.desktop.data.formatListenHours
+import com.rainw.mizu.desktop.data.sortSongs
 import com.rainw.mizu.desktop.data.NeteaseAccount
 import com.rainw.mizu.desktop.data.PlayMode
 import com.rainw.mizu.desktop.data.PlayerBackground
@@ -956,7 +966,10 @@ private fun NeteasePlaylistDetailPage(
     val listState = rememberLazyListState()
     var sort by remember(sheet.id) { mutableStateOf<LibraryStore.Sort?>(null) }
     var sortOpen by remember(sheet.id) { mutableStateOf(false) }
-    val sortedSongs = remember(songs, sort) { songs?.let { sortSongsForList(it, sort) } }
+    val statsRevision = ListenStatsAccess.store?.revision ?: 0
+    val sortedSongs = remember(songs, sort, statsRevision) {
+        songs?.let { sortSongs(it, sort ?: LibraryStore.Sort.Title, ListenStatsAccess.store) }
+    }
     Column(modifier = Modifier.fillMaxSize()) {
         PageToolbar(title = sheet.name, count = songs?.size, onBack = onBack) {
             GlyphButton(
@@ -1054,7 +1067,11 @@ fun PlaylistDetailPage(
     val songs = playlist.songs
     var sort by remember(playlist.id) { mutableStateOf<LibraryStore.Sort?>(null) }
     var sortOpen by remember(playlist.id) { mutableStateOf(false) }
-    val sortedSongs = remember(songs, sort) { sortSongsForList(songs, sort) }
+    val statsRevision = ListenStatsAccess.store?.revision ?: 0
+    val sortValue = sort
+    val sortedSongs = remember(songs, sortValue, statsRevision) {
+        if (sortValue == null) songs else sortSongs(songs, sortValue, ListenStatsAccess.store)
+    }
     var selectionMode by remember(playlist.id) { mutableStateOf(false) }
     var selectedKeys by remember(playlist.id) { mutableStateOf(setOf<String>()) }
     val selectedSongs = remember(songs, selectedKeys) {
@@ -1226,23 +1243,6 @@ fun PlaylistDetailPage(
     }
 }
 
-/** 歌单内歌曲排序：与媒体库使用同一套排序规则 */
-private fun sortSongsForList(songs: List<Song>, sort: LibraryStore.Sort?): List<Song> = when (sort) {
-    null -> songs
-    LibraryStore.Sort.Title -> songs.sortedWith(
-        compareBy<Song, String>(String.CASE_INSENSITIVE_ORDER) { it.title }
-    )
-    LibraryStore.Sort.Artist -> songs.sortedWith(
-        compareBy<Song, String>(String.CASE_INSENSITIVE_ORDER) { it.artist }
-            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
-    )
-    LibraryStore.Sort.Album -> songs.sortedWith(
-        compareBy<Song, String>(String.CASE_INSENSITIVE_ORDER) { it.album }
-            .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }
-    )
-    LibraryStore.Sort.AddedAt -> songs.sortedByDescending { it.addedAtMs }
-}
-
 /** 播放记录页 */
 @Composable
 fun HistoryPage(
@@ -1397,6 +1397,10 @@ fun QueuePage(
     val rowHeightPx = with(LocalDensity.current) { QueueRowHeight.toPx() }
     var dragIndex by remember { mutableIntStateOf(-1) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
+    var dragPointerY by remember { mutableFloatStateOf(0f) }
+    val density = LocalDensity.current
+    val hotZonePx = with(density) { 72.dp.toPx() }
+    val maxAutoScrollSpeed = with(density) { 680.dp.toPx() }
     var lastScrolledKey by remember { mutableStateOf(currentKey) }
 
     LaunchedEffect(currentKey) {
@@ -1408,33 +1412,25 @@ fun QueuePage(
         }
     }
 
-    // 拖到列表上下边缘时自动滚动；列表滚了多少就补偿拖动位移，让鼠标下的行保持不动
+    // 拖到列表上下边缘时自动滚动；上下对称、限速，按实际滚动量补偿拖动位移
     LaunchedEffect(dragIndex) {
         if (dragIndex < 0) return@LaunchedEffect
-        while (isActive) {
-            val info = listState.layoutInfo
-            val item = info.visibleItemsInfo.firstOrNull { it.index == dragIndex }
-            if (item != null) {
-                val visualTop = item.offset + dragOffset
-                val visualBottom = visualTop + item.size
-                val edge = rowHeightPx * 1.1f
-                val scroll = when {
-                    visualTop < info.viewportStartOffset + edge ->
-                        -((info.viewportStartOffset + edge - visualTop) / 4f)
-                            .coerceIn(-rowHeightPx * 0.8f, 0f)
+        autoScrollForDrag(
+            listState = listState,
+            pointerYProvider = { dragPointerY },
+            hotZonePx = hotZonePx,
+            maxSpeedPxPerSec = maxAutoScrollSpeed
+        ) { actual -> dragOffset += actual }
+    }
 
-                    visualBottom > info.viewportEndOffset - edge ->
-                        ((visualBottom - info.viewportEndOffset + edge) / 4f)
-                            .coerceIn(0f, rowHeightPx * 0.8f)
-
-                    else -> 0f
-                }
-                if (scroll != 0f) {
-                    listState.scrollBy(scroll)
-                    dragOffset += scroll
-                }
+    // 拖动位移钳在视口内：排序目标与浮动行显示都用它，指针拖出窗口外时目标停在边界
+    val clampedDragOffset by remember {
+        derivedStateOf {
+            if (dragIndex < 0) {
+                0f
+            } else {
+                clampDragTranslation(listState, dragIndex, rowHeightPx, dragOffset)
             }
-            delay(16)
         }
     }
 
@@ -1452,59 +1448,105 @@ fun QueuePage(
                 Text(text = "播放队列是空的", color = SaltTheme.colors.subText)
             }
         } else {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize().smoothScroll(listState),
-                contentPadding = PaddingValues(start = 10.dp, end = 10.dp, bottom = 16.dp)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
             ) {
-                itemsIndexed(
-                    items = queue,
-                    key = { index, song -> "${index}_${song.key}" }
-                ) { index, song ->
-                    // 拖动过程中：经过的其它行实时让位（带过渡动画）
-                    val targetIndex = if (dragIndex >= 0) {
-                        (dragIndex + (dragOffset / rowHeightPx).roundToInt())
-                            .coerceIn(0, queue.lastIndex)
-                    } else {
-                        -1
-                    }
-                    val shiftTarget = when {
-                        dragIndex < 0 || index == dragIndex -> 0f
-                        dragIndex < targetIndex && index in (dragIndex + 1)..targetIndex -> -rowHeightPx
-                        targetIndex < dragIndex && index in targetIndex until dragIndex -> rowHeightPx
-                        else -> 0f
-                    }
-                    val shift by animateFloatAsState(
-                        targetValue = shiftTarget,
-                        animationSpec = tween(160),
-                        label = "queueShift$index"
-                    )
-                    QueueRow(
-                        song = song,
-                        selected = song.key == currentKey,
-                        onClick = { player.playAt(index) },
-                        onRemove = { player.removeFromQueue(index) },
-                        onMore = { onShowActions(song, index) },
-                        modifier = Modifier
-                            .zIndex(if (dragIndex == index) 1f else 0f)
-                            .graphicsLayer {
-                                translationY = if (dragIndex == index) dragOffset else shift
-                            },
-                        onDragStart = {
-                            dragIndex = index
-                            dragOffset = 0f
-                        },
-                        onDrag = { delta -> dragOffset += delta },
-                        onDragEnd = {
-                            if (dragIndex >= 0) {
-                                val target = (dragIndex + (dragOffset / rowHeightPx).roundToInt())
-                                    .coerceIn(0, queue.lastIndex)
-                                player.moveInQueue(dragIndex, target)
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .smoothScroll(listState)
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                dragPointerY = down.position.y
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    dragPointerY = change.position.y
+                                    if (!change.pressed) break
+                                }
                             }
-                            dragIndex = -1
-                            dragOffset = 0f
+                        },
+                    contentPadding = PaddingValues(start = 10.dp, end = 10.dp, bottom = 16.dp)
+                ) {
+                    itemsIndexed(
+                        items = queue,
+                        key = { index, song -> "${index}_${song.key}" }
+                    ) { index, song ->
+                        // 拖动过程中：经过的其它行实时让位（带过渡动画）
+                        val targetIndex = if (dragIndex >= 0) {
+                            (dragIndex + (clampedDragOffset / rowHeightPx).roundToInt())
+                                .coerceIn(0, queue.lastIndex)
+                        } else {
+                            -1
                         }
-                    )
+                        val shiftTarget = when {
+                            dragIndex < 0 || index == dragIndex -> 0f
+                            dragIndex < targetIndex && index in (dragIndex + 1)..targetIndex -> -rowHeightPx
+                            targetIndex < dragIndex && index in targetIndex until dragIndex -> rowHeightPx
+                            else -> 0f
+                        }
+                        val shift by animateFloatAsState(
+                            targetValue = shiftTarget,
+                            animationSpec = tween(160),
+                            label = "queueShift$index"
+                        )
+                        QueueRow(
+                            song = song,
+                            selected = song.key == currentKey,
+                            onClick = { player.playAt(index) },
+                            onRemove = { player.removeFromQueue(index) },
+                            onMore = { onShowActions(song, index) },
+                            modifier = Modifier
+                                .zIndex(if (dragIndex == index) 1f else 0f)
+                                .graphicsLayer {
+                                    // 被拖行原位隐藏，由列表上方浮动的视觉副本显示
+                                    if (dragIndex == index) alpha = 0f else translationY = shift
+                                },
+                            onDragStart = {
+                                dragIndex = index
+                                dragOffset = 0f
+                            },
+                            onDrag = { delta -> dragOffset += delta },
+                            onDragEnd = {
+                                if (dragIndex >= 0) {
+                                    val target = (dragIndex + (clampedDragOffset / rowHeightPx).roundToInt())
+                                        .coerceIn(0, queue.lastIndex)
+                                    player.moveInQueue(dragIndex, target)
+                                }
+                                dragIndex = -1
+                                dragOffset = 0f
+                            }
+                        )
+                    }
+                }
+                // 浮动拖动行：独立于 LazyColumn 渲染，列表滚多远都不会被回收而消失；
+                // 显示位置 = 行布局位置 + 钳制后的拖动位移，拖出窗口时停在列表边界
+                val dragSong = queue.getOrNull(dragIndex)
+                val dragItemOffset = if (dragIndex >= 0) {
+                    lazyItemViewportOffset(listState, dragIndex, rowHeightPx)
+                } else {
+                    null
+                }
+                if (dragSong != null && dragItemOffset != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(horizontal = 10.dp)
+                            .offset { IntOffset(0, (dragItemOffset + clampedDragOffset).roundToInt()) }
+                            .fillMaxWidth()
+                    ) {
+                        QueueRow(
+                            song = dragSong,
+                            selected = dragSong.key == currentKey,
+                            onClick = {},
+                            onRemove = {},
+                            visualOnly = true
+                        )
+                    }
                 }
             }
         }
@@ -1527,14 +1569,16 @@ fun SettingsPage(
     onOpenNeteaseAccount: () -> Unit,
     onDedupeSongs: () -> Unit,
     onClearPlayback: () -> Unit,
-    onMessage: (String) -> Unit
+    onMessage: (String) -> Unit,
+    stats: ListenStatsStore
 ) {
     // 与歌单详情一致的子页过渡：进入子页从右滑入，返回向左滑出
     AnimatedContent(
         targetState = subPage,
         modifier = Modifier.fillMaxSize(),
         transitionSpec = {
-            val forward = targetState != null && initialState == null
+            // 子页只会越进越深：目标是子页就是前进方向（关于→开源许可→详情都是前进），null 是返回
+            val forward = targetState != null
             val dir = if (forward) 1 else -1
             val spec = tween<IntOffset>(
                 durationMillis = 320,
@@ -1552,7 +1596,10 @@ fun SettingsPage(
                 DesktopSettingsSub.Netease -> NeteaseAccountSubPage(settings, player, onMessage)
                 DesktopSettingsSub.LyricStyle -> LyricStylePageContent(Modifier.fillMaxSize())
                 DesktopSettingsSub.SidebarKeys -> SidebarKeysSubPage()
-                DesktopSettingsSub.About -> AboutPageContent()
+                DesktopSettingsSub.Stats -> StatsSubPage(stats)
+                DesktopSettingsSub.About -> AboutPageContent(onOpenLicenses = { onOpenSubPage(DesktopSettingsSub.Licenses) })
+                DesktopSettingsSub.Licenses -> LicensesContent(onOpenDetail = { onOpenSubPage(DesktopSettingsSub.LicenseDetail) })
+                DesktopSettingsSub.LicenseDetail -> LicenseDetailContent()
                 DesktopSettingsSub.Debug -> DebugSubPage(
                     settings = settings,
                     onTriggerUpdate = {
@@ -1733,6 +1780,17 @@ fun SettingsPage(
                     state = settings.defaultOnlineSearch,
                     onChange = { settings.updateDefaultOnlineSearch(it) },
                     text = "默认使用联网搜索"
+                )
+            }
+            item { SectionTitle(text = "统计") }
+            item {
+                val statsRevision = stats.revision
+                SettingRow(
+                    title = "听歌统计",
+                    sub = remember(statsRevision) {
+                        "听歌时长 ${formatListenHours(stats.totalListenMs())} · 互联 ${stats.totalConnects()} 次"
+                    },
+                    onClick = { onOpenSubPage(DesktopSettingsSub.Stats) }
                 )
             }
             item { SectionTitle(text = "更新") }
@@ -2041,7 +2099,7 @@ fun SongInfoDialog(song: Song, onDismiss: () -> Unit) {
         }.getOrDefault("-")
     }
     MessageDialog(
-        title = "歌曲信息",
+        title = "播放信息",
         message = buildString {
             appendLine("标题：${song.title}")
             appendLine("艺术家：${song.artist}")
