@@ -30,8 +30,12 @@ data class UpdateInfo(
  */
 object UpdateManager {
 
-    /** 当前桌面版版本号，需与设置页显示保持一致 */
-    const val CURRENT_VERSION = "0.5.0"
+    /**
+     * 当前桌面版版本号：由 desktop/build.gradle.kts 通过 -Dmizu.version 注入，
+     * 避免像以前那样硬编码后忘了跟着发版更新（否则已是最新版仍反复提示有新版本）。
+     */
+    val CURRENT_VERSION: String =
+        System.getProperty("mizu.version")?.trim()?.takeIf { it.isNotEmpty() } ?: "0.5.3"
 
     private const val API_URL =
         "https://gitee.com/api/v5/repos/rainwhisper11/mizu/releases?page=1&per_page=20&direction=desc"
@@ -254,12 +258,15 @@ object UpdateManager {
         ZipInputStream(zipFile.inputStream().buffered()).use { input ->
             while (true) {
                 val entry = input.nextEntry ?: break
-                val outFile = File(destDir, entry.name)
+                // PowerShell Compress-Archive 会把路径分隔符写成反斜杠，这里是 Windows 上
+                // 不改的话目录条目会被当成 0 字节文件建出来，后续子目录写入直接报找不到路径
+                val entryName = entry.name.replace('\\', '/')
+                val outFile = File(destDir, entryName)
                 val outPath = outFile.canonicalPath
                 if (outPath != destPath && !outPath.startsWith(destPath + File.separator)) {
                     error("更新包目录结构非法")
                 }
-                if (entry.isDirectory) {
+                if (entry.isDirectory || entryName.endsWith("/")) {
                     outFile.mkdirs()
                 } else {
                     outFile.parentFile?.mkdirs()

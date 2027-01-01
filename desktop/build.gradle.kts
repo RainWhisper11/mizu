@@ -1,5 +1,8 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 
+// 桌面版版本号唯一来源：安装包版本与 APP 内「当前版本 / 检查更新」比较都读这里
+val mizuVersion = "0.5.3"
+
 plugins {
     kotlin("jvm")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -44,13 +47,15 @@ compose.desktop {
             "-Xms32m",
             "-Xmx256m",
             "-XX:ReservedCodeCacheSize=64m",
-            "-XX:MaxMetaspaceSize=160m"
+            "-XX:MaxMetaspaceSize=160m",
+            // 供 UpdateManager 读取当前版本号，和 packageVersion 保持一致
+            "-Dmizu.version=$mizuVersion"
         )
 
         nativeDistributions {
             targetFormats(TargetFormat.Msi, TargetFormat.Exe)
             packageName = "Mizu"
-            packageVersion = "0.5.2"
+            packageVersion = mizuVersion
             description = "Mizu 桌面版"
             vendor = "RainWhisper"
             windows {
