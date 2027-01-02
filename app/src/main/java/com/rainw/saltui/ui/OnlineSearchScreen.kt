@@ -31,10 +31,13 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -59,11 +62,13 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.OnlineMusic
+import com.rainw.saltui.data.OnlineSearchHistory
 import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.data.PlayerController
 import com.rainw.saltui.data.Song
@@ -133,6 +138,9 @@ fun OnlineSearchScreen(
     var states by remember { mutableStateOf<Map<String, PlatformData>>(emptyMap()) }
     // 每次新搜索 +1，用于丢弃过期的返回结果
     var token by remember { mutableStateOf(0) }
+    val history = OnlineSearchHistory.entries
+
+    LaunchedEffect(Unit) { OnlineSearchHistory.ensureLoaded(context) }
 
     BackHandler(enabled = !playerOpen) { onClose() }
 
@@ -159,6 +167,7 @@ fun OnlineSearchScreen(
         if (kw.isNotEmpty()) {
             query = kw
             keyword = kw
+            OnlineSearchHistory.record(context, kw)
         }
     }
 
@@ -221,6 +230,7 @@ fun OnlineSearchScreen(
         if (kw.isNotEmpty()) {
             token += 1
             keyword = kw
+            OnlineSearchHistory.record(context, kw)
             states = emptyMap()
             keyboard?.hide()
             fetchPage(selected, kw, targetPages = 2)
@@ -347,7 +357,21 @@ fun OnlineSearchScreen(
             val data = states[source] ?: PlatformData()
             Column(modifier = Modifier.fillMaxSize()) {
                 when {
-                    keyword.isBlank() -> CenterHint("输入搜索内容后确认，从网络音源搜索")
+                    keyword.isBlank() -> {
+                        if (history.isEmpty()) {
+                            CenterHint("输入搜索内容后确认，从网络音源搜索")
+                        } else {
+                            OnlineHistoryList(
+                                entries = history,
+                                onSelect = { kw ->
+                                    query = kw
+                                    startSearch(kw)
+                                },
+                                onRemove = { OnlineSearchHistory.remove(context, it) },
+                                onClear = { OnlineSearchHistory.clear(context) }
+                            )
+                        }
+                    }
                     data.loading && data.songs.isEmpty() -> CenterHint("正在搜索…")
                     data.error != null && data.songs.isEmpty() -> CenterHint(data.error ?: "搜索失败")
                     data.songs.isEmpty() -> CenterHint("没有搜索到结果")
@@ -461,6 +485,86 @@ internal fun PlatformTab(
             )
             .padding(horizontal = 14.dp, vertical = 7.dp)
     )
+}
+
+/** 联网搜索页未输入关键词时展示的历史记录：点条目直接搜索，右侧可单条删除或一键清空 */
+@Composable
+private fun ColumnScope.OnlineHistoryList(
+    entries: List<String>,
+    onSelect: (String) -> Unit,
+    onRemove: (String) -> Unit,
+    onClear: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = "搜索记录",
+            color = SaltTheme.colors.subText,
+            fontSize = 13.sp,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = "清空",
+            color = SaltTheme.colors.subText,
+            fontSize = 13.sp,
+            modifier = Modifier
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onClear
+                )
+                .padding(horizontal = 4.dp, vertical = 2.dp)
+        )
+    }
+    LazyColumn(
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth()
+            .imePadding(),
+        contentPadding = PaddingValues(bottom = 24.dp)
+    ) {
+        items(entries, key = { it }) { kw ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = { onSelect(kw) }
+                    )
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                GlyphIcon(glyph = Glyph.History, color = SaltTheme.colors.subText)
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                    text = kw,
+                    color = SaltTheme.colors.text,
+                    fontSize = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { onRemove(kw) }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    GlyphIcon(glyph = Glyph.Close, color = SaltTheme.colors.subText)
+                }
+            }
+        }
+    }
 }
 
 @Composable
