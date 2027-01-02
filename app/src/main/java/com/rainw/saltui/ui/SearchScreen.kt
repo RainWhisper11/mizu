@@ -66,6 +66,8 @@ fun SearchScreen(
     onClose: () -> Unit,
     onPlay: (Song) -> Unit,
     onPlayNext: (Song) -> Unit,
+    continuousAdd: Boolean = false,
+    onContinuousAdd: (Song) -> Unit = {},
     // 点右侧竖三点：打开歌曲操作菜单
     onShowActions: (Song, List<Song>) -> Unit,
     onDragUp: (Float) -> Unit,
@@ -273,7 +275,9 @@ fun SearchScreen(
                         onClick = {
                             focusManager.clearFocus()
                             keyboard?.hide()
-                            if (song.key == currentKey) {
+                            if (continuousAdd) {
+                                onContinuousAdd(song)
+                            } else if (song.key == currentKey) {
                                 // 正在播放：只展开播放页，不重播、也不关搜索页
                                 onOpenPlayer()
                             } else {

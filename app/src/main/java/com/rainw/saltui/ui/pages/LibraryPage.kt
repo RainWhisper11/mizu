@@ -69,6 +69,9 @@ fun LibraryPage(
     onExitSelection: () -> Unit,
     allSelected: Boolean = false,
     onToggleSelectAll: () -> Unit = {},
+    continuousAdd: Boolean = false,
+    onToggleContinuousAdd: () -> Unit = {},
+    onContinuousAdd: (Song) -> Unit = {},
     onPlay: (Song, List<Song>) -> Unit,
     onPlayNext: (Song) -> Unit,
     onShufflePlay: (List<Song>) -> Unit,
@@ -184,6 +187,8 @@ fun LibraryPage(
                         onToggleSelection = {
                             if (selectionMode) onExitSelection() else onEnterSelection()
                         },
+                        continuousAdd = continuousAdd,
+                        onToggleContinuousAdd = onToggleContinuousAdd,
                         allSelected = allSelected,
                         onToggleSelectAll = onToggleSelectAll
                     )
@@ -208,7 +213,11 @@ fun LibraryPage(
                             selectionMode = selectionMode,
                             checked = song.key in selectedKeys,
                             onClick = {
-                                if (selectionMode) onToggleSelection(song) else onPlay(song, songs)
+                                when {
+                                    selectionMode -> onToggleSelection(song)
+                                    continuousAdd -> onContinuousAdd(song)
+                                    else -> onPlay(song, songs)
+                                }
                             },
                             onPlayNext = { onPlayNext(song) },
                             onMore = { onShowActions(song, songs) }

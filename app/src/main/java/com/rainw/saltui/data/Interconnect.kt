@@ -359,6 +359,45 @@ class InterconnectManager(context: Context, player: PlayerController) {
     val hasActiveOrConnectingLink: Boolean
         get() = activeSession != null || outgoingPair != null ||
             pairJob?.isActive == true || linkState == LinkState.Connecting
+    /** 当前已连接的对方设备（仅已连接时非空） */
+    val connectedPeer: BoundPeer?
+        get() = boundPeer?.takeIf { linkState == LinkState.Connected }
+    /** 当前已连接设备的显示名：是我的设备时优先用本地备注名 */
+    val connectedPeerDisplayName: String?
+        get() {
+            val peer = connectedPeer ?: return null
+            return myDevice?.takeIf { it.deviceId == peer.deviceId }?.name?.takeIf { it.isNotBlank() }
+                ?: peer.name
+        }
+    /** 播放器 / 顶栏的互联提示文案：仅已连接且处于一起听 / 流转时非空，独立模式返回 null */
+    val activeInterconnectHint: String?
+        get() {
+            val name = connectedPeerDisplayName ?: return null
+            return when (mode) {
+                InterconnectMode.Independent -> null
+                InterconnectMode.Together -> "与 $name 一起听"
+                InterconnectMode.Flow -> if (outputDeviceId == deviceId) {
+                    "正在当前设备上流转"
+                } else {
+                    "播放流转至 $name"
+                }
+            }
+        }
+
+    /** 竖屏顶栏空间不足时的简略提示：设备名替换为“其他设备”，且与前后文字不空格隔开 */
+    val activeInterconnectHintCompact: String?
+        get() {
+            connectedPeerDisplayName ?: return null
+            return when (mode) {
+                InterconnectMode.Independent -> null
+                InterconnectMode.Together -> "与其他设备一起听"
+                InterconnectMode.Flow -> if (outputDeviceId == deviceId) {
+                    "正在当前设备上流转"
+                } else {
+                    "播放流转至其他设备"
+                }
+            }
+        }
 
     var trustIncomingPair by mutableStateOf(false)
         private set
@@ -532,6 +571,15 @@ class InterconnectManager(context: Context, player: PlayerController) {
     }
 
     private fun resolveDeviceName(): String {
+        // 优先读取系统设置里 WLAN / 蓝牙界面改过的“设备名称”，读不到再退回厂商 + 型号
+        val systemName = runCatching {
+            android.provider.Settings.Secure.getString(appContext.contentResolver, "bluetooth_name")
+        }.getOrNull()?.trim().orEmpty().ifEmpty {
+            runCatching {
+                android.provider.Settings.Global.getString(appContext.contentResolver, "device_name")
+            }.getOrNull()?.trim().orEmpty()
+        }
+        if (systemName.isNotEmpty()) return systemName
         val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
         val model = Build.MODEL?.trim().orEmpty()
         val raw = when {
@@ -1242,6 +1290,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
         player.stats = stats
         player.statsLocalRecorder = { localStatsRecorder() }
         stats.onChange = { urgent -> sendStatsAsync(urgent) }
+        FuriganaOverrides.onChange = { sendLyricsSyncAsync() }
         updateOutputSilent()
     }
 
@@ -1273,6 +1322,22 @@ class InterconnectManager(context: Context, player: PlayerController) {
     private fun statsMessage(): JSONObject = JSONObject().apply {
         put("type", "stats_sync")
         put("origins", stats.exportOriginsJson())
+    }
+
+    /** 把本机编辑过的歌词覆盖发给当前对端；稍作延迟合并连续保存 */
+    private fun sendLyricsSyncAsync() {
+        val conn = activeSession ?: return
+        if (conn.closed) return
+        ioScope.launch {
+            delay(300)
+            if (conn.closed || activeSession !== conn) return@launch
+            runCatching { conn.sendJson(lyricsSyncMessage()) }
+        }
+    }
+
+    private fun lyricsSyncMessage(): JSONObject = JSONObject().apply {
+        put("type", "lyrics_sync")
+        put("overrides", FuriganaOverrides.exportForSync(appContext))
     }
 
     private fun togetherSyncActive(): Boolean {
@@ -2067,6 +2132,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
         player.remoteSongResolver = null
         player.autoAdvanceAllowed = null
         stats.onChange = null
+        FuriganaOverrides.onChange = null
         stats.flush(notify = false)
         player.statsLocalRecorder = null
         player.syncStartBlockedListener = null
@@ -2415,6 +2481,7 @@ class InterconnectManager(context: Context, player: PlayerController) {
         }
         // 连接成功后交换统计数据：离线期间的记录按 origin 合并，幂等不重复
         runCatching { conn.sendJson(statsMessage()) }
+        runCatching { conn.sendJson(lyricsSyncMessage()) }
         // 以 Together 重连/新连上时双方都需要重新完成一次就绪握手
         withContext(Dispatchers.Main.immediate) {
             if (activeSession === conn && mode == InterconnectMode.Together) {
@@ -2842,6 +2909,13 @@ class InterconnectManager(context: Context, player: PlayerController) {
                 val origins = msg.optJSONObject("origins") ?: return
                 withContext(Dispatchers.Main.immediate) {
                     stats.mergeFromJson(origins)
+                }
+            }
+
+            "lyrics_sync" -> {
+                val overrides = msg.optJSONObject("overrides") ?: return
+                withContext(Dispatchers.Main.immediate) {
+                    FuriganaOverrides.mergeFromSync(appContext, overrides)
                 }
             }
 
@@ -3442,6 +3516,12 @@ class InterconnectManager(context: Context, player: PlayerController) {
             key.removePrefix("local:$deviceId:")
         } else {
             key
+        }
+        if (localKey.startsWith("online:")) {
+            // 网络歌曲绑定了本地文件时，对端请求这首歌直接传绑定文件
+            return LocalBindings.uriFor(appContext, localKey)?.let { raw ->
+                runCatching { Uri.parse(raw) }.getOrNull()
+            }
         }
         return when {
             localKey.startsWith("file://") || localKey.startsWith("content://") ->

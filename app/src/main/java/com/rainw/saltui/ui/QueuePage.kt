@@ -10,7 +10,6 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -41,6 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -54,6 +56,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -67,8 +70,6 @@ import com.rainw.saltui.data.OnlinePrefs
 import com.rainw.saltui.data.PlayMode
 import com.rainw.saltui.data.PlayerController
 import com.rainw.saltui.data.Song
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -110,35 +111,31 @@ fun QueuePage(
 
     var dragIndex by remember { mutableIntStateOf(-1) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
+    var dragPointerY by remember { mutableFloatStateOf(0f) }
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val hotZonePx = with(density) { 72.dp.toPx() }
+    val maxAutoScrollSpeed = with(density) { 680.dp.toPx() }
 
-    // 拖到列表上下边缘时自动滚动；列表滚了多少就补偿拖动位移，让手指下的行保持不动
+    // 拖到列表上下边缘时自动滚动；上下对称、限速，按实际滚动量补偿拖动位移
     LaunchedEffect(dragIndex) {
         if (dragIndex < 0) return@LaunchedEffect
-        while (isActive) {
-            val info = listState.layoutInfo
-            val item = info.visibleItemsInfo.firstOrNull { it.index == dragIndex }
-            if (item != null) {
-                val visualTop = item.offset + dragOffset
-                val visualBottom = visualTop + item.size
-                val edge = rowHeightPx * 1.1f
-                val scroll = when {
-                    visualTop < info.viewportStartOffset + edge ->
-                        -((info.viewportStartOffset + edge - visualTop) / 4f)
-                            .coerceIn(-rowHeightPx * 0.8f, 0f)
+        autoScrollForDrag(
+            listState = listState,
+            pointerYProvider = { dragPointerY },
+            hotZonePx = hotZonePx,
+            maxSpeedPxPerSec = maxAutoScrollSpeed
+        ) { actual -> dragOffset += actual }
+    }
 
-                    visualBottom > info.viewportEndOffset - edge ->
-                        ((visualBottom - info.viewportEndOffset + edge) / 4f)
-                            .coerceIn(0f, rowHeightPx * 0.8f)
-
-                    else -> 0f
-                }
-                if (scroll != 0f) {
-                    listState.scrollBy(scroll)
-                    dragOffset += scroll
-                }
+    // 拖动位移钳在视口内：排序目标与浮动行显示都用它，手指拖出列表时目标停在边界
+    val clampedDragOffset by remember {
+        derivedStateOf {
+            if (dragIndex < 0) {
+                0f
+            } else {
+                clampDragTranslation(listState, dragIndex, rowHeightPx, dragOffset)
             }
-            delay(16)
         }
     }
 
@@ -157,6 +154,8 @@ fun QueuePage(
                 available: Offset,
                 source: NestedScrollSource
             ): Offset {
+                // 正在拖动队列行排序：绝不让列表到底后的剩余手势带动返回歌词页
+                if (dragIndex >= 0) return if (available.y != 0f) Offset(0f, available.y) else Offset.Zero
                 if (!fingerDown || !pageDragging) return Offset.Zero
                 if (available.y != 0f) {
                     nestedTotal += available.y
@@ -171,6 +170,7 @@ fun QueuePage(
                 available: Offset,
                 source: NestedScrollSource
             ): Offset {
+                if (dragIndex >= 0) return if (available.y > 0f) Offset(0f, available.y) else Offset.Zero
                 if (available.y <= 0.5f || !fingerDown) return Offset.Zero
                 if (!nestedActive) {
                     nestedActive = true
@@ -191,6 +191,7 @@ fun QueuePage(
             .fillMaxSize()
             .nestedScroll(nestedConnection)
             .draggable(
+                enabled = dragIndex < 0,
                 state = rememberDraggableState { delta ->
                     // 双向跟手：往回滑时把页面推回队列页（外层会按 0..1 截断）
                     if (delta != 0f) onVerticalDrag(delta)
@@ -291,56 +292,102 @@ fun QueuePage(
                 .background(Color.White.copy(alpha = 0.12f))
         )
         Spacer(modifier = Modifier.height(6.dp))
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clipToBounds()
         ) {
-            items(
-                count = queue.size,
-                key = { index -> "${index}_${queue[index].key}" }
-            ) { index ->
-                val song = queue[index]
-                // 拖动过程中：经过的其它行实时让位（带过渡动画），像桌面图标排序那样跟手
-                val targetIndex = if (dragIndex >= 0) {
-                    (dragIndex + (dragOffset / rowHeightPx).roundToInt())
-                        .coerceIn(0, queue.lastIndex)
-                } else {
-                    -1
-                }
-                val shiftTarget = when {
-                    dragIndex < 0 || index == dragIndex -> 0f
-                    dragIndex < targetIndex && index in (dragIndex + 1)..targetIndex -> -rowHeightPx
-                    targetIndex < dragIndex && index in targetIndex until dragIndex -> rowHeightPx
-                    else -> 0f
-                }
-                val shift by animateFloatAsState(
-                    targetValue = shiftTarget,
-                    animationSpec = tween(160),
-                    label = "queueShift$index"
-                )
-                QueueRow(
-                    song = song,
-                    current = song.key == current.key,
-                    dragging = dragIndex == index,
-                    dragOffset = if (dragIndex == index) dragOffset else shift,
-                    onDragStart = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        dragIndex = index
-                        dragOffset = 0f
-                    },
-                    onDrag = { dragOffset += it },
-                    onDragEnd = {
-                        if (dragIndex >= 0) {
-                            val target = (dragIndex + (dragOffset / rowHeightPx).roundToInt())
-                                .coerceIn(0, queue.lastIndex)
-                            controller.moveInQueue(dragIndex, target)
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            dragPointerY = down.position.y
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                dragPointerY = change.position.y
+                                if (!change.pressed) break
+                            }
                         }
-                        dragIndex = -1
-                        dragOffset = 0f
-                    },
-                    onClick = { controller.playFromQueue(song) },
-                    onRemove = { controller.removeFromQueue(song) }
-                )
+                    }
+            ) {
+                items(
+                    count = queue.size,
+                    key = { index -> "${index}_${queue[index].key}" }
+                ) { index ->
+                    val song = queue[index]
+                    // 拖动过程中：经过的其它行实时让位（带过渡动画），像桌面图标排序那样跟手
+                    val targetIndex = if (dragIndex >= 0) {
+                        (dragIndex + (clampedDragOffset / rowHeightPx).roundToInt())
+                            .coerceIn(0, queue.lastIndex)
+                    } else {
+                        -1
+                    }
+                    val shiftTarget = when {
+                        dragIndex < 0 || index == dragIndex -> 0f
+                        dragIndex < targetIndex && index in (dragIndex + 1)..targetIndex -> -rowHeightPx
+                        targetIndex < dragIndex && index in targetIndex until dragIndex -> rowHeightPx
+                        else -> 0f
+                    }
+                    val shift by animateFloatAsState(
+                        targetValue = shiftTarget,
+                        animationSpec = tween(160),
+                        label = "queueShift$index"
+                    )
+                    QueueRow(
+                        song = song,
+                        current = song.key == current.key,
+                        modifier = Modifier
+                            .zIndex(if (dragIndex == index) 1f else 0f)
+                            .graphicsLayer {
+                                // 被拖行原位隐藏，由列表上方浮动的视觉副本显示
+                                if (dragIndex == index) alpha = 0f else translationY = shift
+                            },
+                        onDragStart = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            dragIndex = index
+                            dragOffset = 0f
+                        },
+                        onDrag = { dragOffset += it },
+                        onDragEnd = {
+                            if (dragIndex >= 0) {
+                                val target = (dragIndex + (clampedDragOffset / rowHeightPx).roundToInt())
+                                    .coerceIn(0, queue.lastIndex)
+                                controller.moveInQueue(dragIndex, target)
+                            }
+                            dragIndex = -1
+                            dragOffset = 0f
+                        },
+                        onClick = { controller.playFromQueue(song) },
+                        onRemove = { controller.removeFromQueue(song) }
+                    )
+                }
+            }
+            // 浮动拖动行：独立于 LazyColumn 渲染，列表滚多远都不会被回收而消失；
+            // 显示位置 = 行布局位置 + 钳制后的拖动位移，拖出列表时停在列表边界
+            val dragSong = queue.getOrNull(dragIndex)
+            val dragItemOffset = if (dragIndex >= 0) {
+                lazyItemViewportOffset(listState, dragIndex, rowHeightPx)
+            } else {
+                null
+            }
+            if (dragSong != null && dragItemOffset != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .offset { IntOffset(0, (dragItemOffset + clampedDragOffset).roundToInt()) }
+                        .fillMaxWidth()
+                ) {
+                    QueueRow(
+                        song = dragSong,
+                        current = dragSong.key == current.key,
+                        visualOnly = true
+                    )
+                }
             }
         }
         Spacer(modifier = Modifier.height(12.dp))
@@ -541,38 +588,48 @@ fun QueuePage(
 private fun QueueRow(
     song: Song,
     current: Boolean,
-    dragging: Boolean,
-    dragOffset: Float,
-    onDragStart: () -> Unit,
-    onDrag: (Float) -> Unit,
-    onDragEnd: () -> Unit,
-    onClick: () -> Unit,
-    onRemove: () -> Unit
+    modifier: Modifier = Modifier,
+    visualOnly: Boolean = false,
+    onDragStart: () -> Unit = {},
+    onDrag: (Float) -> Unit = {},
+    onDragEnd: () -> Unit = {},
+    onClick: () -> Unit = {},
+    onRemove: () -> Unit = {}
 ) {
     val interaction = remember { MutableInteractionSource() }
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .height(QueueRowHeight)
-            .zIndex(if (dragging) 1f else 0f)
-            .graphicsLayer { translationY = dragOffset }
             .clip(RoundedCornerShape(10.dp))
-            .clickable(
-                interactionSource = interaction,
-                indication = null,
-                onClick = onClick
+            .then(
+                if (visualOnly) {
+                    Modifier
+                } else {
+                    Modifier.clickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        onClick = onClick
+                    )
+                }
             )
-            .pointerInput(song.key) {
-                detectDragGesturesAfterLongPress(
-                    onDragStart = { onDragStart() },
-                    onDrag = { change, amount ->
-                        change.consume()
-                        onDrag(amount.y)
-                    },
-                    onDragEnd = { onDragEnd() },
-                    onDragCancel = { onDragEnd() }
-                )
-            }
+            .then(
+                if (visualOnly) {
+                    Modifier
+                } else {
+                    Modifier.pointerInput(song.key) {
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = { onDragStart() },
+                            onDrag = { change, amount ->
+                                change.consume()
+                                onDrag(amount.y)
+                            },
+                            onDragEnd = { onDragEnd() },
+                            onDragCancel = { onDragEnd() }
+                        )
+                    }
+                }
+            )
     ) {
         // 选中标识（透明白色）与按压波浪（透明黑色）：同尺寸同圆角、比行高略矮，二者可以叠加
         Box(
@@ -588,14 +645,16 @@ private fun QueueRow(
                         .background(Color.White.copy(alpha = 0.10f))
                 )
             }
-            PressRipple(
-                interactionSource = interaction,
-                color = Color.Black.copy(alpha = 0.16f),
-                haloColor = Color.Black.copy(alpha = 0.28f),
-                quickFadeMs = 320,
-                fullFadeMs = 480,
-                modifier = Modifier.matchParentSize()
-            )
+            if (!visualOnly) {
+                PressRipple(
+                    interactionSource = interaction,
+                    color = Color.Black.copy(alpha = 0.16f),
+                    haloColor = Color.Black.copy(alpha = 0.28f),
+                    quickFadeMs = 320,
+                    fullFadeMs = 480,
+                    modifier = Modifier.matchParentSize()
+                )
+            }
         }
         Row(
             modifier = Modifier
@@ -624,16 +683,22 @@ private fun QueueRow(
                 modifier = Modifier
                     .size(36.dp)
                     .clip(RoundedCornerShape(18.dp))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onRemove
+                    .then(
+                        if (visualOnly) {
+                            Modifier
+                        } else {
+                            Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onRemove
+                            )
+                        }
                     ),
                 contentAlignment = Alignment.Center
             ) {
                 GlyphIcon(
                     glyph = Glyph.Remove,
-                    color = Color.White.copy(alpha = 0.5f),
+                    color = Color.White.copy(alpha = if (visualOnly) 0.65f else 0.5f),
                     modifier = Modifier.size(18.dp)
                 )
             }

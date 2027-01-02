@@ -225,6 +225,16 @@ class PlaylistStore {
         }
     }
 
+    /** 拖拽排序：把 from 位置的歌单移动到 to 位置 */
+    fun movePlaylist(from: Int, to: Int) {
+        if (from !in playlists.indices || to !in playlists.indices || from == to) return
+        val list = playlists.toMutableList()
+        val item = list.removeAt(from)
+        list.add(to, item)
+        playlists = list
+        save()
+    }
+
     /** 拖拽排序：把 from 位置的歌曲移动到 to 位置 */
     fun moveSong(id: String, from: Int, to: Int) {
         playlists = playlists.map { playlist ->

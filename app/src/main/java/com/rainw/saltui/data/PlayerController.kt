@@ -68,12 +68,26 @@ class PlayerController(private val context: Context) {
     private var player: MediaPlayer? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var lyricJob: Job? = null
+    // 联网 / 远端歌曲解析音源并启动播放的任务：独立于歌词加载，刷新歌词时不能把它取消
+    private var startJob: Job? = null
     private var lastSaveAt = 0L
     private var restoreTried = false
     // 冷启动恢复完成前不要落盘，避免用空队列覆盖上次保存的队列
     private var persistReady = false
     // 进入随机模式前的原始队列顺序，切回循环模式时恢复
     private var baseQueue: List<Song>? = null
+    /** 连续添加模式：上一次「下一首播放」加入的歌曲 key，用于把后续加入按点击顺序接在它后面 */
+    private var continuousTailKey: String? = null
+
+    /** 用户主动切歌计数：上一首 / 下一首 / 点歌播放时递增；自动播完与远端同步不递增，供侧栏设备行动画使用 */
+    var manualTrackChangeTick by mutableStateOf(0)
+        private set
+
+    private fun bumpManualTrackChange() {
+        if (!applyingRemoteCommand && !applyingRemote && !applyingTogether) {
+            manualTrackChangeTick += 1
+        }
+    }
 
     /** 互联控制指令拦截：返回 true 表示已转发给另一台设备，本机不执行 */
     var commandInterceptor: ((PlaybackCommand) -> Boolean)? = null
@@ -346,12 +360,14 @@ class PlayerController(private val context: Context) {
 
     fun play(song: Song, list: List<Song>) {
         val playable = resolvePlaySong(song) ?: return
+        if (current?.key != playable.key) bumpManualTrackChange()
         val rawSource = if (list.isEmpty()) listOf(playable) else list.mapNotNull { item ->
             if (item.key == song.key) playable else mapQueueSong(item)
         }.ifEmpty { listOf(playable) }
         if (intercept(PlaybackCommand("play", song = playable, songs = rawSource))) return
         // 手动开始播放新的内容：退出心动模式的自动续拉
         heartbeatMode = false
+        continuousTailKey = null
         val source = rawSource
         // 随机模式下新队列也要立即打乱，并记下原始顺序
         if (playMode == PlayMode.Shuffle) {
@@ -378,6 +394,7 @@ class PlayerController(private val context: Context) {
 
     /** 心动模式：保留当前播放这首，从下一首开始接推荐的队列（不打断正在播放的歌） */
     fun replaceQueueKeepingCurrent(songs: List<Song>) {
+        continuousTailKey = null
         val playing = current
         if (playing == null) {
             if (songs.isNotEmpty()) play(songs.first(), songs)
@@ -456,6 +473,7 @@ class PlayerController(private val context: Context) {
      * 旧版本没有队列存档时退回到只恢复上次歌曲（从传入的媒体库列表里找）。
      */
     fun restore(songs: List<Song>) {
+        continuousTailKey = null
         if (restoreTried) return
         if (current != null) {
             // 恢复前用户已经手动播放了新内容，以用户操作为准
@@ -558,6 +576,7 @@ class PlayerController(private val context: Context) {
     }
 
     fun next() {
+        bumpManualTrackChange()
         if (intercept(PlaybackCommand("next"))) return
         nextInternal()
     }
@@ -604,6 +623,7 @@ class PlayerController(private val context: Context) {
     }
 
     fun previous() {
+        bumpManualTrackChange()
         if (intercept(PlaybackCommand("previous"))) return
         val song = current ?: return
         if (queue.isEmpty()) return
@@ -618,6 +638,7 @@ class PlayerController(private val context: Context) {
     /** 从播放队列里点歌：保持当前队列顺序，直接切歌 */
     fun playFromQueue(song: Song) {
         val playable = resolvePlaySong(song) ?: return
+        if (current?.key != playable.key) bumpManualTrackChange()
         if (intercept(PlaybackCommand("playFromQueue", song = playable))) return
         if (playable.key == current?.key) {
             if (!isPlaying) {
@@ -633,30 +654,69 @@ class PlayerController(private val context: Context) {
         notifyChanged()
     }
 
+    /** 普通「下一首播放」：每次插在当前歌曲正后方（等价 addNext(continuous = false)） */
+    fun playNext(song: Song): Boolean = addNext(song, continuous = false)
+
     /**
-     * 把歌曲设为下一首播放：若已在队列中则移动到当前歌曲之后，否则插入到其后。
+     * 把歌曲设为下一首播放 / 连续添加：插在当前歌曲之后，不改变其他歌曲的相对顺序。
+     * - 普通模式（continuous=false）：每次都插在当前歌曲正后方，连点 1、2、3 → A、B、3、2、1、C
+     * - 连续添加（continuous=true）：接在上一首刚添加的歌曲后面，保持点击顺序 → A、B、1、2、3、C
      * 随机模式下同步维护原始顺序，切回循环模式时顺序依然合理。
      */
-    fun playNext(song: Song): Boolean {
+    fun addNext(song: Song, continuous: Boolean): Boolean {
         val target = mapQueueSong(song) ?: return false
         if (intercept(PlaybackCommand("playNext", song = target))) return false
         val playing = current
         if (playing == null) {
             // 还没有在播放的歌曲：直接开始播放这首歌
+            continuousTailKey = null
             play(target, queue.ifEmpty { listOf(target) })
             return true
         }
-        val rest = queue.filter { it.key != target.key && it.key != playing.key }
-        queue = listOf(playing, target) + rest
-        baseQueue = baseQueue?.let { base ->
-            val anchor = base.indexOfFirst { it.key == playing.key }
-            val without = base.filter { it.key != target.key }
-            if (anchor >= 0) {
-                without.toMutableList().apply { add(anchor + 1, target) }
+        if (target.key == playing.key) return true
+        // 先在副本里去掉待加入歌曲（重复点击时相当于移动），再找插入位置
+        val mutable = queue.filter { it.key != target.key }.toMutableList()
+        val currentIdx = mutable.indexOfFirst { it.key == playing.key }
+        if (currentIdx < 0) {
+            // 当前歌曲不在队列里（异常状态）：兜底放到最前面
+            continuousTailKey = null
+            queue = listOf(playing, target) + mutable
+        } else {
+            val anchorIdx = if (continuous) {
+                val tailIdx = continuousTailKey
+                    ?.takeIf { it != target.key }
+                    ?.let { key -> mutable.indexOfFirst { it.key == key } }
+                    ?: -1
+                // 只有在当前歌曲之后的上次连续添加点才继续往后接，否则从当前歌曲后面重新开始
+                if (tailIdx > currentIdx) tailIdx else currentIdx
             } else {
-                without + target
+                currentIdx
+            }
+            val insertAt = (anchorIdx + 1).coerceIn(0, mutable.size)
+            mutable.add(insertAt, target)
+            queue = mutable
+        }
+        // 随机模式的原始顺序同样把新歌接在对应位置
+        baseQueue = baseQueue?.let { base ->
+            val list = base.filter { it.key != target.key }.toMutableList()
+            val anchor = list.indexOfFirst { it.key == playing.key }
+            if (anchor >= 0) {
+                val tailIdx = if (continuous) {
+                    continuousTailKey
+                        ?.takeIf { it != target.key }
+                        ?.let { key -> list.indexOfFirst { it.key == key } }
+                        ?: -1
+                } else {
+                    -1
+                }
+                val at = (if (tailIdx > anchor) tailIdx else anchor) + 1
+                list.add(at.coerceIn(0, list.size), target)
+                list
+            } else {
+                list + target
             }
         }
+        continuousTailKey = if (continuous) target.key else null
         notifyChanged()
         return true
     }
@@ -666,6 +726,7 @@ class PlayerController(private val context: Context) {
         if (queue.size <= 1) return
         val index = queue.indexOfFirst { it.key == song.key }
         if (index < 0) return
+        continuousTailKey = null
         queue = queue.filterIndexed { i, _ -> i != index }
         notifyChanged()
     }
@@ -674,6 +735,7 @@ class PlayerController(private val context: Context) {
     fun enqueue(song: Song) {
         val target = mapQueueSong(song) ?: return
         if (intercept(PlaybackCommand("enqueue", song = target))) return
+        continuousTailKey = null
         val playing = current
         if (playing == null) {
             // 还没有在播放的歌曲：直接开始播放这首歌
@@ -690,6 +752,7 @@ class PlayerController(private val context: Context) {
         if (intercept(PlaybackCommand("moveInQueue", from = from, to = to))) return
         if (from == to) return
         if (from !in queue.indices || to !in queue.indices) return
+        continuousTailKey = null
         val list = queue.toMutableList()
         val song = list.removeAt(from)
         list.add(to, song)
@@ -700,6 +763,7 @@ class PlayerController(private val context: Context) {
     /** 清空队列，只保留正在播放的歌曲 */
     fun clearQueue() {
         if (intercept(PlaybackCommand("clearQueue"))) return
+        continuousTailKey = null
         val song = current ?: return
         queue = listOf(song)
         notifyChanged()
@@ -713,6 +777,7 @@ class PlayerController(private val context: Context) {
     }
 
     private fun clearPlaybackInternal() {
+        continuousTailKey = null
         cancelSleepTimer()
         lyricJob?.cancel()
         releasePlayer()
@@ -836,6 +901,7 @@ class PlayerController(private val context: Context) {
         stats?.flush(notify = true)
         saveState()
         lyricJob?.cancel()
+        startJob?.cancel()
         sleepJob?.cancel()
         releasePlayer()
         media.release()
@@ -871,6 +937,7 @@ class PlayerController(private val context: Context) {
     }
 
     private fun start(song: Song, autoPlay: Boolean = true, startAtMs: Long = 0L) {
+        continuousTailKey = null
         stats?.flush(notify = true)
         // 用户已开始播放新内容：之后的队列变化都要落盘
         persistReady = true
@@ -897,9 +964,16 @@ class PlayerController(private val context: Context) {
         FuriganaOverrides.setActive(emptyMap())
 
         lyricJob?.cancel()
-        // 联网歌曲：先解析真实播放地址，再交给 MediaPlayer 流式播放
+        startJob?.cancel()
+        startJob = null
+        // 联网歌曲：绑定了本地文件就直接播本地文件，否则先解析真实播放地址，再交给 MediaPlayer 流式播放
         if (song.onlineId != null) {
-            startOnline(song, autoPlay, startAtMs)
+            val boundUri = LocalBindings.uriFor(context, LocalBindings.keyOf(song))
+            if (boundUri != null) {
+                startBoundLocal(song, boundUri, autoPlay, startAtMs)
+            } else {
+                startOnline(song, autoPlay, startAtMs)
+            }
             return
         }
         // 其他设备的本地歌曲：先取缓存或临时传过来
@@ -939,7 +1013,7 @@ class PlayerController(private val context: Context) {
         }
         loading = true
         publishMedia()
-        lyricJob = scope.launch {
+        startJob = scope.launch {
             // 互联取文件会发网络请求，必须切到 IO 线程，否则主线程写 socket 会抛 NetworkOnMainThreadException 并断开连接
             val resolved = runCatching {
                 withContext(Dispatchers.IO) { resolver(song) }
@@ -976,6 +1050,29 @@ class PlayerController(private val context: Context) {
         }
     }
 
+    /** 联网歌曲绑定了本地文件：直接用本地文件播放，歌词优先读文件内嵌 / 同名 lrc，没有再用在线歌词 */
+    private fun startBoundLocal(song: Song, boundUri: String, autoPlay: Boolean, startAtMs: Long) {
+        val raw = song.remoteJson?.takeIf { it.isNotBlank() } ?: synthesizeOnlineRaw(song)
+        lyricJob = scope.launch {
+            val local = withContext(Dispatchers.IO) {
+                runCatching { TagReader.loadLyricsText(context, song.copy(uri = boundUri)) }.getOrNull()
+            }
+            if (current?.key != song.key) return@launch
+            if (useOverride(song)) return@launch
+            val text = local?.takeIf { it.isNotBlank() } ?: raw?.let { r ->
+                withContext(Dispatchers.IO) {
+                    runCatching { OnlineMusic.lyric(r, OnlinePrefs.lyricSource(context))?.merged() }.getOrNull()
+                }
+            }
+            if (current?.key == song.key && text != null) {
+                lyrics = LyricsParser.parse(text)
+            }
+        }
+        preparePlayer(song, autoPlay, startAtMs) { mp ->
+            mp.setDataSource(context, Uri.parse(boundUri))
+        }
+    }
+
     /** 联网歌曲：并行解析播放地址与歌词，拿到地址后立刻开播 */
     private fun startOnline(song: Song, autoPlay: Boolean, startAtMs: Long) {
         val raw = song.remoteJson?.takeIf { it.isNotBlank() } ?: synthesizeOnlineRaw(song)
@@ -988,7 +1085,39 @@ class PlayerController(private val context: Context) {
         loading = true
         publishMedia()
 
-        lyricJob = scope.launch {
+        startJob = scope.launch {
+            // 局域网对端给这首歌绑定过本地文件时，直接传过来优先用本地文件
+            val resolver = remoteSongResolver
+            val peer = if (resolver != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching { resolver(song) }.getOrNull()
+                }
+            } else {
+                null
+            }
+            if (current?.key != song.key) return@launch
+            val peerUri = peer?.uri?.takeIf { it.isNotBlank() }
+            if (peerUri != null && peer != null) {
+                val local = withContext(Dispatchers.IO) {
+                    runCatching { TagReader.loadLyricsText(context, peer) }.getOrNull()
+                }
+                if (current?.key != song.key) return@launch
+                loading = false
+                if (!useOverride(song)) {
+                    val text = local?.takeIf { it.isNotBlank() } ?: withContext(Dispatchers.IO) {
+                        runCatching {
+                            OnlineMusic.lyric(raw, OnlinePrefs.lyricSource(context))?.merged()
+                        }.getOrNull()
+                    }
+                    if (current?.key == song.key && text != null) {
+                        lyrics = LyricsParser.parse(text, credit = "ONLINE")
+                    }
+                }
+                preparePlayer(song, autoPlay, startAtMs) { mp ->
+                    mp.setDataSource(context, Uri.parse(peerUri))
+                }
+                return@launch
+            }
             val resolved = withContext(Dispatchers.IO) {
                 val sourceTask = async {
                     runCatching { OnlineMusic.mediaSource(raw, "high") }.getOrNull()
@@ -1084,6 +1213,23 @@ class PlayerController(private val context: Context) {
         FuriganaOverrides.setActive(spans)
         lyrics = data
         return true
+    }
+
+    /** 编辑歌词弹窗按需读取任意歌曲的默认歌词（当前歌曲直接复用已加载的） */
+    suspend fun loadLyricsForEdit(song: Song): Lyrics? {
+        if (current?.key == song.key) lyrics?.let { return it }
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                if (song.onlineId != null) {
+                    val raw = song.remoteJson ?: return@runCatching null
+                    OnlineMusic.lyric(raw, OnlinePrefs.lyricSource(context))
+                        ?.merged()
+                        ?.let { LyricsParser.parse(it, credit = "ONLINE") }
+                } else {
+                    LyricsParser.parse(TagReader.loadLyricsText(context, song))
+                }
+            }.getOrNull()
+        }
     }
 
     /** 假名编辑保存 / 恢复自动之后，刷新当前歌曲的歌词显示 */
@@ -1300,6 +1446,7 @@ class PlayerController(private val context: Context) {
     fun applyRemoteSnapshot(snap: PlaybackSnapshot) {
         applyingRemote = true
         try {
+            continuousTailKey = null
             playMode = snap.playMode
             baseQueue = if (snap.playMode == PlayMode.Shuffle) snap.queue.toList() else null
             val remoteCurrent = snap.current
@@ -1376,6 +1523,7 @@ class PlayerController(private val context: Context) {
     ) {
         applyingTogether = true
         try {
+            continuousTailKey = null
             val targetPos = targetPositionMs.coerceAtLeast(0L)
             baseQueue = if (playMode == PlayMode.Shuffle) songs else null
             if (currentSong == null) {

@@ -28,7 +28,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,7 +46,9 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isAltPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -73,12 +77,16 @@ fun SongRow(
     selectionMode: Boolean = false,
     checked: Boolean = false,
     // 右侧竖三点：点击展开歌曲操作菜单
-    onMore: (() -> Unit)? = null
+    onMore: (() -> Unit)? = null,
+    // 按住 Alt 左键点击整行：不开始播放，改为按连续添加模式加入播放队列
+    onAltClick: (() -> Unit)? = null
 ) {
     val art = rememberAlbumArt(song)
     val light = isLightTheme()
     val rippleColor = if (light) RippleColorLight else RippleColorDark
     val moreColor = if (light) MoreColorLight else MoreColorDark
+    // 按下瞬间记录是否按着 Alt：松开时 combinedClickable 的 onClick 读取这个值
+    var altAtPress by remember { mutableStateOf(false) }
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val hoverAlpha by animateFloatAsState(
@@ -98,8 +106,24 @@ fun SongRow(
                 indication = null,
                 // 长按和右键都会直接展开操作菜单；多选模式下不再弹出
                 onLongClick = { if (!selectionMode) onMore?.invoke() },
-                onClick = onClick
+                onClick = {
+                    if (!selectionMode && altAtPress && onAltClick != null) {
+                        onAltClick()
+                    } else {
+                        onClick()
+                    }
+                }
             )
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.type == PointerEventType.Press && event.button == PointerButton.Primary) {
+                            altAtPress = event.keyboardModifiers.isAltPressed
+                        }
+                    }
+                }
+            }
             .then(
                 if (onMore != null && !selectionMode) {
                     Modifier.pointerInput(song.key) {

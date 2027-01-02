@@ -82,8 +82,10 @@ fun MiniPlayerBar(
     }
     // 与播放页共用同一个"提前过渡"时长，切行时机保持一致
     val lyricLine = controller.currentLyric(LyricStyleHolder.style.leadMs)
-    val subtitle = lyricLine?.text
-        ?: song?.artist ?: "点击列表中选择歌曲"
+    val subtitle = when {
+        controller.loading -> "正在加载..."
+        else -> lyricLine?.text ?: song?.artist ?: "点击列表中选择歌曲"
+    }
     val subtitleJapanese = lyricLine != null &&
         isJapaneseLyric(lyricLine.text, !lyricLine.translation.isNullOrBlank())
     val subtitleState = MiniLyricState(subtitle, subtitleJapanese)
@@ -160,11 +162,7 @@ fun MiniPlayerBar(
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = when {
-                        controller.loading -> "正在加载..."
-                        song != null -> song.title
-                        else -> "未在播放"
-                    },
+                    text = song?.title ?: "未在播放",
                     fontSize = 15.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

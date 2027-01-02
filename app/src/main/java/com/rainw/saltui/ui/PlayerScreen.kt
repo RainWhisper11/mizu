@@ -377,6 +377,10 @@ fun PlayerScreen(
     onArtistClick: () -> Unit = {},
     // 底部评论区键：收起播放页并进入评论区
     onOpenComments: () -> Unit = {},
+    // 播放器打开时短暂替换歌手行的互联提示；期间点击跳转互联页
+    interconnectHint: String? = null,
+    showInterconnectHint: Boolean = false,
+    onOpenInterconnect: () -> Unit = {},
     // 当前设备的播放页布局形态
     layoutMode: PlayerLayoutMode = PlayerLayoutMode.PhonePortrait,
     // 队列页进度（0..1），手机横屏下只移动右侧控件区、保持封面不动
@@ -433,7 +437,10 @@ fun PlayerScreen(
                     song = song,
                     onArtistClick = onArtistClick,
                     headerAlpha = chromeAlpha,
-                    interactive = interactive
+                    interactive = interactive,
+                    interconnectHint = interconnectHint,
+                    showInterconnectHint = showInterconnectHint,
+                    onOpenInterconnect = onOpenInterconnect
                 )
                 HorizontalPager(
                     state = pagerState,
@@ -529,7 +536,10 @@ fun PlayerScreen(
                                         landscape = true,
                                         showLyricsToggle = true,
                                         lyricsShown = true,
-                                        onToggleLyrics = { showLyrics = false }
+                                        onToggleLyrics = { showLyrics = false },
+                                        interconnectHint = interconnectHint,
+                                        showInterconnectHint = showInterconnectHint,
+                                        onOpenInterconnect = onOpenInterconnect
                                     )
                                     Box(
                                         modifier = Modifier
@@ -572,7 +582,10 @@ fun PlayerScreen(
                                         landscape = true,
                                         showLyricsToggle = true,
                                         lyricsShown = false,
-                                        onToggleLyrics = { showLyrics = true }
+                                        onToggleLyrics = { showLyrics = true },
+                                        interconnectHint = interconnectHint,
+                                        showInterconnectHint = showInterconnectHint,
+                                        onOpenInterconnect = onOpenInterconnect
                                     )
                                     // 歌手标题栏离进度条远一些，避免横屏下挤在一起
                                     Spacer(modifier = Modifier.height(22.dp))
@@ -609,7 +622,10 @@ fun PlayerScreen(
                         onArtistClick = onArtistClick,
                         headerAlpha = chromeAlpha,
                         interactive = interactive,
-                        compact = true
+                        compact = true,
+                        interconnectHint = interconnectHint,
+                        showInterconnectHint = showInterconnectHint,
+                        onOpenInterconnect = onOpenInterconnect
                     )
                     Box(
                         modifier = Modifier
@@ -677,7 +693,11 @@ private fun PlayerHeader(
     landscape: Boolean = false,
     showLyricsToggle: Boolean = false,
     lyricsShown: Boolean = false,
-    onToggleLyrics: () -> Unit = {}
+    onToggleLyrics: () -> Unit = {},
+    // 播放器打开时的互联提示，显示 5 秒后用淡入淡出过渡回正常歌手名
+    interconnectHint: String? = null,
+    showInterconnectHint: Boolean = false,
+    onOpenInterconnect: () -> Unit = {}
 ) {
     val context = LocalContext.current
     // SaltPlayer 实测：标题距屏幕顶端约 230px；横屏 / 平板高度有限，贴近状态栏即可
@@ -752,21 +772,36 @@ private fun PlayerHeader(
                 )
             }
             Spacer(modifier = Modifier.height(lineGap))
+            val hintAvailable = !interconnectHint.isNullOrBlank()
+            val hintAlpha by animateFloatAsState(
+                targetValue = if (showInterconnectHint && hintAvailable) 1f else 0f,
+                animationSpec = tween(320),
+                label = "playerHeaderHintAlpha"
+            )
+            val artistAlpha by animateFloatAsState(
+                targetValue = if (showInterconnectHint && hintAvailable) 0f else 1f,
+                animationSpec = tween(320),
+                label = "playerHeaderArtistAlpha"
+            )
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(artistHeight)
-                    // 点歌手名进入艺术家页
+                    // 提示期间点击跳转互联页，淡出后恢复进入艺术家页
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                         enabled = interactive,
-                        onClick = onArtistClick
+                        onClick = {
+                            if (hintAvailable && showInterconnectHint) onOpenInterconnect() else onArtistClick()
+                        }
                     )
             ) {
                 Crossfade(
                     targetState = song.artist,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = artistAlpha },
                     animationSpec = tween(180),
                     label = "playerArtist"
                 ) { artist ->
@@ -780,6 +815,22 @@ private fun PlayerHeader(
                         ),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (hintAvailable) {
+                    Text(
+                        text = interconnectHint.orEmpty(),
+                        color = Color.White.copy(alpha = if (landscape) 0.62f else 0.55f),
+                        fontSize = if (landscape) 15.sp else 12.sp,
+                        lineHeight = artistLine,
+                        style = TextStyle(
+                            platformStyle = PlatformTextStyle(includeFontPadding = false)
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = hintAlpha }
                     )
                 }
             }
@@ -1395,11 +1446,10 @@ private fun LyricRow(
                 hasRuby = hasRuby
             )
             .clip(RoundedCornerShape(10.dp))
-            .combinedClickable(
+            .clickable(
                 interactionSource = pressSource,
                 indication = null,
-                onClick = onClick,
-                onLongClick = { }
+                onClick = onClick
             )
     ) {
         if (style.pressWave) {

@@ -78,6 +78,7 @@ import com.moriafly.salt.ui.Text
 import com.rainw.mizu.desktop.data.PlayerBackground
 import com.rainw.mizu.desktop.data.Song
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -250,6 +251,9 @@ fun PlayerOverlay(
     onArtistClick: () -> Unit = {},
     onOpenComments: () -> Unit = {},
     onOpenLyricStyle: () -> Unit = {},
+    // 播放器打开时的互联提示：显示 5 秒后恢复歌手行，期间点击跳转互联页
+    interconnectHint: String? = null,
+    onOpenInterconnect: () -> Unit = {},
     heartbeatEnabled: Boolean = true,
     heartbeatDedupe: Boolean = false,
     onDragStart: () -> Unit,
@@ -260,6 +264,23 @@ fun PlayerOverlay(
     if (song == null) {
         LaunchedEffect(Unit) { onClose() }
         return
+    }
+    // 播放页完全展开后，歌手行显示互联提示 5 秒，再用动画过渡回歌手名
+    var headerHintText by remember { mutableStateOf<String?>(null) }
+    var headerHintVisible by remember { mutableStateOf(false) }
+    var headerHintStarted by remember { mutableStateOf(false) }
+    val overlayOpened = progress.value > 0.95f
+    LaunchedEffect(overlayOpened) {
+        if (overlayOpened && !headerHintStarted) {
+            headerHintStarted = true
+            val text = interconnectHint?.takeIf { it.isNotBlank() }
+            if (text != null) {
+                headerHintText = text
+                headerHintVisible = true
+                delay(5000)
+                headerHintVisible = false
+            }
+        }
     }
     // 定时停止底部菜单挂到浮层根节点全屏渲染，避免放进平板左列底部时被局部高度裁切
     var sleepTimerOpen by remember { mutableStateOf(false) }
@@ -452,6 +473,9 @@ fun PlayerOverlay(
                 onArtistClick = onArtistClick,
                 onOpenLyricStyle = onOpenLyricStyle,
                 onOpenComments = onOpenComments,
+                interconnectHint = headerHintText,
+                showInterconnectHint = headerHintVisible,
+                onOpenInterconnect = onOpenInterconnect,
                 onOpenSleepTimer = { sleepTimerOpen = true },
                 showLyricTranslation = showLyricTranslation,
                 onToggleLyricTranslation = { onToggleLyricTranslation(!showLyricTranslation) },
@@ -559,9 +583,10 @@ fun MiniPlayerBar(
         0f
     }
     val lyricLine = controller.currentLyric(LyricStyleHolder.style.leadMs)
-    val subtitle = lyricLine?.text
-        ?: song?.artist
-        ?: "从媒体库选择歌曲开始播放"
+    val subtitle = when {
+        controller.loading -> "正在加载..."
+        else -> lyricLine?.text ?: song?.artist ?: "从媒体库选择歌曲开始播放"
+    }
     val subtitleJapanese = lyricLine != null &&
         isJapaneseLyric(lyricLine.text, !lyricLine.translation.isNullOrBlank())
     val subtitleState = MiniLyricState(subtitle, subtitleJapanese)
@@ -633,11 +658,7 @@ fun MiniPlayerBar(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = when {
-                            controller.loading -> "正在加载..."
-                            song != null -> song.title
-                            else -> "未在播放"
-                        },
+                        text = song?.title ?: "未在播放",
                         fontSize = 15.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis

@@ -28,17 +28,20 @@ import androidx.compose.ui.unit.sp
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.mizu.desktop.data.FuriganaEngine
+import com.rainw.mizu.desktop.data.FuriganaOverrides
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.max
 import kotlin.math.min
 
-/** 读取一行歌词的假名标注（移植自安卓端 rememberFuriganaSpans） */
+/** 读取一行歌词的假名标注（移植自安卓端 rememberFuriganaSpans）；手改标注后会自动重新取 */
 @Composable
 internal fun rememberFuriganaSpans(text: String): List<FuriganaEngine.Span>? {
+    val overrideVersion = FuriganaOverrides.activeVersion
     val spans by produceState(
         initialValue = FuriganaEngine.peek(text),
-        key1 = text
+        key1 = text,
+        key2 = overrideVersion
     ) {
         value = withContext(Dispatchers.Default) { FuriganaEngine.spans(text) }
     }

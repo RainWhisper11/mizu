@@ -142,7 +142,8 @@ object LyricsParser {
 object LyricsLoader {
 
     fun load(song: Song): Lyrics? {
-        if (song.isOnline) return null
+        // 在线歌曲只有绑定了本地文件（或已有缓存音频）时 filePath 才非空，才值得从本地文件读歌词
+        if (song.isOnline && song.filePath.isBlank()) return null
         // 对端本地歌曲在缓存文件就绪前 filePath 为空，此时直接返回，等 current 带上真实路径再重试
         if (song.filePath.isBlank()) return null
         val lrc = File(song.filePath.substringBeforeLast('.') + ".lrc")

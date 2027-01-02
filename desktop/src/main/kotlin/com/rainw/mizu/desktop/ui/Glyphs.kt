@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -62,7 +63,8 @@ enum class Glyph {
     SkipPrev, SkipNext, Repeat, RepeatOne, Shuffle, ListBullet, Wave,
     Back, Close, MoreVert, Plus, Sort, Checklist, Delete, PlaylistAdd, Remove, Check,
     Refresh, LibraryAdd, Info, History, Heart, HeartBorder, Edit, LibraryMusic, Settings,
-    Timer, TimerOutline, Translate, Broadcast, Comment, Person, Wifi, Link, Chart, Devices, Download
+    Timer, TimerOutline, Translate, Broadcast, Comment, Person, Wifi, Link, Chart, Devices, Download,
+    ExitFullscreen
 }
 
 private fun Glyph.vector(): ImageVector = when (this) {
@@ -111,6 +113,7 @@ private fun Glyph.vector(): ImageVector = when (this) {
     Glyph.Chart -> Icons.Rounded.BarChart
     Glyph.Devices -> Icons.Rounded.Devices
     Glyph.Download -> Icons.Rounded.Download
+    Glyph.ExitFullscreen -> Icons.Rounded.FullscreenExit
 }
 
 @Composable

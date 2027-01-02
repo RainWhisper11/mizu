@@ -68,6 +68,8 @@ fun SearchPage(
     library: LibraryStore,
     currentKey: String?,
     defaultOnlineSearch: Boolean = false,
+    continuousAdd: Boolean = false,
+    onContinuousAdd: (Song) -> Unit = {},
     onPlay: (Song, List<Song>) -> Unit,
     onPlayNext: (Song) -> Unit,
     onShowActions: (Song, List<Song>) -> Unit
@@ -371,9 +373,12 @@ fun SearchPage(
                     SongRow(
                         song = song,
                         selected = song.key == currentKey,
-                        onClick = { onPlay(song, onlineSongs) },
+                        onClick = {
+                            if (continuousAdd) onContinuousAdd(song) else onPlay(song, onlineSongs)
+                        },
                         onPlayNext = { onPlayNext(song) },
-                        onMore = { onShowActions(song, onlineSongs) }
+                        onMore = { onShowActions(song, onlineSongs) },
+                        onAltClick = { onContinuousAdd(song) }
                     )
                 }
                 if (onlineLoadingMore) {
@@ -456,10 +461,11 @@ fun SearchPage(
                         selected = song.key == currentKey,
                         onClick = {
                             focusManager.clearFocus()
-                            onPlay(song, results)
+                            if (continuousAdd) onContinuousAdd(song) else onPlay(song, results)
                         },
                         onPlayNext = { onPlayNext(song) },
-                        onMore = { onShowActions(song, results) }
+                        onMore = { onShowActions(song, results) },
+                        onAltClick = { onContinuousAdd(song) }
                     )
                 }
             }

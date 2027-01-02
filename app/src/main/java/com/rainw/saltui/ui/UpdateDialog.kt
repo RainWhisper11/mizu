@@ -1,5 +1,6 @@
 package com.rainw.saltui.ui
 
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -21,12 +22,19 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -34,6 +42,8 @@ import androidx.compose.ui.unit.sp
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.UpdateInfo
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -53,10 +63,40 @@ fun UpdateDialog(
     onDismiss: () -> Unit,
     onUpdate: () -> Unit
 ) {
-    AppBottomSheet(onDismissRequest = onDismiss) {
+    val scope = rememberCoroutineScope()
+    var closing by remember { mutableStateOf(false) }
+    var entered by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { entered = true }
+    // 与底部菜单一致：从底部滑入、关闭时整块滑出屏幕后再真正移除
+    val slide by animateFloatAsState(
+        targetValue = if (entered && !closing) 1f else 0f,
+        animationSpec = tween(320, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
+        label = "updateDialogSlide"
+    )
+    val alpha by animateFloatAsState(
+        targetValue = if (entered && !closing) 1f else 0f,
+        animationSpec = tween(180),
+        label = "updateDialogAlpha"
+    )
+    var panelHeight by remember { mutableIntStateOf(0) }
+    val dismissWithAnimation: () -> Unit = {
+        if (!closing) {
+            closing = true
+            scope.launch {
+                delay(320)
+                onDismiss()
+            }
+        }
+    }
+    AppBottomSheet(onDismissRequest = dismissWithAnimation, closing = closing) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .onSizeChanged { panelHeight = it.height }
+                .graphicsLayer {
+                    this.alpha = alpha
+                    translationY = (1f - slide) * panelHeight
+                }
                 .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
                 .background(SaltTheme.colors.popup)
                 .navigationBarsPadding()
@@ -115,7 +155,7 @@ fun UpdateDialog(
                         .clickable(
                             interactionSource = cancelInteraction,
                             indication = null,
-                            onClick = onDismiss
+                            onClick = dismissWithAnimation
                         ),
                     contentAlignment = Alignment.Center
                 ) {

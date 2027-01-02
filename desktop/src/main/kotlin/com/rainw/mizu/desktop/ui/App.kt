@@ -3,6 +3,7 @@
 package com.rainw.mizu.desktop.ui
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -11,13 +12,16 @@ import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
@@ -78,7 +82,9 @@ import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -93,12 +99,19 @@ import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import com.moriafly.salt.ui.darkSaltColors
 import com.moriafly.salt.ui.lightSaltColors
+import com.rainw.mizu.desktop.data.AlbumArt
 import com.rainw.mizu.desktop.data.ArtistSongs
 import com.rainw.mizu.desktop.data.DedupeReport
 import com.rainw.mizu.desktop.data.DesktopPlayer
+import com.rainw.mizu.desktop.data.FuriganaEngine
+import com.rainw.mizu.desktop.data.FuriganaOverrides
 import com.rainw.mizu.desktop.data.HistoryStore
+import com.rainw.mizu.desktop.data.Lyrics
+import com.rainw.mizu.desktop.data.LyricsEditor
 import com.rainw.mizu.desktop.data.InterconnectManager
+import com.rainw.mizu.desktop.data.InterconnectMode
 import com.rainw.mizu.desktop.data.LibraryStore
+import com.rainw.mizu.desktop.data.LocalBindings
 import com.rainw.mizu.desktop.data.LyricOverlaySettings
 import com.rainw.mizu.desktop.data.NeteaseHeartbeat
 import com.rainw.mizu.desktop.data.OnlineAudio
@@ -122,12 +135,12 @@ import com.sun.jna.platform.win32.WinReg
 import com.sun.jna.Native
 import com.sun.jna.Pointer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.awt.Desktop
-import java.awt.FileDialog
 import java.awt.MouseInfo
 import java.awt.Toolkit
 import kotlin.math.roundToInt
@@ -275,6 +288,9 @@ private data class MessageDialogState(
     val message: String
 )
 
+/** 侧栏设备行临时动画状态：手动切歌时按互联模式显示，5 秒后恢复 */
+private enum class SidebarDeviceFx { None, FlowToPeer, FlowLocal, Together }
+
 @Composable
 fun DesktopApp(
     state: DesktopState,
@@ -291,6 +307,48 @@ fun DesktopApp(
     val interconnect = state.interconnect
     val controller = state.controller
     val scope = rememberCoroutineScope()
+    // 自定义歌词版本变化（本机保存 / 互联同步收到）时刷新当前歌曲歌词；
+    // 只响应内容版本变化，首次进入不做无谓刷新
+    var lastLyricsVersion by remember { mutableStateOf(FuriganaOverrides.version) }
+    LaunchedEffect(FuriganaOverrides.version) {
+        val v = FuriganaOverrides.version
+        if (v == lastLyricsVersion) return@LaunchedEffect
+        lastLyricsVersion = v
+        val cur = player.current ?: return@LaunchedEffect
+        controller.refreshLyrics(cur)
+    }
+
+    // 侧栏设备行动画：仅用户主动切歌时触发；自动播完、远端同步不触发
+    var deviceFx by remember { mutableStateOf(SidebarDeviceFx.None) }
+    var lastManualTick by remember { mutableStateOf(player.manualTrackChangeTick) }
+    LaunchedEffect(player.manualTrackChangeTick) {
+        val tick = player.manualTrackChangeTick
+        if (tick == lastManualTick) return@LaunchedEffect
+        lastManualTick = tick
+        if (interconnect.connectedPeer == null) return@LaunchedEffect
+        val fx = when (interconnect.mode) {
+            InterconnectMode.Together -> SidebarDeviceFx.Together
+            InterconnectMode.Flow -> if (interconnect.outputDeviceId == interconnect.deviceId) {
+                SidebarDeviceFx.FlowLocal
+            } else {
+                SidebarDeviceFx.FlowToPeer
+            }
+            InterconnectMode.Independent -> SidebarDeviceFx.None
+        }
+        if (fx != SidebarDeviceFx.None) {
+            deviceFx = fx
+            delay(5000)
+            if (deviceFx == fx) deviceFx = SidebarDeviceFx.None
+        }
+    }
+    LaunchedEffect(interconnect.connectedPeer?.deviceId, interconnect.mode) {
+        if (interconnect.connectedPeer == null || interconnect.mode == InterconnectMode.Independent) {
+            deviceFx = SidebarDeviceFx.None
+        }
+    }
+    val sidebarDeviceName = interconnect.connectedPeerDisplayName ?: interconnect.myDevice?.name
+    val sidebarDeviceConnected = interconnect.connectedPeer != null
+    val sidebarDeviceConnecting = !sidebarDeviceConnected && interconnect.myDeviceConnecting
 
     val systemDark = rememberSystemDarkTheme()
     val isDark = when (settings.themeMode) {
@@ -365,6 +423,17 @@ fun DesktopApp(
         smtcLog("SMTC 对象已创建 hwnd=$hwnd available=${smtc.available}")
         var lastKey: String? = null
         var lastMeta: Triple<String, String, String>? = null
+        // 封面解析可能涉及读标签或下载，异步做；切歌后丢掉旧结果，避免把上一首封面推给新歌
+        var coverJob: Job? = null
+        fun pushCover(song: Song) {
+            coverJob?.cancel()
+            coverJob = launch {
+                val file = AlbumArt.smtcCoverFile(song)
+                if (file != null && player.current?.key == song.key) {
+                    smtc.updateThumbnail(file.absolutePath)
+                }
+            }
+        }
         fun syncState() {
             val song = player.current
             if (song == null) {
@@ -374,11 +443,14 @@ fun DesktopApp(
             } else {
                 val meta = Triple(song.title, song.artist, song.album)
                 if (song.key != lastKey || meta != lastMeta) {
-                    smtc.updateMetadata(song.title, song.artist, song.album)
+                    // 已缓存过封面的歌直接把封面和元数据一起提交（单次 Update）；否则先提交文字，封面解析完再补
+                    val cachedCover = AlbumArt.existingSmtcCoverFile(song)?.absolutePath
+                    smtc.updateMetadata(song.title, song.artist, song.album, cachedCover)
                     lastKey = song.key
                     lastMeta = meta
+                    if (cachedCover == null) pushCover(song)
                 }
-                smtc.updatePlayback(player.isPlaying)
+                smtc.updatePlayback(player.smtcPlaying)
             }
             smtc.updateTimeline(player.positionMs, player.durationMs)
         }
@@ -388,6 +460,7 @@ fun DesktopApp(
                 listOf(
                     player.current?.key,
                     player.isPlaying,
+                    player.loadingOnline,
                     player.current?.title,
                     player.current?.artist,
                     player.current?.album
@@ -502,6 +575,7 @@ fun DesktopApp(
     var inputDialog by remember { mutableStateOf<InputDialogState?>(null) }
     var confirmDialog by remember { mutableStateOf<ConfirmDialogState?>(null) }
     var messageDialog by remember { mutableStateOf<MessageDialogState?>(null) }
+    var playInfoSong by remember { mutableStateOf<Song?>(null) }
     // 正在选择歌单的歌曲（单曲操作与多选批量添加共用）
     var pickPlaylistFor by remember { mutableStateOf<List<Song>?>(null) }
     // 等新建歌单完成后再加入的歌曲
@@ -512,6 +586,10 @@ fun DesktopApp(
     var matchMenuSong by remember { mutableStateOf<Song?>(null) }
     var matchLinkSong by remember { mutableStateOf<Song?>(null) }
     var matchFailedSongs by remember { mutableStateOf<List<Song>>(emptyList()) }
+    // 假名编辑：正在编辑标注的那首歌
+    var furiganaSong by remember { mutableStateOf<Song?>(null) }
+    // 连续添加模式：开启后点加号按点击顺序依次插到队列（A、B、1、2、3、C），点歌曲整行也改为加入队列
+    var continuousAdd by remember { mutableStateOf(false) }
     var dedupeReport by remember { mutableStateOf<DedupeReport?>(null) }
     var neteaseLoginOpen by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
@@ -580,11 +658,12 @@ fun DesktopApp(
         }
     }
 
-    // 自动匹配选中的本地歌曲；匹配期间弹进度弹窗，结束后有失败再弹结果弹窗
+    // 自动匹配选中的歌曲（本地与已联网歌曲都可重新匹配更改绑定）；
+    // 匹配期间弹进度弹窗，结束后有失败再弹结果弹窗
     val startAutoMatch: (List<Song>) -> Unit = { list ->
-        val targets = list.filter { it.onlineId == null }
+        val targets = list
         if (targets.isEmpty()) {
-            showToast("选中的歌曲里没有本地歌曲")
+            showToast("没有可匹配的歌曲")
         } else {
             matchProgress = MatchProgress(0, targets.size)
             scope.launch {
@@ -605,8 +684,14 @@ fun DesktopApp(
     }
 
     val playNext: (Song) -> Unit = { song ->
-        player.playNext(song)
-        showToast("已设置为下一首播放")
+        player.addNext(song, continuous = continuousAdd)
+        showToast(if (continuousAdd) "已连续加入播放队列" else "已设置为下一首播放")
+    }
+
+    // Alt 点击歌曲 / 连续添加模式下点击歌曲：加入播放队列（按连续添加顺序）而不是立即播放
+    val continuousAddSong: (Song) -> Unit = { song ->
+        player.addNext(song, continuous = true)
+        showToast("已加入播放队列")
     }
 
     val addSongsToPlaylist: (List<Song>, Playlist) -> Unit = { songs, playlist ->
@@ -654,22 +739,21 @@ fun DesktopApp(
 
     val openSongActions: (Song, List<Song>?, SongContext) -> Unit = { song, list, context ->
         val actions = ArrayList<SongAction>()
-        if (context !is SongContext.InQueue) {
-            actions += SongAction(
-                glyph = Glyph.Play,
-                label = if (player.current?.key == song.key) "从头播放" else "立即播放",
-                onClick = {
-                    actionSheet = null
-                    player.play(song, list)
-                }
-            )
-        }
         actions += SongAction(
-            glyph = Glyph.SkipNext,
+            glyph = Glyph.Play,
             label = "下一首播放",
             onClick = {
                 actionSheet = null
                 playNext(song)
+            }
+        )
+        actions += SongAction(
+            glyph = Glyph.ListBullet,
+            label = "加入播放队列末",
+            onClick = {
+                actionSheet = null
+                player.enqueue(song)
+                showToast("已加入播放队列")
             }
         )
         actions += SongAction(
@@ -692,14 +776,14 @@ fun DesktopApp(
                             if (ch in "\\/:*?\"<>|") '_' else ch
                         }.joinToString("").trim().ifBlank { "未知歌曲" }
                     }
-                    val dialog = FileDialog(window, "保存歌曲", FileDialog.SAVE)
-                    dialog.file = "${safeName(song.title)} - ${safeName(song.artist)}.mp3"
-                    dialog.isVisible = true
-                    val chosenDir = dialog.directory
-                    val chosenFile = dialog.file
-                    dialog.dispose()
-                    if (chosenDir != null && chosenFile != null) {
-                        val chosen = File(chosenDir, chosenFile)
+                    val chosenPath = FolderPicker.saveFile(
+                        window,
+                        "保存歌曲",
+                        "${safeName(song.title)} - ${safeName(song.artist)}.mp3",
+                        "mp3"
+                    )
+                    if (!chosenPath.isNullOrBlank()) {
+                        val chosen = File(chosenPath)
                         showToast("正在下载…")
                         scope.launch {
                             val result = runCatching {
@@ -744,18 +828,6 @@ fun DesktopApp(
             )
         }
         when (context) {
-            is SongContext.InPlaylist -> {
-                actions += SongAction(
-                    glyph = Glyph.Remove,
-                    label = "从歌单移除",
-                    destructive = true,
-                    onClick = {
-                        actionSheet = null
-                        playlists.removeSong(context.playlistId, song.key)
-                        showToast("已从歌单移除")
-                    }
-                )
-            }
             is SongContext.InHistory -> {
                 actions += SongAction(
                     glyph = Glyph.Delete,
@@ -780,15 +852,41 @@ fun DesktopApp(
             }
             else -> Unit
         }
-        if (!song.isOnline) {
+        actions += SongAction(
+            glyph = Glyph.Link,
+            label = "匹配网络歌曲",
+            onClick = {
+                actionSheet = null
+                matchMenuSong = song
+            }
+        )
+        // 网络歌曲绑定本地文件：播放与局域网流转都优先使用这个本地文件
+        if (song.isOnline) {
+            val bindingKey = LocalBindings.keyOf(song)
+            val bound = LocalBindings.fileFor(bindingKey) != null
             actions += SongAction(
-                glyph = Glyph.Link,
-                label = "匹配网络歌曲",
+                glyph = if (bound) Glyph.Remove else Glyph.Link,
+                label = if (bound) "解除本地文件绑定" else "绑定本地文件",
                 onClick = {
                     actionSheet = null
-                    matchMenuSong = song
+                    if (bound) {
+                        LocalBindings.unbind(bindingKey)
+                        showToast("已解除本地文件绑定")
+                    } else {
+                        val path = FolderPicker.pickFile(window, "选择本地文件")
+                        if (!path.isNullOrBlank()) {
+                            if (File(path).isFile) {
+                                LocalBindings.bind(bindingKey, path)
+                                showToast("已绑定本地文件")
+                            } else {
+                                showToast("未找到该文件")
+                            }
+                        }
+                    }
                 }
             )
+        }
+        if (!song.isOnline) {
             actions += SongAction(
                 glyph = Glyph.Search,
                 label = "在资源管理器中显示",
@@ -803,9 +901,49 @@ fun DesktopApp(
             label = "播放信息",
             onClick = {
                 actionSheet = null
-                messageDialog = MessageDialogState("播放信息", songInfoText(song, settings.lyricSource))
+                playInfoSong = song
             }
         )
+        // 编辑歌词：任何歌曲都可以改，播放时优先使用这里保存的版本
+        actions += SongAction(
+            glyph = Glyph.Edit,
+            label = "编辑歌词",
+            onClick = {
+                actionSheet = null
+                furiganaSong = song
+            }
+        )
+        // 从媒体库移除：联网歌曲在媒体库里时显示（从歌单里打开时由末尾的「从歌单移除」处理）
+        if (song.isOnline && context !is SongContext.InPlaylist &&
+            library.songs.any { it.key == song.key }
+        ) {
+            actions += SongAction(
+                glyph = Glyph.Remove,
+                label = "从媒体库移除",
+                destructive = true,
+                onClick = {
+                    actionSheet = null
+                    scope.launch {
+                        library.deleteSongs(listOf(song))
+                        // 媒体库移除后同步清理所有歌单里的对应条目
+                        playlists.retainSongs(library.songs)
+                        showToast("已从媒体库移除")
+                    }
+                }
+            )
+        }
+        // 从歌单移除固定放在菜单最末尾，且不标红
+        if (context is SongContext.InPlaylist) {
+            actions += SongAction(
+                glyph = Glyph.Remove,
+                label = "从歌单移除",
+                onClick = {
+                    actionSheet = null
+                    playlists.removeSong(context.playlistId, song.key)
+                    showToast("已从歌单移除")
+                }
+            )
+        }
         actionSheet = ActionSheetState(title = "${song.title} · ${song.artist}", actions = actions)
     }
 
@@ -977,9 +1115,10 @@ fun DesktopApp(
                 Sidebar(
                     page = page,
                     signature = settings.signature,
-                    myDevice = interconnect.myDevice,
-                    myDeviceConnected = interconnect.isMyDeviceConnected,
-                    myDeviceConnecting = interconnect.myDeviceConnecting,
+                    deviceName = sidebarDeviceName,
+                    deviceConnected = sidebarDeviceConnected,
+                    deviceConnecting = sidebarDeviceConnecting,
+                    deviceFx = deviceFx,
                     onConnectMyDevice = {
                         if (interconnect.hasActiveOrConnectingLink) {
                             commentSong = null
@@ -1082,6 +1221,9 @@ fun DesktopApp(
                             DesktopPage.Library -> LibraryPage(
                                 library = library,
                                 currentKey = player.current?.key,
+                                continuousAdd = continuousAdd,
+                                onToggleContinuousAdd = { continuousAdd = !continuousAdd },
+                                onContinuousAdd = continuousAddSong,
                                 onPlay = { song, songs -> player.play(song, songs) },
                                 onPlayNext = playNext,
                                 onShowActions = { song, songs ->
@@ -1098,6 +1240,8 @@ fun DesktopApp(
                                 library = library,
                                 currentKey = player.current?.key,
                                 defaultOnlineSearch = settings.defaultOnlineSearch,
+                                continuousAdd = continuousAdd,
+                                onContinuousAdd = continuousAddSong,
                                 onPlay = { song, songs -> player.play(song, songs) },
                                 onPlayNext = playNext,
                                 onShowActions = { song, songs ->
@@ -1108,6 +1252,9 @@ fun DesktopApp(
                             DesktopPage.Playlists -> PlaylistsPage(
                                 playlists = playlists.playlists,
                                 currentKey = player.current?.key,
+                                continuousAdd = continuousAdd,
+                                onContinuousAdd = continuousAddSong,
+                                onMovePlaylist = { from, to -> playlists.movePlaylist(from, to) },
                                 onOpen = { playlist ->
                                     navigate(DesktopPage.PlaylistDetail(playlist.id))
                                 },
@@ -1156,6 +1303,8 @@ fun DesktopApp(
 
                             DesktopPage.Ranking -> RankingPage(
                                 currentKey = player.current?.key,
+                                continuousAdd = continuousAdd,
+                                onContinuousAdd = continuousAddSong,
                                 onPlay = { song, songs -> player.play(song, songs) },
                                 onPlayNext = playNext,
                                 onShowActions = { song, songs ->
@@ -1171,6 +1320,9 @@ fun DesktopApp(
                                     PlaylistDetailPage(
                                         playlist = playlist,
                                         currentKey = player.current?.key,
+                                        continuousAdd = continuousAdd,
+                                        onToggleContinuousAdd = { continuousAdd = !continuousAdd },
+                                        onContinuousAdd = continuousAddSong,
                                         onBack = { navigate(DesktopPage.Playlists) },
                                         onPlayAll = {
                                             if (playlist.songs.isNotEmpty()) {
@@ -1226,6 +1378,9 @@ fun DesktopApp(
                             DesktopPage.History -> HistoryPage(
                                 songs = history.entries,
                                 currentKey = player.current?.key,
+                                continuousAdd = continuousAdd,
+                                onToggleContinuousAdd = { continuousAdd = !continuousAdd },
+                                onContinuousAdd = continuousAddSong,
                                 onPlay = { song, songs -> player.play(song, songs) },
                                 onPlayNext = playNext,
                                 onShowActions = { song, songs ->
@@ -1273,6 +1428,8 @@ fun DesktopApp(
                                 artist = current.name,
                                 library = library,
                                 currentKey = player.current?.key,
+                                continuousAdd = continuousAdd,
+                                onContinuousAdd = continuousAddSong,
                                 onBack = { navigate(artistReturnPage) },
                                 onPlay = { song, songs -> player.play(song, songs) },
                                 onPlayNext = playNext,
@@ -1447,6 +1604,12 @@ fun DesktopApp(
                             names.size > 1 -> artistChoices = names
                         }
                     },
+                    // 播放器标题栏互联提示：打开后显示 5 秒，期间点击跳到互联页
+                    interconnectHint = interconnect.activeInterconnectHint,
+                    onOpenInterconnect = {
+                        closeOverlayImmediately()
+                        navigate(DesktopPage.Interconnect)
+                    },
                     onDragStart = startOverlayDrag,
                     onDrag = dragOverlay,
                     onDragEnd = settleFromPanel
@@ -1567,7 +1730,9 @@ fun DesktopApp(
 
             // 匹配网络歌曲：选择匹配方式（查看匹配结果 / 自动匹配 / 输入分享链接）
             matchMenuSong?.let { song ->
+                // 已联网的歌曲也支持查看 / 更改绑定：优先用已保存的绑定，没有则用歌曲自身来源
                 val matchedOnline = OnlineMatchStore.get(song.key)
+                    ?: if (song.isOnline) OnlineMatchStore.onlineSongOf(song) else null
                 AppBottomSheetList(
                     title = "选择匹配方式",
                     onDismiss = { matchMenuSong = null },
@@ -1777,12 +1942,88 @@ fun DesktopApp(
                 )
             }
 
+            // 播放信息弹窗：标题 / 艺术家带复制键，可保存歌词文件
+            playInfoSong?.let { infoSong ->
+                val fullInfo = remember(infoSong.key, settings.lyricSource) {
+                    songInfoText(infoSong, settings.lyricSource)
+                }
+                val detailLines = remember(fullInfo) {
+                    fullInfo.lines().filterNot {
+                        it.startsWith("标题：") || it.startsWith("艺术家：")
+                    }.filter { it.isNotBlank() }
+                }
+                var savingLyrics by remember(infoSong.key) { mutableStateOf(false) }
+                PlayInfoDialog(
+                    title = infoSong.title,
+                    artist = infoSong.artist,
+                    details = detailLines,
+                    savingLyrics = savingLyrics,
+                    onSaveLyrics = {
+                        if (!savingLyrics) {
+                            savingLyrics = true
+                            scope.launch {
+                                val lyricsData = controller.loadLyricsForEdit(infoSong)
+                                savingLyrics = false
+                                if (lyricsData == null) {
+                                    showToast("这首歌还没有歌词")
+                                    return@launch
+                                }
+                                val text = FuriganaOverrides.toLrc(lyricsData) { emptyList() }
+                                val safe = "${infoSong.title} - ${infoSong.artist}".map { ch ->
+                                    if (ch in "\\/:*?\"<>|") '_' else ch
+                                }.joinToString("").trim().ifBlank { "歌词" }
+                                val picked = FolderPicker.saveFile(window, "保存歌词文件", "$safe.lrc", "lrc")
+                                if (!picked.isNullOrBlank()) {
+                                    val done = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            File(picked).writeText(text, Charsets.UTF_8)
+                                        }.isSuccess
+                                    }
+                                    showToast(if (done) "已保存歌词文件" else "保存歌词失败")
+                                }
+                            }
+                        }
+                    },
+                    onCopied = { showToast("已复制") },
+                    onDismiss = { playInfoSong = null }
+                )
+            }
+
             // 提示弹窗
             messageDialog?.let { dialog ->
                 MessageDialog(
                     title = dialog.title,
                     message = dialog.message,
                     onDismiss = { messageDialog = null }
+                )
+            }
+
+            // 假名编辑：把歌词按「漢字<かんじ>」展开，手改后永久保存
+            furiganaSong?.let { rubySong ->
+                FuriganaEditorDialog(
+                    song = rubySong,
+                    lyrics = controller.lyrics,
+                    onDismiss = { furiganaSong = null },
+                    loadLyrics = { controller.loadLyricsForEdit(it) },
+                    onSave = { marked ->
+                        furiganaSong = null
+                        scope.launch {
+                            val wrote = LyricsEditor.save(rubySong, marked)
+                            controller.refreshLyrics(rubySong)
+                            val msg = when {
+                                wrote -> "已保存歌词并写入文件"
+                                rubySong.isOnline -> "已保存歌词"
+                                else -> "已保存歌词（仅保存在 Mizu 内）"
+                            }
+                            showToast(msg)
+                        }
+                    },
+                    onRestore = {
+                        FuriganaOverrides.clear(rubySong.key)
+                        controller.refreshLyrics(rubySong)
+                        showToast("已清除自定义歌词")
+                        furiganaSong = null
+                    }
                 )
             }
 
@@ -1900,9 +2141,10 @@ private val SidebarPages: List<SidebarPageMeta> = listOf(
 private fun Sidebar(
     page: DesktopPage,
     signature: String,
-    myDevice: com.rainw.mizu.desktop.data.MyDevice?,
-    myDeviceConnected: Boolean,
-    myDeviceConnecting: Boolean,
+    deviceName: String?,
+    deviceConnected: Boolean,
+    deviceConnecting: Boolean,
+    deviceFx: SidebarDeviceFx,
     onConnectMyDevice: () -> Unit,
     onSelect: (DesktopPage) -> Unit
 ) {
@@ -1995,54 +2237,229 @@ private fun Sidebar(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 22.dp, end = 22.dp, top = 16.dp, bottom = 18.dp)
+                // 右侧不设固定内边距：设备行可在侧栏范围内临时收缩右边距让绿灯右移，其余文字各自保留 22dp
+                .padding(start = 22.dp, end = 0.dp, top = 16.dp, bottom = 18.dp)
         ) {
-            if (myDevice != null) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) { onConnectMyDevice() }
-                        .padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    GlyphIcon(
-                        glyph = Glyph.Devices,
-                        color = SaltTheme.colors.subText,
-                        modifier = Modifier.size(16.dp)
+            if (deviceName != null) {
+                val localOnly = deviceFx == SidebarDeviceFx.FlowLocal
+                val flowToPeer = deviceFx == SidebarDeviceFx.FlowToPeer
+                val togetherFx = deviceFx == SidebarDeviceFx.Together
+                // 可用宽度 = 侧栏宽 - 左侧 22dp；右边距可在 8dp..22dp 之间收缩，给绿灯让位
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val density = LocalDensity.current
+                    val measurer = rememberTextMeasurer()
+                    val subStyle = SaltTheme.textStyles.sub
+                    val availDp = maxWidth.value
+                    fun textWidthDp(text: String): Float = with(density) {
+                        measurer.measure(
+                            text = AnnotatedString(text),
+                            style = subStyle,
+                            softWrap = false,
+                            maxLines = 1
+                        ).size.width.toDp().value
+                    }
+                    val nameDp = remember(measurer, deviceName, subStyle, density) {
+                        textWidthDp(deviceName)
+                    }
+                    val flowLabelDp = remember(measurer, subStyle, density) {
+                        textWidthDp("流转至")
+                    }
+                    val localTextDp = remember(measurer, subStyle, density) {
+                        textWidthDp("正在本机上流转")
+                    }
+                    // 图标 16 + 间距 8；圆点 8；常规文字间距：流转至后 4dp、圆点前 8dp；紧凑 2dp / 4dp
+                    val baseDp = 16f + 8f
+                    val dotDp = 8f
+                    val minEndPadDp = 8f
+                    val maxEndPadDp = 22f
+                    val flowNeedNormal = baseDp + flowLabelDp + 4f + nameDp + 8f + dotDp
+                    val flowNeedCompact = baseDp + flowLabelDp + 2f + nameDp + 4f + dotDp
+                    val localNeedNormal = baseDp + localTextDp + 8f + dotDp
+                    val localNeedCompact = baseDp + localTextDp + 4f + dotDp
+                    var endPadDp = maxEndPadDp
+                    var flowGapDp = 4f
+                    var dotGapDp = 8f
+                    var showDot = true
+                    when {
+                        togetherFx -> {
+                            showDot = false
+                        }
+                        flowToPeer -> {
+                            when {
+                                flowNeedNormal <= availDp - minEndPadDp -> {
+                                    // 常规间距放得下：右边距按需收缩，绿灯随之右移
+                                    endPadDp = (availDp - flowNeedNormal)
+                                        .coerceIn(minEndPadDp, maxEndPadDp)
+                                }
+                                flowNeedCompact <= availDp - minEndPadDp -> {
+                                    flowGapDp = 2f
+                                    dotGapDp = 4f
+                                    endPadDp = (availDp - flowNeedCompact)
+                                        .coerceIn(minEndPadDp, maxEndPadDp)
+                                }
+                                else -> {
+                                    // 边距压到最小仍放不下：绿灯淡出（不占位）
+                                    showDot = false
+                                    endPadDp = maxEndPadDp
+                                }
+                            }
+                        }
+                        localOnly -> {
+                            when {
+                                localNeedNormal <= availDp - minEndPadDp -> {
+                                    endPadDp = (availDp - localNeedNormal)
+                                        .coerceIn(minEndPadDp, maxEndPadDp)
+                                }
+                                localNeedCompact <= availDp - minEndPadDp -> {
+                                    dotGapDp = 4f
+                                    endPadDp = (availDp - localNeedCompact)
+                                        .coerceIn(minEndPadDp, maxEndPadDp)
+                                }
+                                else -> {
+                                    showDot = false
+                                    endPadDp = maxEndPadDp
+                                }
+                            }
+                        }
+                    }
+                    // 右边距与文字间距用动画过渡，绿灯右移是滑过去而不是瞬间跳位
+                    val animatedEndPad by animateDpAsState(
+                        targetValue = endPadDp.dp,
+                        animationSpec = tween(260),
+                        label = "sidebarDeviceEndPad"
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = myDevice.name,
-                        modifier = Modifier.weight(1f),
-                        color = SaltTheme.colors.subText,
-                        style = SaltTheme.textStyles.sub,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                    val animatedFlowGap by animateDpAsState(
+                        targetValue = flowGapDp.dp,
+                        animationSpec = tween(220),
+                        label = "sidebarDeviceFlowGap"
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    // 连接状态圆点：绿色已连接、黄色正在扫描、灰色未连接
+                    val animatedDotGap by animateDpAsState(
+                        targetValue = dotGapDp.dp,
+                        animationSpec = tween(260),
+                        label = "sidebarDeviceDotGap"
+                    )
                     Box(
                         modifier = Modifier
-                            .size(8.dp)
-                            .background(
-                                color = when {
-                                    myDeviceConnecting -> Color(0xFFF2B84B)
-                                    myDeviceConnected -> Color(0xFF4CD964)
-                                    else -> SaltTheme.colors.subText.copy(alpha = 0.4f)
-                                },
-                                shape = CircleShape
+                            .fillMaxWidth()
+                            .padding(end = animatedEndPad)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { onConnectMyDevice() }
+                            .padding(vertical = 6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            GlyphIcon(
+                                glyph = Glyph.Devices,
+                                color = SaltTheme.colors.subText,
+                                modifier = Modifier.size(16.dp)
                             )
-                    )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            // 中间文字区：本机流转时整段换成“正在本机上流转”，其余状态是“流转至 + 设备名”
+                            Crossfade(
+                                targetState = localOnly,
+                                modifier = Modifier.weight(1f),
+                                animationSpec = tween(220),
+                                label = "sidebarDeviceLocal"
+                            ) { local ->
+                                if (local) {
+                                    Text(
+                                        text = "正在本机上流转",
+                                        color = SaltTheme.colors.subText,
+                                        style = SaltTheme.textStyles.sub,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        // 流转到对端：设备名左侧展开“流转至”，设备名随之右移
+                                        AnimatedVisibility(
+                                            visible = flowToPeer,
+                                            enter = fadeIn(tween(220)) +
+                                                expandHorizontally(tween(260), expandFrom = Alignment.Start),
+                                            exit = fadeOut(tween(160)) +
+                                                shrinkHorizontally(tween(220), shrinkTowards = Alignment.Start)
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text(
+                                                    text = "流转至",
+                                                    color = SaltTheme.colors.subText,
+                                                    style = SaltTheme.textStyles.sub,
+                                                    maxLines = 1
+                                                )
+                                                Spacer(modifier = Modifier.width(animatedFlowGap))
+                                            }
+                                        }
+                                        Text(
+                                            text = deviceName,
+                                            modifier = Modifier.weight(1f),
+                                            color = SaltTheme.colors.subText,
+                                            style = SaltTheme.textStyles.sub,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                            // 右侧状态槽：连接圆点 / “一起听中”；隐藏的状态不占布局宽度
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                AnimatedVisibility(
+                                    visible = showDot,
+                                    enter = fadeIn(tween(220)) +
+                                        expandHorizontally(tween(220), expandFrom = Alignment.End),
+                                    exit = fadeOut(tween(220)) +
+                                        shrinkHorizontally(tween(220), shrinkTowards = Alignment.End)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Spacer(modifier = Modifier.width(animatedDotGap))
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .background(
+                                                    color = when {
+                                                        deviceConnecting -> Color(0xFFF2B84B)
+                                                        deviceConnected -> Color(0xFF4CD964)
+                                                        else -> SaltTheme.colors.subText.copy(alpha = 0.4f)
+                                                    },
+                                                    shape = CircleShape
+                                                )
+                                        )
+                                    }
+                                }
+                                AnimatedVisibility(
+                                    visible = togetherFx,
+                                    enter = fadeIn(tween(220)) +
+                                        expandHorizontally(tween(220), expandFrom = Alignment.End),
+                                    exit = fadeOut(tween(160)) +
+                                        shrinkHorizontally(tween(160), shrinkTowards = Alignment.End)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "一起听中",
+                                            color = SaltTheme.colors.subText,
+                                            style = SaltTheme.textStyles.sub,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 Spacer(modifier = Modifier.height(6.dp))
             }
             if (signature.isNotBlank()) {
                 Text(
                     text = signature,
+                    modifier = Modifier.padding(end = 22.dp),
                     color = SaltTheme.colors.subText,
                     style = SaltTheme.textStyles.sub,
                     maxLines = 1,
@@ -2055,14 +2472,14 @@ private fun Sidebar(
                 text = "phase 3 · build 0.5",
                 color = SaltTheme.colors.subText,
                 style = SaltTheme.textStyles.sub,
-                modifier = if (settingsHidden) {
+                modifier = (if (settingsHidden) {
                     Modifier.clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
                     ) { onSelect(DesktopPage.Settings) }
                 } else {
                     Modifier
-                }
+                }).padding(end = 22.dp)
             )
         }
     }
@@ -2368,6 +2785,12 @@ private fun infoLyricSourceLabel(value: String): String = when (value) {
     "kg" -> "酷狗"
     else -> "自动（跟随原平台）"
 }
+
+/** 这首歌有没有会被自动标注假名的歌词行：有译文且原文含汉字 */
+private fun hasFuriganaLines(lyrics: Lyrics?): Boolean =
+    lyrics != null && lyrics.lines.any {
+        !it.translation.isNullOrBlank() && FuriganaEngine.hasKanji(it.text)
+    }
 
 /** 播放信息的展示文本 */
 private fun songInfoText(song: Song, lyricSourcePref: String): String {

@@ -36,7 +36,7 @@ import kotlin.math.min
 /** 读取一行歌词的假名标注；手改标注后会自动重新取 */
 @Composable
 internal fun rememberFuriganaSpans(text: String): List<FuriganaEngine.Span>? {
-    val overrideVersion = FuriganaOverrides.version
+    val overrideVersion = FuriganaOverrides.activeVersion
     val spans by produceState(
         initialValue = FuriganaEngine.peek(text),
         key1 = text,

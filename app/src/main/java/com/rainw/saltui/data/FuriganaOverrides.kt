@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import org.json.JSONObject
 import java.util.Locale
 
 /**
@@ -15,8 +16,12 @@ object FuriganaOverrides {
 
     private const val PREFS = "furigana_overrides"
 
-    /** 保存 / 清除后自增，渲染层据此重新取标注 */
+    /** 覆盖内容（保存 / 清除 / 互联同步）变化时自增：App 据此刷新当前歌词，不要在本机切换歌曲标注时改动它 */
     var version by mutableStateOf(0)
+        private set
+
+    /** 当前歌曲生效标注切换（setActive）时自增：仅渲染层据此重新取标注，不能触发歌词重载 */
+    var activeVersion by mutableStateOf(0)
         private set
 
     /** 当前播放歌曲的自定义标注：原文行 → 标注区间 */
@@ -25,24 +30,80 @@ object FuriganaOverrides {
 
     fun setActive(map: Map<String, List<FuriganaEngine.Span>>) {
         active = map
-        version++
+        // 注意：这里只递增 activeVersion，不能递增 version，
+        // 否则 App 的 LaunchedEffect(version) -> refreshLyrics -> setActive 会形成死循环
+        activeVersion++
     }
 
     /** 渲染层用：这一行有没有自定义标注 */
     fun custom(line: String): List<FuriganaEngine.Span>? =
         if (active.isEmpty()) null else active[line]
 
+    /** 本机覆盖内容变化时回调（互联同步用） */
+    var onChange: (() -> Unit)? = null
+
     fun saved(context: Context, songKey: String): String? =
         prefs(context).getString(songKey, null)
 
     fun save(context: Context, songKey: String, marked: String) {
-        prefs(context).edit().putString(songKey, marked).apply()
+        prefs(context).edit()
+            .putString(songKey, marked)
+            .putLong("ts:$songKey", System.currentTimeMillis())
+            .apply()
         version++
+        onChange?.invoke()
     }
 
     fun clear(context: Context, songKey: String) {
-        prefs(context).edit().remove(songKey).apply()
+        prefs(context).edit().remove(songKey).remove("ts:$songKey").apply()
         version++
+        onChange?.invoke()
+    }
+
+    /** 导出全部覆盖供互联同步：{key: {text, ts}} */
+    fun exportForSync(context: Context): JSONObject {
+        val p = prefs(context)
+        val out = JSONObject()
+        for ((key, value) in p.all) {
+            if (key.startsWith("ts:") || value !is String || value.isEmpty()) continue
+            out.put(
+                key,
+                JSONObject().put("text", value).put("ts", p.getLong("ts:$key", 0L))
+            )
+        }
+        return out
+    }
+
+    /** 合并互联同步过来的覆盖：同 key 取时间戳更新的一份 */
+    fun mergeFromSync(context: Context, obj: JSONObject) {
+        val p = prefs(context)
+        val edit = p.edit()
+        var changed = false
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val raw = obj.opt(key) ?: continue
+            val text: String
+            val ts: Long
+            if (raw is JSONObject) {
+                text = raw.optString("text")
+                ts = raw.optLong("ts", 0L)
+            } else {
+                text = raw.toString()
+                ts = 0L
+            }
+            if (text.isEmpty()) continue
+            val oldText = p.getString(key, null)
+            val oldTs = p.getLong("ts:$key", -1L)
+            if (oldText != text && ts >= oldTs) {
+                edit.putString(key, text).putLong("ts:$key", ts)
+                changed = true
+            }
+        }
+        if (changed) {
+            edit.apply()
+            version++
+        }
     }
 
     private fun prefs(context: Context) =

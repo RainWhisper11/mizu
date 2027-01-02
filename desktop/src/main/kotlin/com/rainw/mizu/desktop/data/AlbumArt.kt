@@ -4,11 +4,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asSkiaBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.Paint
 import org.jetbrains.skia.Rect
@@ -109,6 +111,37 @@ object AlbumArt {
             }
             bitmap
         }
+    }
+
+    /** 已经生成过的 SMTC 封面文件（同一首歌再次播放时可直接随元数据一起提交，避免多一次 Update） */
+    fun existingSmtcCoverFile(song: Song): File? {
+        val file = File(File(AppPaths.dataDir, "art"), "smtc_" + md5Hex(song.key))
+        return file.takeIf { it.length() > 0L }
+    }
+
+    /**
+     * 系统媒体控制（SMTC）用的封面文件：复用 [load] 的封面解析与内存缓存，把封面重编码成 JPEG 落到
+     * `art/smtc_<key>.jpg` 供 WinRT 按文件 URI 读取；没有封面时返回 null。
+     * 每次解析到封面都会覆盖写入，保证封面更换后系统浮层能拿到最新图片。
+     */
+    suspend fun smtcCoverFile(song: Song): File? = withContext(Dispatchers.IO) {
+        val bitmap = load(song) ?: return@withContext null
+        val dir = File(AppPaths.dataDir, "art")
+        val file = File(dir, "smtc_" + md5Hex(song.key))
+        val bytes = runCatching {
+            val image = Image.makeFromBitmap(bitmap.asSkiaBitmap())
+            try {
+                image.encodeToData(EncodedImageFormat.JPEG, 88)?.bytes
+            } finally {
+                image.close()
+            }
+        }.getOrNull()
+        if (bytes == null || bytes.isEmpty()) return@withContext null
+        runCatching {
+            dir.mkdirs()
+            file.writeBytes(bytes)
+        }.getOrNull()
+        file.takeIf { it.length() > 0L }
     }
 
     /** 远程封面：先读磁盘缓存，没有就下载后落盘；超过 600 张清理最旧的一半 */

@@ -110,7 +110,9 @@ fun OnlineSearchScreen(
     onMetrics: (MiniMetrics) -> Unit,
     onPlay: (Song, List<Song>) -> Unit,
     onPlayNext: (Song) -> Unit,
-    onDownload: (Song) -> Unit,
+    continuousAdd: Boolean = false,
+    onContinuousAdd: (Song) -> Unit = {},
+    onAddToPlaylist: (Song) -> Unit,
     // 点右侧竖三点：打开歌曲操作菜单
     onShowActions: (Song, List<Song>) -> Unit,
     // 底栏横三点：打开当前播放歌曲的操作菜单
@@ -384,15 +386,17 @@ fun OnlineSearchScreen(
                                     onClick = {
                                         focusManager.clearFocus()
                                         keyboard?.hide()
-                                        // 点正在播放的歌：直接展开播放页，和媒体库一致
-                                        if (song.key == currentKey) {
+                                        if (continuousAdd) {
+                                            onContinuousAdd(song)
+                                        } else if (song.key == currentKey) {
+                                            // 点正在播放的歌：直接展开播放页，和媒体库一致
                                             onOpenPlayer()
                                         } else {
                                             onPlay(song, data.songs)
                                         }
                                     },
                                     onPlayNext = { onPlayNext(song) },
-                                    onDownload = { onDownload(song) },
+                                    onAddToPlaylist = { onAddToPlaylist(song) },
                                     onMore = { onShowActions(song, data.songs) }
                                 )
                             }

@@ -60,6 +60,8 @@ private data class ChartListData(
 @Composable
 fun RankingPage(
     currentKey: String?,
+    continuousAdd: Boolean = false,
+    onContinuousAdd: (Song) -> Unit = {},
     onPlay: (Song, List<Song>) -> Unit,
     onPlayNext: (Song) -> Unit,
     onShowActions: (Song, List<Song>) -> Unit
@@ -240,7 +242,9 @@ fun RankingPage(
                                         SongRow(
                                             song = song,
                                             selected = song.key == currentKey,
-                                            onClick = { onPlay(song, data.songs) },
+                                            onClick = {
+                                                if (continuousAdd) onContinuousAdd(song) else onPlay(song, data.songs)
+                                            },
                                             onPlayNext = { onPlayNext(song) },
                                             onMore = {
                                                 onShowActions(song, data.songs)

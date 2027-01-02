@@ -111,6 +111,9 @@ internal fun SongListToolbar(
     // 传入 null 时不显示多选键；媒体库与歌单详情都传当前多选状态
     selectionMode: Boolean? = null,
     onToggleSelection: () -> Unit = {},
+    // 连续添加模式：开启后点加号按点击顺序依次插到队列，点歌曲整行改为加入队列
+    continuousAdd: Boolean = false,
+    onToggleContinuousAdd: (() -> Unit)? = null,
     // 多选时排序键的位置变成全选键（没有排序键的历史记录页同样出现在这个位置）
     allSelected: Boolean = false,
     onToggleSelectAll: (() -> Unit)? = null
@@ -167,6 +170,22 @@ internal fun SongListToolbar(
                     GlyphIcon(
                         glyph = Glyph.Sort,
                         color = SaltTheme.colors.text,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+        // 连续添加开关：放在多选键左侧，开启时高亮
+        if (selectionMode != true) {
+            onToggleContinuousAdd?.let { toggle ->
+                Box40(onClick = toggle) {
+                    GlyphIcon(
+                        glyph = Glyph.PlaylistAdd,
+                        color = if (continuousAdd) {
+                            SaltTheme.colors.highlight
+                        } else {
+                            SaltTheme.colors.text
+                        },
                         modifier = Modifier.size(20.dp)
                     )
                 }

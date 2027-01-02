@@ -66,6 +66,8 @@ fun ArtistPage(
     artist: String,
     library: LibraryStore,
     currentKey: String?,
+    continuousAdd: Boolean,
+    onContinuousAdd: (Song) -> Unit,
     onBack: () -> Unit,
     onPlay: (Song, List<Song>) -> Unit,
     onPlayNext: (Song) -> Unit,
@@ -200,9 +202,12 @@ fun ArtistPage(
                     SongRow(
                         song = song,
                         selected = song.key == currentKey,
-                        onClick = { onPlay(song, songs) },
+                        onClick = {
+                            if (continuousAdd) onContinuousAdd(song) else onPlay(song, songs)
+                        },
                         onPlayNext = { onPlayNext(song) },
-                        onMore = { onShowActions(song, songs) }
+                        onMore = { onShowActions(song, songs) },
+                        onAltClick = { onContinuousAdd(song) }
                     )
                 }
                 if (selected != "local" && tab != null && !tab.end) {

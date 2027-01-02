@@ -117,8 +117,8 @@ fun SongRow(
     // 多选模式：右侧两个按钮换成复选框，点按整行由上层切换选中状态
     selectionMode: Boolean = false,
     checked: Boolean = false,
-    // 联网搜索列表：额外的下载按钮（本地列表不传）
-    onDownload: (() -> Unit)? = null,
+    // 联网搜索列表：额外的添加到歌单按钮（本地列表不传）
+    onAddToPlaylist: (() -> Unit)? = null,
     // 右侧竖三点：点击展开歌曲操作菜单
     onMore: (() -> Unit)? = null
 ) {
@@ -235,7 +235,7 @@ fun SongRow(
                         PlusMark(color = plusColorNow)
                     }
                 }
-                if (onDownload != null) {
+                if (onAddToPlaylist != null) {
                     Spacer(modifier = Modifier.width(6.dp))
                     Box(
                         modifier = Modifier
@@ -244,14 +244,14 @@ fun SongRow(
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
-                                onClick = onDownload
+                                onClick = onAddToPlaylist
                             ),
                         contentAlignment = Alignment.Center
                     ) {
                         GlyphIcon(
-                            glyph = Glyph.Download,
+                            glyph = Glyph.AddCircleOutline,
                             color = plusColorNow,
-                            modifier = Modifier.size(19.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }

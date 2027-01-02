@@ -30,6 +30,9 @@ fun HistoryPage(
     onExitSelection: () -> Unit,
     allSelected: Boolean = false,
     onToggleSelectAll: () -> Unit = {},
+    continuousAdd: Boolean = false,
+    onToggleContinuousAdd: () -> Unit = {},
+    onContinuousAdd: (Song) -> Unit = {},
     onPlay: (Song) -> Unit,
     onPlayNext: (Song) -> Unit,
     onShufflePlay: () -> Unit,
@@ -49,6 +52,8 @@ fun HistoryPage(
                 onToggleSelection = {
                     if (selectionMode) onExitSelection() else onEnterSelection()
                 },
+                continuousAdd = continuousAdd,
+                onToggleContinuousAdd = onToggleContinuousAdd,
                 allSelected = allSelected,
                 onToggleSelectAll = onToggleSelectAll
             )
@@ -78,7 +83,11 @@ fun HistoryPage(
                         selectionMode = selectionMode,
                         checked = song.key in selectedKeys,
                         onClick = {
-                            if (selectionMode) onToggleSelection(song) else onPlay(song)
+                            when {
+                                selectionMode -> onToggleSelection(song)
+                                continuousAdd -> onContinuousAdd(song)
+                                else -> onPlay(song)
+                            }
                         },
                         onPlayNext = { onPlayNext(song) },
                         onMore = { onShowActions(song, songs) }

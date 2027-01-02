@@ -273,11 +273,42 @@ fun PlayerQueuePage(
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             dragPointerY = down.position.y
+                            var lastY = down.position.y
+                            // 列表内容不足一屏、根本无法滚动时，LazyColumn 不会把拖动交给嵌套滚动，
+                            // 这里兜底自己驱动页面手势，保证鼠标拖动也能把队列页滑回去
+                            var fallbackStarted = false
+                            var fallbackStartNs = 0L
+                            var fallbackTotal = 0f
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                 dragPointerY = change.position.y
                                 if (!change.pressed) break
+                                if (!fallbackStarted && dragIndex < 0 &&
+                                    !listState.canScrollBackward && !listState.canScrollForward
+                                ) {
+                                    val dy = change.position.y - lastY
+                                    if (kotlin.math.abs(dy) > 2f) {
+                                        fallbackStarted = true
+                                        fallbackStartNs = System.nanoTime()
+                                        fallbackTotal = 0f
+                                        onDragStarted()
+                                    }
+                                }
+                                if (fallbackStarted && dragIndex < 0) {
+                                    val dy = change.position.y - lastY
+                                    if (dy != 0f) {
+                                        fallbackTotal += dy
+                                        onVerticalDrag(dy)
+                                        change.consume()
+                                    }
+                                }
+                                lastY = change.position.y
+                            }
+                            if (fallbackStarted) {
+                                val seconds = ((System.nanoTime() - fallbackStartNs) / 1_000_000_000f)
+                                    .coerceAtLeast(0.001f)
+                                onDragEnd(fallbackTotal / seconds)
                             }
                         }
                     }

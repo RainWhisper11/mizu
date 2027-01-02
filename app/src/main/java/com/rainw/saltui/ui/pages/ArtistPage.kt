@@ -70,6 +70,8 @@ fun ArtistPage(
     currentKey: String?,
     // 当前播放歌曲：打开页面时按它的来源自动选中对应标签
     currentSong: Song? = null,
+    continuousAdd: Boolean = false,
+    onContinuousAdd: (Song) -> Unit = {},
     onPlay: (Song, List<Song>) -> Unit,
     onPlayNext: (Song) -> Unit,
     onShowActions: (Song, List<Song>) -> Unit
@@ -223,7 +225,9 @@ fun ArtistPage(
                             selected = song.key == currentKey,
                             selectionMode = false,
                             checked = false,
-                            onClick = { onPlay(song, songs) },
+                            onClick = {
+                                if (continuousAdd) onContinuousAdd(song) else onPlay(song, songs)
+                            },
                             onPlayNext = { onPlayNext(song) },
                             onMore = { onShowActions(song, songs) }
                         )

@@ -57,6 +57,8 @@ class DesktopPlayer(
         private set
     var queueIndex by mutableStateOf(-1)
         private set
+    /** 连续添加模式：上一次「下一首播放」加入的歌曲 key，用于把后续加入按点击顺序接在它后面 */
+    private var continuousTailKey: String? = null
     var isPlaying by mutableStateOf(false)
         private set
     var positionMs by mutableStateOf(0L)
@@ -89,6 +91,20 @@ class DesktopPlayer(
     /** 网络歌曲或对方设备的本地歌曲正在准备中，期间不应重复触发播放 */
     var loadingOnline by mutableStateOf(false)
         private set
+
+    /** 用户主动切歌计数：上一首 / 下一首 / 点歌播放时递增；自动播完与远端同步不递增，供侧栏设备行动画使用 */
+    var manualTrackChangeTick by mutableStateOf(0)
+        private set
+
+    private fun bumpManualTrackChange() {
+        if (!applyingRemoteCommand && !applyingRemote) manualTrackChangeTick += 1
+    }
+
+    /**
+     * 给系统媒体控制（SMTC）用的播放状态：加载下一首（网络歌曲 / 对端本地文件）期间仍算“播放中”，
+     * 否则切歌时系统媒体浮层与歌词软件会看到一次“暂停/停止 → 开始播放”，看起来像上一首停了再起新歌。
+     */
+    val smtcPlaying: Boolean get() = isPlaying || loadingOnline
 
     /** 互联控制指令拦截：返回 true 表示已转发给另一台设备，本机不执行 */
     var commandInterceptor: ((PlaybackCommand) -> Boolean)? = null
@@ -263,6 +279,7 @@ class DesktopPlayer(
 
     fun play(song: Song, list: List<Song>? = null) {
         val playable = resolvePlaySong(song) ?: return
+        if (current?.key != playable.key) bumpManualTrackChange()
         val rawSource = when {
             list == null -> if (queue.any { it.key == playable.key }) queue else queue + playable
             list.isEmpty() -> listOf(playable)
@@ -276,6 +293,7 @@ class DesktopPlayer(
         if (intercept(PlaybackCommand("play", song = playable, songs = rawSource))) return
         // 手动开始播放新的内容：退出心动模式的自动续拉
         heartbeatMode = false
+        continuousTailKey = null
         val source = rawSource
         queue = source
         queueIndex = source.indexOfFirst { it.key == playable.key }.coerceAtLeast(0)
@@ -305,6 +323,7 @@ class DesktopPlayer(
     /** 从播放队列里点歌：保持当前队列顺序，直接切歌 */
     fun playFromQueue(song: Song) {
         val playable = resolvePlaySong(song) ?: return
+        if (current?.key != playable.key) bumpManualTrackChange()
         if (intercept(PlaybackCommand("playFromQueue", song = playable))) return
         if (playable.key == current?.key) {
             if (!isPlaying) {
@@ -345,6 +364,7 @@ class DesktopPlayer(
 
     private fun startCurrent(startMs: Long, autoPlay: Boolean = true) {
         val song = queue.getOrNull(queueIndex) ?: return
+        continuousTailKey = null
         stats?.flush(notify = true)
         engine?.release()
         engine = null
@@ -373,13 +393,32 @@ class DesktopPlayer(
         }
         when {
             song.isOnline -> {
-                // 网络歌曲先把音频下载到本地缓存，下载完成后再启动现有解码器
+                // 网络歌曲优先用绑定的本地文件（本机绑定，或局域网对端绑定后传过来的文件）；
+                // 都没有时才把在线音频下载到本地缓存，下载完成后再启动现有解码器
                 loadingOnline = true
                 loadJob = ioScope.launch {
-                    val result = runCatching {
-                        OnlineAudio.resolve(song, remoteUrlProvider = onlineUrlResolver)
+                    val localBound = LocalBindings.fileFor(song.key)
+                    val resolved: File? = localBound ?: run {
+                        val resolver = remoteSongResolver
+                        val remote = if (resolver != null) {
+                            runCatching { resolver(song) }.getOrNull()
+                        } else {
+                            null
+                        }
+                        remote?.file?.takeIf { it.isFile }
                     }
-                    val file = result.getOrNull()
+                    val file: File?
+                    val errorMessage: String?
+                    if (resolved != null) {
+                        file = resolved
+                        errorMessage = null
+                    } else {
+                        val result = runCatching {
+                            OnlineAudio.resolve(song, remoteUrlProvider = onlineUrlResolver)
+                        }
+                        file = result.getOrNull()
+                        errorMessage = result.exceptionOrNull()?.message
+                    }
                     // 缓存文件也读一遍标签，拿到采样率 / 码率，让封面下方显示真实音质信息
                     val tag = file?.let { item ->
                         runCatching { TagReader.read(item) }.getOrNull()
@@ -388,7 +427,7 @@ class DesktopPlayer(
                         if (token != loadToken || current?.key != song.key) return@onMain
                         loadingOnline = false
                         if (file == null) {
-                            error = result.exceptionOrNull()?.message ?: "网络歌曲加载失败"
+                            error = errorMessage ?: "网络歌曲加载失败"
                             isPlaying = false
                         } else {
                             onSourcePrepared(song, file, token, tag)
@@ -627,6 +666,7 @@ class DesktopPlayer(
     }
 
     fun next() {
+        bumpManualTrackChange()
         if (intercept(PlaybackCommand("next"))) return
         nextInternal()
     }
@@ -698,6 +738,7 @@ class DesktopPlayer(
     }
 
     fun previous() {
+        bumpManualTrackChange()
         if (intercept(PlaybackCommand("previous"))) return
         previousInternal()
     }
@@ -779,17 +820,49 @@ class DesktopPlayer(
     }
 
     /** 下一首播放：插到当前歌曲后面 */
-    fun playNext(song: Song) {
+    fun playNext(song: Song) = addNext(song, continuous = false)
+
+    /**
+     * 下一首播放 / 连续添加：插在当前歌曲之后，不改变其他歌曲的相对顺序。
+     * - 普通模式（continuous=false）：每次都插在当前歌曲正后方，连点 1、2、3 → A、B、3、2、1、C
+     * - 连续添加（continuous=true）：接在上一首刚添加的歌曲后面，保持点击顺序 → A、B、1、2、3、C
+     */
+    fun addNext(song: Song, continuous: Boolean) {
         val target = mapQueueSong(song) ?: return
         if (intercept(PlaybackCommand("playNext", song = target))) return
         val playing = current
         if (playing == null) {
+            continuousTailKey = null
             play(target, queue.ifEmpty { listOf(target) })
             return
         }
-        val rest = queue.filter { it.key != target.key && it.key != playing.key }
-        queue = listOf(playing, target) + rest
-        queueIndex = 0
+        if (target.key == playing.key) return
+        // 先在副本里去掉待加入歌曲（重复点击时相当于移动），再找插入位置
+        val mutable = queue.filter { it.key != target.key }.toMutableList()
+        val currentIdx = mutable.indexOfFirst { it.key == playing.key }
+        if (currentIdx < 0) {
+            // 当前歌曲不在队列里（异常状态）：兜底放到最前面
+            continuousTailKey = null
+            queue = listOf(playing, target) + mutable
+            queueIndex = 0
+            notifyChanged()
+            return
+        }
+        val anchorIdx = if (continuous) {
+            val tailIdx = continuousTailKey
+                ?.takeIf { it != target.key }
+                ?.let { key -> mutable.indexOfFirst { it.key == key } }
+                ?: -1
+            // 只有在当前歌曲之后的上次连续添加点才继续往后接，否则从当前歌曲后面重新开始
+            if (tailIdx > currentIdx) tailIdx else currentIdx
+        } else {
+            currentIdx
+        }
+        val insertAt = (anchorIdx + 1).coerceIn(0, mutable.size)
+        mutable.add(insertAt, target)
+        queue = mutable
+        queueIndex = currentIdx
+        continuousTailKey = if (continuous) target.key else null
         notifyChanged()
     }
 
@@ -797,6 +870,7 @@ class DesktopPlayer(
     fun enqueue(song: Song) {
         val target = mapQueueSong(song) ?: return
         if (intercept(PlaybackCommand("enqueue", song = target))) return
+        continuousTailKey = null
         val playing = current
         if (playing == null) {
             play(target, listOf(target))
@@ -812,6 +886,7 @@ class DesktopPlayer(
         val existing = queue.map { it.key }.toSet()
         val added = mapped.filterNot { it.key in existing }
         if (added.isEmpty()) return
+        continuousTailKey = null
         queue = queue + added
         if (current == null) {
             queueIndex = queue.size - added.size
@@ -831,6 +906,7 @@ class DesktopPlayer(
     fun moveInQueue(from: Int, to: Int) {
         if (intercept(PlaybackCommand("moveInQueue", from = from, to = to))) return
         if (from !in queue.indices || to !in queue.indices || from == to) return
+        continuousTailKey = null
         val list = queue.toMutableList()
         val item = list.removeAt(from)
         list.add(to, item)
@@ -859,6 +935,7 @@ class DesktopPlayer(
         if (intercept(PlaybackCommand("removeFromQueue", song = song))) return
         val index = queue.indexOfFirst { it.key == song.key }
         if (index < 0) return
+        continuousTailKey = null
         val list = queue.toMutableList()
         val removingCurrent = index == queueIndex
         list.removeAt(index)
@@ -881,6 +958,7 @@ class DesktopPlayer(
     /** 清空队列，只保留正在播放的歌曲（与安卓端 clearQueue 一致） */
     fun clearQueue() {
         if (intercept(PlaybackCommand("clearQueue"))) return
+        continuousTailKey = null
         val song = current
         if (song == null) {
             if (queue.isEmpty()) return
@@ -901,6 +979,7 @@ class DesktopPlayer(
     }
 
     private fun clearPlaybackInternal() {
+        continuousTailKey = null
         stats?.flush(notify = true)
         statsPlayCounted = false
         engine?.release()
@@ -934,6 +1013,7 @@ class DesktopPlayer(
     /** 应用对端同步过来的播放状态与队列（不再触发本机回发） */
     fun applyRemoteSnapshot(snap: PlaybackSnapshot) {
         applyingRemote = true
+        continuousTailKey = null
         try {
             playModeState = snap.playMode
             settings.updatePlayMode(snap.playMode)

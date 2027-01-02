@@ -3,6 +3,27 @@ package com.rainw.saltui.ui.pages
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.zIndex
+import com.rainw.saltui.ui.autoScrollForDrag
+import com.rainw.saltui.ui.clampDragTranslation
+import com.rainw.saltui.ui.lazyItemViewportOffset
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -70,6 +91,7 @@ import com.rainw.saltui.ui.rememberAlbumArt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 @Composable
 fun PlaylistsPage(
@@ -97,9 +119,43 @@ fun PlaylistsPage(
     var showNewMenu by remember { mutableStateOf(false) }
     var showCreate by remember { mutableStateOf(false) }
     var showImport by remember { mutableStateOf(false) }
-    // 长按任意歌单进入编辑状态：右侧换成移除键
+    // 长按任意歌单进入编辑状态：右侧换成移除键，并允许拖动排序
     var editMode by remember { mutableStateOf(false) }
     var pendingRemove by remember { mutableStateOf<Playlist?>(null) }
+    val listState = rememberLazyListState()
+    var dragIndex by remember { mutableIntStateOf(-1) }
+    var dragOffset by remember { mutableFloatStateOf(0f) }
+    var dragPointerY by remember { mutableFloatStateOf(0f) }
+    val rowHeightPx = with(LocalDensity.current) { PlaylistRowHeight.toPx() }
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val hotZonePx = with(density) { 72.dp.toPx() }
+    val maxAutoScrollSpeed = with(density) { 680.dp.toPx() }
+    // 拖到列表上下边缘时自动滚动；上下对称、限速，按实际滚动量补偿拖动位移
+    LaunchedEffect(dragIndex) {
+        if (dragIndex < 0) return@LaunchedEffect
+        autoScrollForDrag(
+            listState = listState,
+            pointerYProvider = { dragPointerY },
+            hotZonePx = hotZonePx,
+            maxSpeedPxPerSec = maxAutoScrollSpeed
+        ) { actual -> dragOffset += actual }
+    }
+    val clampedDragOffset by remember {
+        derivedStateOf {
+            if (dragIndex < 0) {
+                0f
+            } else {
+                clampDragTranslation(listState, dragIndex, rowHeightPx, dragOffset)
+            }
+        }
+    }
+    LaunchedEffect(editMode) {
+        if (!editMode) {
+            dragIndex = -1
+            dragOffset = 0f
+        }
+    }
     // 右侧横三点打开的歌单菜单 / 正在重命名的歌单
     var actionSheetPlaylist by remember { mutableStateOf<Playlist?>(null) }
     var renamingPlaylist by remember { mutableStateOf<Playlist?>(null) }
@@ -298,27 +354,106 @@ fun PlaylistsPage(
             } else {
                 val light = SaltTheme.colors.background.luminance() > 0.5f
                 val rippleColor = if (light) RippleColorLight else RippleColorDark
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 12.dp)
-                ) {
-                    items(
-                        count = playlists.size,
-                        key = { index -> playlists[index].id }
-                    ) { index ->
-                        val playlist = playlists[index]
-                        PlaylistRow(
-                            playlist = playlist,
-                            count = store.songsOf(playlist, library).size,
-                            // 封面用最后加入的那首歌的专辑封面
-                            coverSong = store.songsOf(playlist, library).lastOrNull(),
-                            rippleColor = rippleColor,
-                            editing = editMode,
-                            onClick = { if (!editMode) onOpenPlaylist(playlist) },
-                            onLongPress = { editMode = true },
-                            onRemove = { pendingRemove = playlist },
-                            onMore = { actionSheetPlaylist = playlist }
-                        )
+                Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    dragPointerY = down.position.y
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        dragPointerY = change.position.y
+                                        if (!change.pressed) break
+                                    }
+                                }
+                            },
+                        contentPadding = PaddingValues(bottom = 12.dp)
+                    ) {
+                        items(
+                            count = playlists.size,
+                            key = { index -> playlists[index].id }
+                        ) { index ->
+                            val playlist = playlists[index]
+                            // 拖动过程中：经过的其它行实时让位（带过渡动画），逻辑同播放队列页
+                            val targetIndex = if (dragIndex >= 0) {
+                                (dragIndex + (clampedDragOffset / rowHeightPx).roundToInt())
+                                    .coerceIn(0, playlists.lastIndex)
+                            } else {
+                                -1
+                            }
+                            val shiftTarget = when {
+                                dragIndex < 0 || index == dragIndex -> 0f
+                                dragIndex < targetIndex && index in (dragIndex + 1)..targetIndex -> -rowHeightPx
+                                targetIndex < dragIndex && index in targetIndex until dragIndex -> rowHeightPx
+                                else -> 0f
+                            }
+                            val shift by animateFloatAsState(
+                                targetValue = shiftTarget,
+                                animationSpec = tween(160),
+                                label = "playlistShift$index"
+                            )
+                            PlaylistRow(
+                                playlist = playlist,
+                                count = store.songsOf(playlist, library).size,
+                                // 封面用最后加入的那首歌的专辑封面
+                                coverSong = store.songsOf(playlist, library).lastOrNull(),
+                                rippleColor = rippleColor,
+                                editing = editMode,
+                                modifier = Modifier
+                                    .zIndex(if (dragIndex == index) 1f else 0f)
+                                    .graphicsLayer {
+                                        if (dragIndex == index) alpha = 0f else translationY = shift
+                                    },
+                                onDragStart = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    dragIndex = index
+                                    dragOffset = 0f
+                                },
+                                onDrag = { dragOffset += it },
+                                onDragEnd = {
+                                    if (dragIndex >= 0) {
+                                        val target = (dragIndex + (clampedDragOffset / rowHeightPx).roundToInt())
+                                            .coerceIn(0, playlists.lastIndex)
+                                        store.movePlaylist(dragIndex, target)
+                                    }
+                                    dragIndex = -1
+                                    dragOffset = 0f
+                                },
+                                onClick = { if (!editMode) onOpenPlaylist(playlist) },
+                                onLongPress = { editMode = true },
+                                onRemove = { pendingRemove = playlist },
+                                onMore = { actionSheetPlaylist = playlist }
+                            )
+                        }
+                    }
+                    // 浮动拖动行：独立于 LazyColumn 渲染，列表滚多远都不会被回收
+                    val dragPlaylist = playlists.getOrNull(dragIndex)
+                    val dragItemOffset = if (dragIndex >= 0) {
+                        lazyItemViewportOffset(listState, dragIndex, rowHeightPx)
+                    } else {
+                        null
+                    }
+                    if (dragPlaylist != null && dragItemOffset != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .offset { IntOffset(0, (dragItemOffset + clampedDragOffset).roundToInt()) }
+                                .fillMaxWidth()
+                        ) {
+                            PlaylistRow(
+                                playlist = dragPlaylist,
+                                count = store.songsOf(dragPlaylist, library).size,
+                                coverSong = store.songsOf(dragPlaylist, library).lastOrNull(),
+                                rippleColor = rippleColor,
+                                editing = editMode,
+                                visualOnly = true,
+                                onClick = {}
+                            )
+                        }
                     }
                 }
             }
@@ -649,6 +784,8 @@ private fun NeteaseSheetRow(
 }
 
 /** 与媒体库歌曲项相同的行样式：标题位置为歌单名，副标题为歌曲数量 */
+private val PlaylistRowHeight = 71.dp
+
 @Composable
 internal fun PlaylistRow(
     playlist: Playlist,
@@ -656,6 +793,11 @@ internal fun PlaylistRow(
     coverSong: Song?,
     rippleColor: androidx.compose.ui.graphics.Color,
     editing: Boolean = false,
+    modifier: Modifier = Modifier,
+    visualOnly: Boolean = false,
+    onDragStart: () -> Unit = {},
+    onDrag: (Float) -> Unit = {},
+    onDragEnd: () -> Unit = {},
     onClick: () -> Unit,
     onLongPress: () -> Unit = {},
     onRemove: () -> Unit = {},
@@ -664,14 +806,38 @@ internal fun PlaylistRow(
     val interaction = remember { MutableInteractionSource() }
     val art = coverSong?.let { rememberAlbumArt(it) }
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .height(71.dp)
-            .combinedClickable(
-                interactionSource = interaction,
-                indication = null,
-                onLongClick = onLongPress,
-                onClick = onClick
+            .height(PlaylistRowHeight)
+            .then(
+                if (editing && !visualOnly) {
+                    Modifier
+                        .pointerInput(playlist.id) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = { onDragStart() },
+                                onDrag = { change, amount ->
+                                    change.consume()
+                                    onDrag(amount.y)
+                                },
+                                onDragEnd = { onDragEnd() },
+                                onDragCancel = { onDragEnd() }
+                            )
+                        }
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            onClick = onClick
+                        )
+                } else if (visualOnly) {
+                    Modifier
+                } else {
+                    Modifier.combinedClickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        onLongClick = onLongPress,
+                        onClick = onClick
+                    )
+                }
             )
     ) {
         PressRipple(
@@ -682,7 +848,7 @@ internal fun PlaylistRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(71.dp)
+                .height(PlaylistRowHeight)
                 .padding(start = 16.dp, end = 26.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {

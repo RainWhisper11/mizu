@@ -58,7 +58,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -70,8 +72,10 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -1218,9 +1222,138 @@ fun MessageDialog(
     }
 }
 
+/** 蓝色复制键：播放信息里的标题 / 艺术家后方 */
+@Composable
+private fun BlueCopyButton(onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(26.dp)
+            .clip(RoundedCornerShape(13.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.size(17.dp)) {
+            val blue = Color(0xFF3B82F6)
+            val corner = CornerRadius(2.dp.toPx())
+            val stroke = Stroke(width = 1.5.dp.toPx())
+            val w = size.width * 0.68f
+            val h = size.height * 0.68f
+            drawRoundRect(
+                color = blue,
+                topLeft = Offset(size.width - w, 0f),
+                size = Size(w, h),
+                cornerRadius = corner,
+                style = stroke
+            )
+            drawRoundRect(
+                color = blue,
+                topLeft = Offset(0f, size.height - h),
+                size = Size(w, h),
+                cornerRadius = corner,
+                style = stroke
+            )
+        }
+    }
+}
+
+/** 播放信息弹窗：标题 / 艺术家带蓝色复制键，右下角「保存歌词文件」+「知道了」 */
+@Composable
+fun PlayInfoDialog(
+    title: String,
+    artist: String,
+    details: List<String>,
+    savingLyrics: Boolean = false,
+    onSaveLyrics: () -> Unit,
+    onCopied: () -> Unit = {},
+    onDismiss: () -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    AppDialog(onDismiss = onDismiss) { close ->
+        Column(
+            modifier = Modifier
+                .width(400.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(SaltTheme.colors.popup)
+                .padding(20.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "标题：",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 14.sp
+                )
+                Text(
+                    text = title,
+                    modifier = Modifier.weight(1f),
+                    fontSize = 15.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                BlueCopyButton {
+                    clipboard.setText(AnnotatedString(title))
+                    onCopied()
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "艺术家：",
+                    color = SaltTheme.colors.subText,
+                    fontSize = 14.sp
+                )
+                Text(
+                    text = artist,
+                    modifier = Modifier.weight(1f),
+                    fontSize = 15.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                BlueCopyButton {
+                    clipboard.setText(AnnotatedString(artist))
+                    onCopied()
+                }
+            }
+            if (details.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = details.joinToString("\n"),
+                    color = SaltTheme.colors.subText,
+                    fontSize = 13.sp,
+                    lineHeight = 20.sp
+                )
+            }
+            Spacer(modifier = Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                DialogActionButton(
+                    text = if (savingLyrics) "正在准备…" else "保存歌词文件",
+                    color = if (savingLyrics) SaltTheme.colors.subText else SaltTheme.colors.highlight,
+                    fontWeight = FontWeight.Medium,
+                    onClick = { if (!savingLyrics) onSaveLyrics() }
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                DialogActionButton(
+                    text = "知道了",
+                    color = SaltTheme.colors.highlight,
+                    fontWeight = FontWeight.Medium,
+                    onClick = close
+                )
+            }
+        }
+    }
+}
+
 /** 发现新版本且发行版附带 Windows 更新包时的下载安装弹窗（底部菜单样式，与安卓版一致） */
 @Composable
 fun UpdateInstallDialog(info: UpdateInfo, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
     val installing = UpdateManager.installing
     val progress = UpdateManager.installProgress
     val message = UpdateManager.installMessage
@@ -1238,6 +1371,20 @@ fun UpdateInstallDialog(info: UpdateInfo, onDismiss: () -> Unit) {
         wrapContent = true,
         dismissible = !installing
     ) {
+        // 必须在这里取：LocalSheetFadeOut 由 AppBottomSheetList 提供，
+        // 在外面读只会拿到默认空实现，取消键就变成等 320ms 后直接消失、没有滑出动画
+        val fadeOutSheet = LocalSheetFadeOut.current
+        var closing by remember { mutableStateOf(false) }
+        val dismissWithAnimation: () -> Unit = {
+            if (!closing) {
+                closing = true
+                fadeOutSheet()
+                scope.launch {
+                    delay(SHEET_SLIDE_MS.toLong())
+                    onDismiss()
+                }
+            }
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1321,7 +1468,7 @@ fun UpdateInstallDialog(info: UpdateInfo, onDismiss: () -> Unit) {
                             interactionSource = cancelInteraction,
                             indication = null,
                             enabled = !installing,
-                            onClick = onDismiss
+                            onClick = dismissWithAnimation
                         ),
                     contentAlignment = Alignment.Center
                 ) {

@@ -32,6 +32,8 @@ object AppPaths {
     val sidebarKeysFile: File get() = File(dataDir, "sidebar_keys.json")
     val progressBarFile: File get() = File(dataDir, "progress_bar.json")
     val lyricOverlayFile: File get() = File(dataDir, "lyric_overlay.json")
+    val furiganaOverridesFile: File get() = File(dataDir, "furigana_overrides.json")
+    val localBindingsFile: File get() = File(dataDir, "online_local_bindings.json")
     val onlineAudioDir: File get() = File(dataDir, "online_audio").apply { mkdirs() }
     val interconnectCacheDir: File get() = File(dataDir, "interconnect_cache").apply { mkdirs() }
     val syncedFilesDir: File get() = File(dataDir, "synced_files").apply { mkdirs() }

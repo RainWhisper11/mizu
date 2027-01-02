@@ -372,6 +372,10 @@ fun PlayerScreen(
     onArtistClick: () -> Unit = {},
     // 底部评论区键：收起播放页并进入评论区
     onOpenComments: () -> Unit = {},
+    // 播放器打开时短暂替换歌手行的互联提示；期间点击跳转互联页
+    interconnectHint: String? = null,
+    showInterconnectHint: Boolean = false,
+    onOpenInterconnect: () -> Unit = {},
     // 底部定时停止键：由外层全屏浮层打开定时停止菜单，避免被平板左列高度裁切
     onOpenSleepTimer: () -> Unit = {},
     // 当前设备的播放页布局形态
@@ -417,7 +421,10 @@ fun PlayerScreen(
                     song = song,
                     onArtistClick = onArtistClick,
                     headerAlpha = chromeAlpha,
-                    interactive = interactive
+                    interactive = interactive,
+                    interconnectHint = interconnectHint,
+                    showInterconnectHint = showInterconnectHint,
+                    onOpenInterconnect = onOpenInterconnect
                 )
                 HorizontalPager(
                     state = pagerState,
@@ -510,7 +517,10 @@ fun PlayerScreen(
                                         landscape = true,
                                         showLyricsToggle = true,
                                         lyricsShown = true,
-                                        onToggleLyrics = { showLyrics = false }
+                                        onToggleLyrics = { showLyrics = false },
+                                        interconnectHint = interconnectHint,
+                                        showInterconnectHint = showInterconnectHint,
+                                        onOpenInterconnect = onOpenInterconnect
                                     )
                                     Box(
                                         modifier = Modifier
@@ -555,7 +565,10 @@ fun PlayerScreen(
                                         landscape = true,
                                         showLyricsToggle = true,
                                         lyricsShown = false,
-                                        onToggleLyrics = { showLyrics = true }
+                                        onToggleLyrics = { showLyrics = true },
+                                        interconnectHint = interconnectHint,
+                                        showInterconnectHint = showInterconnectHint,
+                                        onOpenInterconnect = onOpenInterconnect
                                     )
                                     // 歌手标题栏离进度条远一些，避免横屏下挤在一起
                                     Spacer(modifier = Modifier.height(22.dp))
@@ -608,7 +621,10 @@ fun PlayerScreen(
                             compact = true,
                             onClose = onClose,
                             extraTopPadding = (large * 14f).dp,
-                            extraHorizontalPadding = (large * 12f).dp
+                            extraHorizontalPadding = (large * 12f).dp,
+                            interconnectHint = interconnectHint,
+                            showInterconnectHint = showInterconnectHint,
+                            onOpenInterconnect = onOpenInterconnect
                         )
                         Box(
                             modifier = Modifier
@@ -694,7 +710,11 @@ private fun PlayerHeader(
     onToggleLyrics: () -> Unit = {},
     onClose: (() -> Unit)? = null,
     extraTopPadding: Dp = 0.dp,
-    extraHorizontalPadding: Dp = 0.dp
+    extraHorizontalPadding: Dp = 0.dp,
+    // 播放器打开时的互联提示，显示 5 秒后用淡入淡出过渡回正常歌手名
+    interconnectHint: String? = null,
+    showInterconnectHint: Boolean = false,
+    onOpenInterconnect: () -> Unit = {}
 ) {
     // 桌面端没有系统状态栏，标题栏顶部留出舒适的窗口边距
     val topPadding = (if (compact) 18.dp else 48.dp) + extraTopPadding
@@ -752,21 +772,51 @@ private fun PlayerHeader(
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(modifier = Modifier.height(if (landscape) 3.dp else 2.dp))
-            Text(
-                text = song.artist,
-                color = Color.White.copy(alpha = if (landscape) 0.62f else 0.55f),
-                fontSize = if (landscape) 15.sp else 12.sp,
-                lineHeight = if (landscape) 20.sp else 16.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                // 点歌手名进入艺术家页
-                modifier = Modifier.clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    enabled = interactive,
-                    onClick = onArtistClick
-                )
+            val hintAvailable = !interconnectHint.isNullOrBlank()
+            val hintAlpha by animateFloatAsState(
+                targetValue = if (showInterconnectHint && hintAvailable) 1f else 0f,
+                animationSpec = tween(320),
+                label = "playerHeaderHintAlpha"
             )
+            val artistAlpha by animateFloatAsState(
+                targetValue = if (showInterconnectHint && hintAvailable) 0f else 1f,
+                animationSpec = tween(320),
+                label = "playerHeaderArtistAlpha"
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    // 提示期间点击跳转互联页，淡出后恢复进入艺术家页
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        enabled = interactive,
+                        onClick = {
+                            if (hintAvailable && showInterconnectHint) onOpenInterconnect() else onArtistClick()
+                        }
+                    )
+            ) {
+                Text(
+                    text = song.artist,
+                    color = Color.White.copy(alpha = if (landscape) 0.62f else 0.55f),
+                    fontSize = if (landscape) 15.sp else 12.sp,
+                    lineHeight = if (landscape) 20.sp else 16.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.graphicsLayer { alpha = artistAlpha }
+                )
+                if (hintAvailable) {
+                    Text(
+                        text = interconnectHint.orEmpty(),
+                        color = Color.White.copy(alpha = if (landscape) 0.62f else 0.55f),
+                        fontSize = if (landscape) 15.sp else 12.sp,
+                        lineHeight = if (landscape) 20.sp else 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.graphicsLayer { alpha = hintAlpha }
+                    )
+                }
+            }
         }
         if (showLyricsToggle) {
             // 歌词页切换键：位于投屏键左侧，点击后右侧在控件区与歌词页之间切换

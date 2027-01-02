@@ -1,0 +1,159 @@
+package com.rainw.mizu.desktop.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.moriafly.salt.ui.SaltTheme
+import com.moriafly.salt.ui.Text
+import com.rainw.mizu.desktop.data.FuriganaEngine
+import com.rainw.mizu.desktop.data.FuriganaOverrides
+import com.rainw.mizu.desktop.data.Lyrics
+import com.rainw.mizu.desktop.data.Song
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/**
+ * 假名编辑（移植自安卓端 FuriganaEditorDialog）：
+ * 把歌词按「漢字<かんじ>」的形式展开，允许手改读音后永久保存。
+ * 保存后这首歌以后都用这份歌词与标注，不再走离线分词。
+ */
+@Composable
+fun FuriganaEditorDialog(
+    song: Song,
+    lyrics: Lyrics?,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+    onRestore: () -> Unit,
+    loadLyrics: suspend (Song) -> Lyrics? = { null }
+) {
+    var text by remember(song.key) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(song.key) {
+        text = withContext(Dispatchers.Default) {
+            // 已经存过就直接用存档；否则按当前自动标注展开（非当前歌曲先按需读取歌词）
+            val saved = FuriganaOverrides.saved(song.key)
+            if (saved != null) {
+                saved
+            } else {
+                val data = lyrics ?: loadLyrics(song)
+                data?.let { d ->
+                    FuriganaOverrides.toLrc(d) { line ->
+                        if (line.translation.isNullOrBlank()) {
+                            emptyList()
+                        } else {
+                            FuriganaEngine.spans(line.text)
+                        }
+                    }
+                } ?: ""
+            }
+        }
+    }
+
+    val value = text
+    AppDialog(onDismiss = onDismiss) { close ->
+        Column(
+            modifier = Modifier
+                .width(640.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(SaltTheme.colors.popup)
+                .padding(20.dp)
+        ) {
+            Text(text = "编辑歌词", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "直接修改歌词（LRC 格式），汉字后写 <假名> 可标注读音，例如 笑<わら>。保存后这首歌优先使用你改的歌词。",
+                color = SaltTheme.colors.subText,
+                fontSize = 12.sp
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(400.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(SaltTheme.colors.subBackground)
+                    .padding(12.dp)
+            ) {
+                if (value == null) {
+                    Text(
+                        text = "正在整理歌词…",
+                        color = SaltTheme.colors.subText,
+                        fontSize = 13.sp
+                    )
+                } else {
+                    val scrollState = rememberScrollState()
+                    BasicTextField(
+                        value = value,
+                        onValueChange = { text = it },
+                        textStyle = TextStyle(
+                            color = SaltTheme.colors.text,
+                            fontSize = 14.sp,
+                            lineHeight = 21.sp,
+                            fontFamily = AppFontFamily
+                        ),
+                        cursorBrush = SolidColor(SaltTheme.colors.highlight),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .smoothScroll(scrollState)
+                            .verticalScroll(scrollState)
+                            .trackTextInputFocus()
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                DialogActionButton(
+                    text = "恢复自动",
+                    color = SaltTheme.colors.subText,
+                    onClick = onRestore
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                DialogActionButton(
+                    text = "取消",
+                    color = SaltTheme.colors.subText,
+                    onClick = close
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                DialogActionButton(
+                    text = "保存",
+                    color = if (value.isNullOrBlank()) SaltTheme.colors.subText else SaltTheme.colors.highlight,
+                    fontWeight = FontWeight.Medium,
+                    onClick = {
+                        val current = text
+                        if (!current.isNullOrBlank()) onSave(current)
+                    }
+                )
+            }
+        }
+    }
+}

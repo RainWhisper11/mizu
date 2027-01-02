@@ -2,6 +2,7 @@ package com.rainw.saltui.ui
 
 import android.app.Activity
 import android.content.ContentUris
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -14,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -92,9 +94,12 @@ import com.rainw.saltui.data.DeleteReport
 import com.rainw.saltui.data.FuriganaEngine
 import com.rainw.saltui.data.FuriganaOverrides
 import com.rainw.saltui.data.InterconnectManager
+import com.rainw.saltui.data.InterconnectMode
 import com.rainw.saltui.data.LinkState
+import com.rainw.saltui.data.LocalBindings
 import com.rainw.saltui.data.BoundPeer
 import com.rainw.saltui.data.Lyrics
+import com.rainw.saltui.data.LyricsEditor
 import com.rainw.saltui.data.OnlineMusic
 import com.rainw.saltui.data.OverlayPermission
 import com.rainw.saltui.data.OnlineSong
@@ -323,10 +328,22 @@ fun App() {
             onDispose { player.heartbeatRefill = null }
         }
 
-        // 列表项「+」：把歌曲设为下一首播放并给出提示
+        // 连续添加模式：开启后点加号按点击顺序依次插到队列（A、B、1、2、3、C），点歌曲整行也改为加入队列
+        var continuousAdd by remember { mutableStateOf(false) }
+        val toggleContinuousAdd: () -> Unit = { continuousAdd = !continuousAdd }
+        // 列表项「+」：把歌曲设为下一首播放（连续添加模式下按点击顺序接在上次添加之后）并给出提示
         val playNextWithToast: (Song) -> Unit = { song ->
-            player.playNext(song)
-            Toast.makeText(context, "已设置为下一首播放", Toast.LENGTH_SHORT).show()
+            player.addNext(song, continuous = continuousAdd)
+            Toast.makeText(
+                context,
+                if (continuousAdd) "已连续加入播放队列" else "已设置为下一首播放",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        // 连续添加模式下点歌曲整行：不播放，直接按连续添加顺序加入播放队列
+        val continuousAddSong: (Song) -> Unit = { song ->
+            player.addNext(song, continuous = true)
+            Toast.makeText(context, "已加入播放队列", Toast.LENGTH_SHORT).show()
         }
 
         // 是否在前台：退到后台时即使播放页展开，悬浮窗也要显示出来
@@ -470,6 +487,48 @@ fun App() {
         // 是否处于收起过程：用于让底栏区域在收起动画中仍能点击/上扫打断
         var closing by remember { mutableStateOf(false) }
         val scope = rememberCoroutineScope()
+        // 自定义歌词版本变化（本机保存 / 互联同步收到）时刷新当前歌曲歌词；
+        // 只响应内容版本变化，首次进入不做无谓刷新
+        var lastLyricsVersion by remember { mutableStateOf(FuriganaOverrides.version) }
+        LaunchedEffect(FuriganaOverrides.version) {
+            val v = FuriganaOverrides.version
+            if (v == lastLyricsVersion) return@LaunchedEffect
+            lastLyricsVersion = v
+            val cur = player.current ?: return@LaunchedEffect
+            player.refreshLyrics(cur)
+        }
+
+        // 侧栏设备行动画：仅用户主动切歌时触发；自动播完、远端同步不触发
+        var deviceFx by remember { mutableStateOf(SidebarDeviceFx.None) }
+        var lastManualTick by remember { mutableStateOf(player.manualTrackChangeTick) }
+        LaunchedEffect(player.manualTrackChangeTick) {
+            val tick = player.manualTrackChangeTick
+            if (tick == lastManualTick) return@LaunchedEffect
+            lastManualTick = tick
+            if (interconnect.connectedPeer == null) return@LaunchedEffect
+            val fx = when (interconnect.mode) {
+                InterconnectMode.Together -> SidebarDeviceFx.Together
+                InterconnectMode.Flow -> if (interconnect.outputDeviceId == interconnect.deviceId) {
+                    SidebarDeviceFx.FlowLocal
+                } else {
+                    SidebarDeviceFx.FlowToPeer
+                }
+                InterconnectMode.Independent -> SidebarDeviceFx.None
+            }
+            if (fx != SidebarDeviceFx.None) {
+                deviceFx = fx
+                delay(5000)
+                if (deviceFx == fx) deviceFx = SidebarDeviceFx.None
+            }
+        }
+        LaunchedEffect(interconnect.connectedPeer?.deviceId, interconnect.mode) {
+            if (interconnect.connectedPeer == null || interconnect.mode == InterconnectMode.Independent) {
+                deviceFx = SidebarDeviceFx.None
+            }
+        }
+        val sidebarDeviceName = interconnect.connectedPeerDisplayName ?: interconnect.myDevice?.name
+        val sidebarDeviceConnected = interconnect.connectedPeer != null
+        val sidebarDeviceConnecting = !sidebarDeviceConnected && interconnect.myDeviceConnecting
         // 自定义侧栏按键：只保留未隐藏、未收起的普通按键显示在侧栏
         val sidebarKeyConfig = SidebarKeyStore.config
         val sidebarPages = remember { SaltPage.entries.associateBy { it.name } }
@@ -619,6 +678,24 @@ fun App() {
                 scope.launch { library.reload() }
             }
         }
+        // 网络歌曲绑定本地文件：系统文件选择器选完后记录 uri（并申请持久读权限）
+        var pendingBindSong by remember { mutableStateOf<Song?>(null) }
+        val bindingPicker = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.OpenDocument()
+        ) { uri ->
+            val song = pendingBindSong
+            pendingBindSong = null
+            if (uri != null && song != null) {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+                LocalBindings.bind(context, LocalBindings.keyOf(song), uri.toString())
+                Toast.makeText(context, "已绑定本地文件", Toast.LENGTH_SHORT).show()
+            }
+        }
         val requestSystemDelete: (List<Uri>) -> Unit = { uris ->
             if (uris.isNotEmpty()) {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
@@ -687,6 +764,7 @@ fun App() {
         // 单曲删除的二次确认
         var pendingDeleteSong by remember { mutableStateOf<Song?>(null) }
         var playInfoMessage by remember { mutableStateOf<String?>(null) }
+        var playInfoSong by remember { mutableStateOf<Song?>(null) }
         // 联网歌曲的分享弹窗：分享媒体文件 / 复制分享链接
         var shareDialogSong by remember { mutableStateOf<Song?>(null) }
         // 绑定过网易云数据的本地歌曲分享弹窗：分享媒体文件 / 复制网易云链接
@@ -1382,9 +1460,25 @@ fun App() {
                 // 浮层在上面压了同款遮罩，这里把自带的关掉，避免叠成双倍
                 scrimScale = if (overlayMounted) 0f else 1f,
                 signature = signature,
-                myDeviceName = interconnect.myDevice?.name,
-                myDeviceConnected = interconnect.isMyDeviceConnected,
-                myDeviceConnecting = interconnect.myDeviceConnecting,
+                myDeviceName = sidebarDeviceName,
+                myDeviceConnected = sidebarDeviceConnected,
+                myDeviceConnecting = sidebarDeviceConnecting,
+                deviceFx = deviceFx,
+                connectHint = interconnect.activeInterconnectHint,
+                connectHintCompact = interconnect.activeInterconnectHintCompact,
+                connectHintTick = player.manualTrackChangeTick,
+                onConnectHintClick = {
+                    exitSelection()
+                    navBackward = false
+                    openedPlaylistId = null
+                    openedNeteaseSheet = null
+                    settingsSubName = null
+                    artistName = null
+                    matchFailedOpen = false
+                    commentOpen = false
+                    interconnectRouteName = InterconnectRoute.Home.name
+                    pageName = SaltPage.Interconnect.name
+                },
                 onConnectMyDevice = {
                     if (interconnect.hasActiveOrConnectingLink) {
                         navBackward = false
@@ -1421,25 +1515,33 @@ fun App() {
                             interconnect.linkState == LinkState.Connected
                         }
                     ),
+                    // 侧栏切页不做任何过渡动画，直接切换页面；
+                    // 但设置页内部的子页面（列表 ↔ 子页、子页之间）仍保留左右位移动画
                     transitionSpec = {
-                        // 进出页面都做位移：前进时新页从右滑入、旧页向左让开，
-                        // 返回时反过来，避免旧页只是淡出、看起来像被直接抹掉
-                        val dir = if (targetState.backward) -1 else 1
-                        (
-                            slideInHorizontally(
-                                animationSpec = tween(
-                                    durationMillis = 320,
-                                    easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
-                                )
-                            ) { dir * it } + fadeIn(tween(220))
+                        val subPageSwitch = initialState.page == SaltPage.Settings &&
+                            targetState.page == SaltPage.Settings &&
+                            initialState.settingsSub != targetState.settingsSub
+                        if (!subPageSwitch) {
+                            EnterTransition.None togetherWith ExitTransition.None
+                        } else {
+                            // 与旧版整页切换一致：前进时新页从右滑入、旧页向左让开，返回反过来
+                            val dir = if (targetState.backward) -1 else 1
+                            (
+                                slideInHorizontally(
+                                    animationSpec = tween(
+                                        durationMillis = 320,
+                                        easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                                    )
+                                ) { dir * it } + fadeIn(tween(220))
                             ) togetherWith (
-                            slideOutHorizontally(
-                                animationSpec = tween(
-                                    durationMillis = 320,
-                                    easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
-                                )
-                            ) { -dir * it } + fadeOut(tween(220))
+                                slideOutHorizontally(
+                                    animationSpec = tween(
+                                        durationMillis = 320,
+                                        easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                                    )
+                                ) { -dir * it } + fadeOut(tween(220))
                             )
+                        }
                     },
                     label = "pageSwitch"
                 ) { state ->
@@ -1475,6 +1577,8 @@ fun App() {
                             sortSettings = sortSettings,
                             currentKey = player.current?.key,
                             currentSong = player.current,
+                            continuousAdd = continuousAdd,
+                            onContinuousAdd = continuousAddSong,
                             onPlay = { song, list -> player.play(song, list) },
                             onPlayNext = playNextWithToast,
                             onShowActions = { song, list ->
@@ -1502,6 +1606,9 @@ fun App() {
                             onExitSelection = exitSelection,
                             allSelected = library.songs.isNotEmpty() &&
                                 library.songs.all { it.key in selectedKeys },
+                            continuousAdd = continuousAdd,
+                            onToggleContinuousAdd = toggleContinuousAdd,
+                            onContinuousAdd = continuousAddSong,
                             onToggleSelectAll = {
                                 selectedKeys = if (library.songs.isNotEmpty() &&
                                     library.songs.all { it.key in selectedKeys }
@@ -1584,6 +1691,9 @@ fun App() {
                                         onExitSelection = exitSelection,
                                         allSelected = songs.isNotEmpty() &&
                                             songs.all { it.key in selectedKeys },
+                                        continuousAdd = continuousAdd,
+                                        onToggleContinuousAdd = toggleContinuousAdd,
+                                        onContinuousAdd = continuousAddSong,
                                         onToggleSelectAll = {
                                             selectedKeys = if (songs.isNotEmpty() &&
                                                 songs.all { it.key in selectedKeys }
@@ -1635,6 +1745,9 @@ fun App() {
                                     onExitSelection = exitSelection,
                                     allSelected = songs.isNotEmpty() &&
                                         songs.all { it.key in selectedKeys },
+                                    continuousAdd = continuousAdd,
+                                    onToggleContinuousAdd = toggleContinuousAdd,
+                                    onContinuousAdd = continuousAddSong,
                                     onToggleSelectAll = {
                                         selectedKeys = if (songs.isNotEmpty() &&
                                             songs.all { it.key in selectedKeys }
@@ -1699,6 +1812,8 @@ fun App() {
                         }
                         SaltPage.Ranking -> RankingPage(
                             currentKey = player.current?.key,
+                            continuousAdd = continuousAdd,
+                            onContinuousAdd = continuousAddSong,
                             onPlay = { song, list ->
                                 if (song.key == player.current?.key) {
                                     openPlayer(playerPage)
@@ -1730,6 +1845,9 @@ fun App() {
                             onExitSelection = exitSelection,
                             allSelected = historySongs.isNotEmpty() &&
                                 historySongs.all { it.key in selectedKeys },
+                            continuousAdd = continuousAdd,
+                            onToggleContinuousAdd = toggleContinuousAdd,
+                            onContinuousAdd = continuousAddSong,
                             onToggleSelectAll = {
                                 selectedKeys = if (historySongs.isNotEmpty() &&
                                     historySongs.all { it.key in selectedKeys }
@@ -1871,6 +1989,8 @@ fun App() {
                         player.play(song, scope)
                     },
                     onPlayNext = playNextWithToast,
+                    continuousAdd = continuousAdd,
+                    onContinuousAdd = continuousAddSong,
                     onShowActions = { song, list ->
                         actionTarget = SongActionTarget(song, list, null, searchResult = true)
                     },
@@ -1928,7 +2048,9 @@ fun App() {
                     onMetrics = { metrics = it },
                     onPlay = { song, list -> player.play(song, list) },
                     onPlayNext = playNextWithToast,
-                    onDownload = requestDownload,
+                    continuousAdd = continuousAdd,
+                    onContinuousAdd = continuousAddSong,
+                    onAddToPlaylist = { pickerSongs = listOf(it) },
                     onShowActions = { song, list ->
                         actionTarget = SongActionTarget(song, list, null, searchResult = true)
                     },
@@ -1973,6 +2095,24 @@ fun App() {
                                 }
                                 names.size > 1 -> artistChoices = names
                             }
+                        },
+                        // 播放器标题栏互联提示：打开后显示 5 秒，期间点击收起播放页跳到互联页
+                        interconnectHint = interconnect.activeInterconnectHint,
+                        onOpenInterconnect = {
+                            settleClose(900f)
+                            exitSelection()
+                            searchOpen = false
+                            onlineSearchOpen = false
+                            searchOpenedDirectly = false
+                            navBackward = false
+                            openedPlaylistId = null
+                            openedNeteaseSheet = null
+                            settingsSubName = null
+                            artistName = null
+                            commentOpen = false
+                            matchFailedOpen = false
+                            interconnectRouteName = InterconnectRoute.Home.name
+                            pageName = SaltPage.Interconnect.name
                         },
                         // 评论区键：收起播放页并进入评论区页
                         onOpenComments = {
@@ -2542,15 +2682,8 @@ fun App() {
                 val inLibrary = online && library.onlineSongs.any { it.key == song.key }
                 val removable = online && !inPlaylist && inLibrary
                 val actions = buildList {
-                    // 底栏 / 播放页横三点打开时不显示「立即播放」；底栏那份换成「下一曲」
+                    // 底栏横三点打开时换成「下一曲」；播放页横三点不额外加首项
                     when (target.source) {
-                        ActionSource.List -> add(
-                            SongAction(Glyph.Play, "立即播放") {
-                                player.play(song, target.queue.ifEmpty { listOf(song) })
-                                actionTarget = null
-                            }
-                        )
-
                         ActionSource.BottomBar -> add(
                             SongAction(Glyph.SkipNext, "下一曲") {
                                 player.next()
@@ -2558,12 +2691,12 @@ fun App() {
                             }
                         )
 
-                        ActionSource.Player -> Unit
+                        ActionSource.List, ActionSource.Player -> Unit
                     }
                     // 底栏菜单打开的就是当前播放歌曲，自己给自己「设为下一首 / 加队列」没有意义
                     if (target.source != ActionSource.BottomBar) {
                         add(
-                            SongAction(Glyph.SkipNext, "设为下一首播放") {
+                            SongAction(Glyph.Play, "设为下一首播放") {
                                 player.playNext(song)
                                 Toast.makeText(context, "已设置为下一首播放", Toast.LENGTH_SHORT).show()
                                 actionTarget = null
@@ -2583,6 +2716,23 @@ fun App() {
                             actionTarget = null
                         }
                     )
+                    // 查看艺术家：多人合作时先选一个歌手（与桌面端一致）
+                    val artistNames = ArtistSongs.split(song.artist)
+                    if (artistNames.isNotEmpty()) {
+                        add(
+                            SongAction(Glyph.Person, "查看艺术家") {
+                                actionTarget = null
+                                if (artistNames.size == 1) {
+                                    settleClose(900f)
+                                    commentOpen = false
+                                    matchFailedOpen = false
+                                    artistName = artistNames.first()
+                                } else {
+                                    artistChoices = artistNames
+                                }
+                            }
+                        )
+                    }
                     // 分享：联网歌曲弹中央弹窗；有网易云对应数据的本地歌曲弹窗并支持复制网易云链接；其余本地歌曲直接弹系统分享
                     add(
                         SongAction(Glyph.Share, "分享") {
@@ -2616,6 +2766,27 @@ fun App() {
                             }
                         )
                     }
+                    // 网络歌曲绑定本地文件：播放和局域网流转都优先使用这个本地文件
+                    if (online) {
+                        val bindingKey = LocalBindings.keyOf(song)
+                        val bound = LocalBindings.uriFor(context, bindingKey) != null
+                        add(
+                            SongAction(
+                                if (bound) Glyph.Remove else Glyph.Link,
+                                if (bound) "解除本地文件绑定" else "绑定本地文件"
+                            ) {
+                                actionTarget = null
+                                if (bound) {
+                                    LocalBindings.unbind(context, bindingKey)
+                                    Toast.makeText(context, "已解除本地文件绑定", Toast.LENGTH_SHORT)
+                                        .show()
+                                } else {
+                                    pendingBindSong = song
+                                    bindingPicker.launch(arrayOf("*/*"))
+                                }
+                            }
+                        )
+                    }
                     add(
                         SongAction(Glyph.Info, "播放信息") {
                             actionTarget = null
@@ -2625,18 +2796,17 @@ fun App() {
                                     buildPlayInfoText(context, infoSong, interconnect.stats)
                                 }
                                 playInfoMessage = text
+                                playInfoSong = infoSong
                             }
                         }
                     )
-                    // 正在播放的这首歌有假名标注时，允许手改读音
-                    if (song.key == player.current?.key && hasFuriganaLines(player.lyrics)) {
-                        add(
-                            SongAction(Glyph.Translate, "假名编辑") {
-                                actionTarget = null
-                                furiganaSong = song
-                            }
-                        )
-                    }
+                    // 编辑歌词：任何歌曲都可以改，播放时优先使用这里保存的版本
+                    add(
+                        SongAction(Glyph.Edit, "编辑歌词") {
+                            actionTarget = null
+                            furiganaSong = song
+                        }
+                    )
                     if (online && target.searchResult) {
                         add(
                             SongAction(Glyph.Download, "下载") {
@@ -2665,11 +2835,35 @@ fun App() {
                             }
                         )
                     }
-                    // 从歌单详情打开（本地或网易云）：多一个「移出此歌单」，只动歌单不动文件
+                    if (!online) {
+                        add(
+                            SongAction(Glyph.Delete, "删除", destructive = true) {
+                                pendingDeleteSong = song
+                                actionTarget = null
+                            }
+                        )
+                    } else if (removable) {
+                        add(
+                            SongAction(Glyph.Remove, "移除", destructive = true) {
+                                val playlistId = target.playlistId
+                                if (playlistId != null) {
+                                    playlists.removeSong(playlistId, song.key)
+                                    Toast.makeText(context, "已从歌单移除", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    library.removeOnlineSong(song.key)
+                                    Toast.makeText(context, "已从媒体库移除", Toast.LENGTH_SHORT)
+                                        .show()
+                                }
+                                actionTarget = null
+                            }
+                        )
+                    }
+                    // 从歌单详情打开（本地或网易云）：多一个「移出此歌单」，只动歌单不动文件。
+                    // 固定放在菜单最末尾，且不标红
                     val neteaseSheetId = target.neteaseSheetId
                     if (inPlaylist || neteaseSheetId != null) {
                         add(
-                            SongAction(Glyph.Remove, "移出此歌单", destructive = true) {
+                            SongAction(Glyph.Remove, "移出此歌单") {
                                 val playlistId = target.playlistId
                                 actionTarget = null
                                 when {
@@ -2716,29 +2910,6 @@ fun App() {
                             }
                         )
                     }
-                    if (!online) {
-                        add(
-                            SongAction(Glyph.Delete, "删除", destructive = true) {
-                                pendingDeleteSong = song
-                                actionTarget = null
-                            }
-                        )
-                    } else if (removable) {
-                        add(
-                            SongAction(Glyph.Remove, "移除", destructive = true) {
-                                val playlistId = target.playlistId
-                                if (playlistId != null) {
-                                    playlists.removeSong(playlistId, song.key)
-                                    Toast.makeText(context, "已从歌单移除", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    library.removeOnlineSong(song.key)
-                                    Toast.makeText(context, "已从媒体库移除", Toast.LENGTH_SHORT)
-                                        .show()
-                                }
-                                actionTarget = null
-                            }
-                        )
-                    }
                 }
                 SongActionSheet(
                     title = song.title,
@@ -2747,23 +2918,33 @@ fun App() {
                 )
             }
 
-            // 假名编辑：把歌词按「漢字<かんじ>」展开，手改后永久保存
+            // 编辑歌词：手改后永久保存，本地歌曲尽量写入文件元数据，播放时优先使用
             val rubySong = furiganaSong
             if (rubySong != null) {
                 FuriganaEditorDialog(
                     song = rubySong,
                     lyrics = player.lyrics,
                     onDismiss = { furiganaSong = null },
+                    loadLyrics = { player.loadLyricsForEdit(it) },
                     onSave = { marked ->
-                        FuriganaOverrides.save(context, rubySong.key, marked)
-                        player.refreshLyrics(rubySong)
-                        Toast.makeText(context, "已保存假名标注", Toast.LENGTH_SHORT).show()
                         furiganaSong = null
+                        scope.launch {
+                            val wrote = withContext(Dispatchers.IO) {
+                                LyricsEditor.save(context, rubySong, marked)
+                            }
+                            player.refreshLyrics(rubySong)
+                            val msg = when {
+                                wrote -> "已保存歌词并写入文件"
+                                rubySong.onlineId != null -> "已保存歌词"
+                                else -> "已保存歌词（仅保存在 Mizu 内）"
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        }
                     },
                     onRestore = {
                         FuriganaOverrides.clear(context, rubySong.key)
                         player.refreshLyrics(rubySong)
-                        Toast.makeText(context, "已恢复自动标注", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "已清除自定义歌词", Toast.LENGTH_SHORT).show()
                         furiganaSong = null
                     }
                 )
@@ -2904,11 +3085,47 @@ fun App() {
                 )
             }
 
-            playInfoMessage?.let { info ->
-                MessageDialog(
-                    title = "播放信息",
-                    message = info,
-                    onDismiss = { playInfoMessage = null }
+            val infoText = playInfoMessage
+            val infoTarget = playInfoSong
+            if (infoText != null && infoTarget != null) {
+                val detailLines = remember(infoText) {
+                    infoText.lines().filterNot {
+                        it.startsWith("标题：") || it.startsWith("艺术家：")
+                    }.filter { it.isNotBlank() }
+                }
+                var savingLyrics by remember(infoTarget.key) { mutableStateOf(false) }
+                PlayInfoDialog(
+                    title = infoTarget.title,
+                    artist = infoTarget.artist,
+                    details = detailLines,
+                    savingLyrics = savingLyrics,
+                    onSaveLyrics = {
+                        if (!savingLyrics) {
+                            savingLyrics = true
+                            scope.launch {
+                                val currentLyrics = if (player.current?.key == infoTarget.key) player.lyrics else null
+                                val lyricsData = currentLyrics ?: player.loadLyricsForEdit(infoTarget)
+                                savingLyrics = false
+                                if (lyricsData == null) {
+                                    Toast.makeText(context, "这首歌还没有歌词", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    val text = FuriganaOverrides.toLrc(lyricsData) { emptyList() }
+                                    val ok = withContext(Dispatchers.IO) {
+                                        saveLyricsToDownloads(context, infoTarget, text)
+                                    }
+                                    Toast.makeText(
+                                        context,
+                                        if (ok) "已保存到 Download 目录" else "保存歌词文件失败",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
+                    },
+                    onDismiss = {
+                        playInfoMessage = null
+                        playInfoSong = null
+                    }
                 )
             }
 

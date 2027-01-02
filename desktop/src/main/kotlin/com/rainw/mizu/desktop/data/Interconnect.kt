@@ -362,6 +362,29 @@ class InterconnectManager(
         private set
 
     val isConnected: Boolean get() = linkState == LinkState.Connected
+    /** 当前已连接的对方设备（仅已连接时非空） */
+    val connectedPeer: BoundPeer? get() = boundPeer?.takeIf { linkState == LinkState.Connected }
+    /** 当前已连接设备的显示名：是我的设备时优先用本地备注名 */
+    val connectedPeerDisplayName: String?
+        get() {
+            val peer = connectedPeer ?: return null
+            return myDevice?.takeIf { it.deviceId == peer.deviceId }?.name?.takeIf { it.isNotBlank() }
+                ?: peer.name
+        }
+    /** 播放器 / 顶栏的互联提示文案：仅已连接且处于一起听 / 流转时非空，独立模式返回 null */
+    val activeInterconnectHint: String?
+        get() {
+            val name = connectedPeerDisplayName ?: return null
+            return when (mode) {
+                InterconnectMode.Independent -> null
+                InterconnectMode.Together -> "与 $name 一起听"
+                InterconnectMode.Flow -> if (outputDeviceId == deviceId) {
+                    "正在当前设备上流转"
+                } else {
+                    "播放流转至 $name"
+                }
+            }
+        }
     val isSyncing: Boolean get() = syncProgress?.finished == false
 
     @Volatile
@@ -487,6 +510,22 @@ class InterconnectManager(
     }
 
     private fun resolveDeviceName(): String {
+        // 优先用系统设置（WLAN / 蓝牙界面）里改过的设备名称，也就是计算机名；
+        // 立即生效的是 ActiveComputerName，其次 ComputerName；都读不到再退回环境变量与主机名。
+        val registryPaths = listOf(
+            "SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName",
+            "SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName"
+        )
+        for (path in registryPaths) {
+            val name = runCatching {
+                com.sun.jna.platform.win32.Advapi32Util.registryGetStringValue(
+                    com.sun.jna.platform.win32.WinReg.HKEY_LOCAL_MACHINE,
+                    path,
+                    "ComputerName"
+                )?.trim().orEmpty()
+            }.getOrNull().orEmpty()
+            if (name.isNotEmpty()) return name
+        }
         val env = System.getenv("COMPUTERNAME")?.trim().orEmpty()
         if (env.isNotEmpty()) return env
         val host = runCatching { InetAddress.getLocalHost().hostName }.getOrNull()?.trim().orEmpty()
@@ -988,6 +1027,7 @@ class InterconnectManager(
         player.stats = stats
         player.statsLocalRecorder = { localStatsRecorder() }
         stats.onChange = { urgent -> sendStatsAsync(urgent) }
+        FuriganaOverrides.onChange = { sendLyricsSyncAsync() }
         player.commandInterceptor = { cmd ->
             val conn = activeSession
             if (mode == InterconnectMode.Flow &&
@@ -1023,12 +1063,30 @@ class InterconnectManager(
             if (!urgent) delay(1200)
             if (conn.closed || activeSession !== conn) return@launch
             runCatching { conn.sendJson(statsMessage()) }
+        runCatching { conn.sendJson(lyricsSyncMessage()) }
+        runCatching { conn.sendJson(lyricsSyncMessage()) }
         }
     }
 
     private fun statsMessage(): JSONObject = JSONObject().apply {
         put("type", "stats_sync")
         put("origins", stats.exportOriginsJson())
+    }
+
+    /** 把本机编辑过的歌词覆盖发给当前对端；稍作延迟合并连续保存 */
+    private fun sendLyricsSyncAsync() {
+        val conn = activeSession ?: return
+        if (conn.closed) return
+        ioScope.launch {
+            delay(300)
+            if (conn.closed || activeSession !== conn) return@launch
+            runCatching { conn.sendJson(lyricsSyncMessage()) }
+        }
+    }
+
+    private fun lyricsSyncMessage(): JSONObject = JSONObject().apply {
+        put("type", "lyrics_sync")
+        put("overrides", FuriganaOverrides.exportForSync())
     }
 
     private fun togetherSyncActive(): Boolean {
@@ -2096,6 +2154,7 @@ class InterconnectManager(
         }
         // 连接成功后交换统计数据：离线期间的记录按 origin 合并，幂等不重复
         runCatching { conn.sendJson(statsMessage()) }
+        runCatching { conn.sendJson(lyricsSyncMessage()) }
         // 以 Together 重连/新连上时双方都需要重新完成一次就绪握手
         withContext(Dispatchers.Main.immediate) {
             if (activeSession === conn && mode == InterconnectMode.Together) {
@@ -2196,6 +2255,13 @@ class InterconnectManager(
                 val origins = msg.optJSONObject("origins") ?: return
                 withContext(Dispatchers.Main.immediate) {
                     stats.mergeFromJson(origins)
+                }
+            }
+
+            "lyrics_sync" -> {
+                val overrides = msg.optJSONObject("overrides") ?: return
+                withContext(Dispatchers.Main.immediate) {
+                    FuriganaOverrides.mergeFromSync(overrides)
                 }
             }
 
@@ -2958,7 +3024,11 @@ class InterconnectManager(
         } else {
             key
         }
-        if (localKey.startsWith("local:") || localKey.startsWith("online:")) return null
+        if (localKey.startsWith("online:")) {
+            // 网络歌曲绑定了本地文件时，对端请求这首歌直接传绑定文件
+            return LocalBindings.fileFor(localKey)
+        }
+        if (localKey.startsWith("local:")) return null
         val file = File(localKey)
         return if (file.isFile) file else null
     }
@@ -4135,6 +4205,7 @@ class InterconnectManager(
 
     fun release() {
         stats.onChange = null
+        FuriganaOverrides.onChange = null
         stats.flush(notify = false)
         player.statsLocalRecorder = null
         searchingActive = false

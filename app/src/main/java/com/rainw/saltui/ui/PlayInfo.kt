@@ -1,5 +1,40 @@
 package com.rainw.saltui.ui
 
+import android.content.ContentValues
+import android.os.Environment
+import android.provider.MediaStore
+import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.moriafly.salt.ui.SaltTheme
+import com.moriafly.salt.ui.Text
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -108,5 +143,131 @@ fun buildPlayInfoText(context: Context, song: Song, stats: ListenStatsStore? = L
             }
         }
         append("播放次数：$playCount 次")
+    }
+}
+
+
+/** 把歌词文本保存到安卓系统 Download 目录（MediaStore，无需存储权限） */
+fun saveLyricsToDownloads(context: Context, song: Song, text: String): Boolean = runCatching {
+    val rawName = "${song.title} - ${song.artist}".takeIf { it.isNotBlank() } ?: song.title.ifBlank { "歌词" }
+    val safe = rawName.map { ch -> if (ch in "\\/:*?\"<>|") '_' else ch }.joinToString("").trim()
+        .ifBlank { "歌词" }
+    val values = ContentValues().apply {
+        put(MediaStore.Downloads.DISPLAY_NAME, "$safe.lrc")
+        put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+        put(MediaStore.Downloads.IS_PENDING, 1)
+    }
+    val resolver = context.contentResolver
+    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return false
+    resolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) } ?: return false
+    values.clear()
+    values.put(MediaStore.Downloads.IS_PENDING, 0)
+    resolver.update(uri, values, null, null)
+    true
+}.getOrDefault(false)
+
+@Composable
+private fun BlueCopyIcon(onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(26.dp)
+            .clip(RoundedCornerShape(13.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        GlyphIcon(
+            glyph = Glyph.Copy,
+            color = Color(0xFF3B82F6),
+            modifier = Modifier.size(17.dp)
+        )
+    }
+}
+
+/** 播放信息弹窗：标题 / 艺术家带蓝色复制键，右下角「保存歌词文件」与「知道了」 */
+@Composable
+fun PlayInfoDialog(
+    title: String,
+    artist: String,
+    details: List<String>,
+    savingLyrics: Boolean = false,
+    onSaveLyrics: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    AppCenterDialog(onDismissRequest = onDismiss) { close ->
+        Column(
+            modifier = Modifier
+                .clip(RoundedCornerShape(20.dp))
+                .background(SaltTheme.colors.popup)
+                .padding(20.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(text = "标题：", color = SaltTheme.colors.subText, fontSize = 14.sp)
+                Text(
+                    text = title,
+                    modifier = Modifier.weight(1f),
+                    fontSize = 15.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                BlueCopyIcon {
+                    clipboard.setText(AnnotatedString(title))
+                    Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(text = "艺术家：", color = SaltTheme.colors.subText, fontSize = 14.sp)
+                Text(
+                    text = artist,
+                    modifier = Modifier.weight(1f),
+                    fontSize = 15.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                BlueCopyIcon {
+                    clipboard.setText(AnnotatedString(artist))
+                    Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
+                }
+            }
+            if (details.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = details.joinToString("\n"),
+                    modifier = Modifier
+                        .height(220.dp)
+                        .verticalScroll(rememberScrollState()),
+                    color = SaltTheme.colors.subText,
+                    fontSize = 13.sp,
+                    lineHeight = 20.sp
+                )
+            }
+            Spacer(modifier = Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                DialogActionButton(
+                    text = if (savingLyrics) "正在准备…" else "保存歌词文件",
+                    color = if (savingLyrics) SaltTheme.colors.subText else SaltTheme.colors.highlight,
+                    fontWeight = FontWeight.Medium,
+                    onClick = { if (!savingLyrics) onSaveLyrics() }
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                DialogActionButton(
+                    text = "知道了",
+                    color = SaltTheme.colors.highlight,
+                    fontWeight = FontWeight.Medium,
+                    onClick = { close {} }
+                )
+            }
+        }
     }
 }

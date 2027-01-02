@@ -7,6 +7,8 @@ import com.sun.jna.Memory
 import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.WString
+import com.sun.jna.platform.win32.Advapi32Util
+import com.sun.jna.platform.win32.WinReg
 import com.sun.jna.platform.win32.COM.COMInvoker
 import com.sun.jna.ptr.IntByReference
 import com.sun.jna.ptr.PointerByReference
@@ -63,8 +65,9 @@ class SystemMediaControls(
     private var timeline: ComPtr? = null
     private var mediaPlayer: ComPtr? = null
     private var buttonHandler: ButtonHandler? = null
-    private var delegateRuntimeClassName: Pointer? = null
     private var mtaCookie: Pointer? = null
+    /** 上一次提交的播放状态（STATUS_*），重复状态不再重复 put_PlaybackStatus，避免刷屏式 PlaybackInfoChanged */
+    private var lastPlaybackStatus = -1
 
     val available: Boolean get() = initialized
 
@@ -179,6 +182,11 @@ class SystemMediaControls(
         val hrUpdater = ctrl.callInt(VT_GET_DISPLAY_UPDATER, updaterRef)
         checkHr("get_DisplayUpdater", hrUpdater)
         updaterRef.value?.let { updater = ComPtr(it) }
+        // ClearAll 只在初始化时做一次：每首歌都 ClearAll 会让系统/读取方以为媒体被移除再重新加入
+        updater?.let { up ->
+            checkHr("ClearAll(初始化)", up.callInt(VT_UPDATER_CLEAR_ALL))
+            checkHr("put_Type(初始化)", up.callInt(VT_UPDATER_PUT_TYPE, MEDIA_PLAYBACK_TYPE_MUSIC))
+        }
 
         // 时间轴对象（通过 WinRT 激活实例创建）
         val timelineClassH = createHString(api, CLASS_TIMELINE)
@@ -190,31 +198,30 @@ class SystemMediaControls(
             timelineRef.value?.let { timeline = ComPtr(it) }
         }
 
-        // 注册 ButtonPressed 事件（强引用持有委托，避免被 GC 回收）。
-        // 委托的 GetRuntimeClassName 需要一个常驻 HSTRING，避免系统读取时访问已释放内存。
-        val delegateClassName = "Windows.Media.SystemMediaTransportControlsButtonPressedEventHandler"
-        val classHForDelegate = createHString(api, delegateClassName)
-        delegateRuntimeClassName = classHForDelegate
-        val handler = ButtonHandler({ button -> handleButton(button) }, classHForDelegate)
+        // 注册 ButtonPressed 事件：系统媒体面板、音量浮层的上一首 / 下一首 / 播放键
+        // 与键盘媒体键都会通过这个委托回调进来（强引用持有，避免被 GC 回收）
+        val handler = ButtonHandler({ button -> handleButton(button) })
         buttonHandler = handler
         val token = Memory(8)
         val hrEvent = ctrl.callInt(VT_ADD_BUTTON_PRESSED, handler.thisPtr, token)
         checkHr("add_ButtonPressed", hrEvent)
         if (hrEvent < 0) buttonHandler = null
         initialized = ctrl.callInt(VT_PUT_PLAYBACK_STATUS, STATUS_STOPPED) >= 0
+        if (initialized) lastPlaybackStatus = STATUS_STOPPED
         return 0
     }
 
-    /** 更新系统媒体浮层显示的歌曲信息 */
-    fun updateMetadata(title: String, artist: String, album: String) {
+    /**
+     * 更新系统媒体浮层显示的歌曲信息。
+     * 不再每首调用 ClearAll（只在初始化时清一次），所有字段显式覆盖（空专辑名也写），
+     * 有封面文件时和元数据在同一次 Update 里提交，切歌对外只产生一次属性变更。
+     */
+    fun updateMetadata(title: String, artist: String, album: String, coverPath: String? = null) {
         val cleanTitle = cleanMeta(title)
         val cleanArtist = cleanMeta(artist)
         val cleanAlbum = cleanMeta(album)
         post {
             val up = updater ?: return@post
-            // 与 winrt 脚本一致：先 ClearAll → Type=Music，再取 MusicProperties，最后 Update 提交
-            checkHr("ClearAll", up.callInt(VT_UPDATER_CLEAR_ALL))
-            checkHr("put_Type", up.callInt(VT_UPDATER_PUT_TYPE, MEDIA_PLAYBACK_TYPE_MUSIC))
             val musicRef = PointerByReference()
             val hrMusic = up.callInt(VT_UPDATER_GET_MUSIC_PROPERTIES, musicRef)
             checkHr("get_MusicProperties", hrMusic)
@@ -225,25 +232,25 @@ class SystemMediaControls(
                 checkHr("put_AlbumArtist", withHString(cleanArtist) { h -> musicProps.callInt(VT_MUSIC_PUT_ALBUM_ARTIST, h) })
                 checkHr("put_Artist", withHString(cleanArtist) { h -> musicProps.callInt(VT_MUSIC_PUT_ARTIST, h) })
                 // AlbumTitle 在 IMusicDisplayProperties2 上（基接口只有 Title/AlbumArtist/Artist）
-                if (cleanAlbum.isNotEmpty()) {
-                    val props2Ref = PointerByReference()
-                    val hrQi = musicProps.callInt(VT_QUERY_INTERFACE, guidPtr(IID_IMUSIC_DISPLAY_PROPERTIES2), props2Ref)
-                    checkHr("QI(IMusicDisplayProperties2)", hrQi)
-                    props2Ref.value?.let { p2 ->
-                        val musicProps2 = ComPtr(p2)
-                        try {
-                            checkHr("put_AlbumTitle", withHString(cleanAlbum) { h -> musicProps2.callInt(VT_MUSIC2_PUT_ALBUM_TITLE, h) })
-                        } finally {
-                            musicProps2.release()
-                        }
+                val props2Ref = PointerByReference()
+                val hrQi = musicProps.callInt(VT_QUERY_INTERFACE, guidPtr(IID_IMUSIC_DISPLAY_PROPERTIES2), props2Ref)
+                checkHr("QI(IMusicDisplayProperties2)", hrQi)
+                props2Ref.value?.let { p2 ->
+                    val musicProps2 = ComPtr(p2)
+                    try {
+                        checkHr("put_AlbumTitle", withHString(cleanAlbum) { h -> musicProps2.callInt(VT_MUSIC2_PUT_ALBUM_TITLE, h) })
+                    } finally {
+                        musicProps2.release()
                     }
                 }
             } finally {
                 musicProps.release()
             }
+            val thumbOk = setThumbnail(up, coverPath)
             smtcLog("Update 前: $cleanTitle / $cleanArtist / $cleanAlbum")
             checkHr("DisplayUpdater.Update", up.callInt(VT_UPDATER_UPDATE))
             smtcLog("元数据已提交: $cleanTitle / $cleanArtist / $cleanAlbum")
+            if (thumbOk && !coverPath.isNullOrBlank()) smtcLog("封面已提交: ${File(coverPath).name}")
         }
     }
 
@@ -252,12 +259,157 @@ class SystemMediaControls(
         return value.map { if (it.isISOControl()) ' ' else it }.take(512).joinToString("")
     }
 
-    /** 更新播放状态：true 播放中，false 已暂停 */
+    /** 更新播放状态：true 播放中，false 已暂停（状态没变时不重复提交） */
     fun updatePlayback(playing: Boolean) = post {
+        val status = if (playing) STATUS_PLAYING else STATUS_PAUSED
+        if (status == lastPlaybackStatus) return@post
         val ctrl = controls ?: return@post
-        val hr = ctrl.callInt(VT_PUT_PLAYBACK_STATUS, if (playing) STATUS_PLAYING else STATUS_PAUSED)
-        if (hr < 0) smtcLog("put_PlaybackStatus($playing) 失败 hr=0x${hr.toString(16)}")
-        else if (!playbackLogged) { playbackLogged = true; smtcLog("put_PlaybackStatus($playing) 成功") }
+        val hr = ctrl.callInt(VT_PUT_PLAYBACK_STATUS, status)
+        if (hr < 0) {
+            smtcLog("put_PlaybackStatus($playing) 失败 hr=0x${hr.toString(16)}")
+        } else {
+            lastPlaybackStatus = status
+            if (!playbackLogged) { playbackLogged = true; smtcLog("put_PlaybackStatus($playing) 成功") }
+        }
+    }
+
+    /** 更新系统媒体浮层显示的封面（异步解析完成后的二次提交；封面与元数据同时就绪时走 updateMetadata 一次提交） */
+    fun updateThumbnail(coverPath: String?) = post {
+        val up = updater ?: return@post
+        val ok = setThumbnail(up, coverPath)
+        checkHr("DisplayUpdater.Update(Thumbnail)", up.callInt(VT_UPDATER_UPDATE))
+        if (ok && !coverPath.isNullOrBlank()) smtcLog("封面已提交: ${File(coverPath).name}")
+    }
+
+    /** 设置（或清空）DisplayUpdater 的缩略图属性，只改属性不调用 Update；返回 put_Thumbnail 是否成功 */
+    private fun setThumbnail(up: ComPtr, coverPath: String?): Boolean {
+        if (coverPath.isNullOrBlank()) {
+            val hr = up.callInt(VT_UPDATER_PUT_THUMBNAIL, null)
+            checkHr("put_Thumbnail(null)", hr)
+            return hr >= 0
+        }
+        val ref = createThumbnailReference(coverPath)
+        if (ref == null) {
+            smtcLog("封面引用创建失败: $coverPath")
+            val hr = up.callInt(VT_UPDATER_PUT_THUMBNAIL, null)
+            return hr >= 0
+        }
+        return try {
+            val hr = up.callInt(VT_UPDATER_PUT_THUMBNAIL, ref.pointer)
+            checkHr("put_Thumbnail", hr)
+            hr >= 0
+        } finally {
+            ref.release()
+        }
+    }
+
+    /**
+     * 本地图片文件 → IRandomAccessStreamReference（调用方负责 Release）。
+     * 必须走 StorageFile.GetFileFromPathAsync + RandomAccessStreamReference.CreateFromFile：
+     * 直接用 file: URI 调 CreateFromUri 虽然返回成功，但系统真正读取时会以 E_NOTIMPL 失败，
+     * 媒体浮层和第三方歌词软件都拿不到封面。异步等待在 SMTC 工作线程上进行。
+     */
+    private fun createThumbnailReference(coverPath: String): ComPtr? {
+        val file = File(coverPath)
+        if (!file.isFile) return null
+
+        // 1. StorageFile.GetFileFromPathAsync(path) → IAsyncOperation<StorageFile>
+        val statics = activationFactory(CLASS_STORAGE_FILE, IID_STORAGE_FILE_STATICS) ?: run {
+            smtcLog("封面: 获取 StorageFile 工厂失败")
+            return null
+        }
+        val opRef = PointerByReference()
+        val hrOp = try {
+            withHString(file.absolutePath) { h ->
+                statics.callInt(VT_STORAGE_FILE_GET_FILE_FROM_PATH_ASYNC, h, opRef)
+            }
+        } finally {
+            statics.release()
+        }
+        checkHr("StorageFile.GetFileFromPathAsync", hrOp)
+        val op = opRef.value ?: return null
+        val storageFile = try {
+            awaitStorageFileResult(op)
+        } finally {
+            ComPtr(op).release()
+        }
+        if (storageFile == null) {
+            smtcLog("封面: StorageFile 获取失败: ${file.name}")
+            return null
+        }
+
+        // 2. RandomAccessStreamReference.CreateFromFile(storageFile)
+        val rasrFactory = activationFactory(CLASS_RASR, IID_RASR_STATICS)
+        if (rasrFactory == null) {
+            smtcLog("封面: 获取 RandomAccessStreamReference 工厂失败")
+            ComPtr(storageFile).release()
+            return null
+        }
+        val streamRef = PointerByReference()
+        val hrRef = try {
+            rasrFactory.callInt(VT_RASR_CREATE_FROM_FILE, storageFile, streamRef)
+        } finally {
+            rasrFactory.release()
+            ComPtr(storageFile).release()
+        }
+        checkHr("RandomAccessStreamReference.CreateFromFile", hrRef)
+        return streamRef.value?.let { ComPtr(it) }
+    }
+
+    /**
+     * 等 IAsyncOperation<StorageFile> 完成并取结果。
+     * WinRT 泛型接口的虚表在 IInspectable 的 6 个槽之后只排自身方法：
+     * SetCompleted=6、Completed=7、GetResults=8；状态要 QI 到 IAsyncInfo 再读（Status=7）。
+     */
+    private fun awaitStorageFileResult(op: Pointer): Pointer? {
+        val infoRef = PointerByReference()
+        val qiHr = ComPtr(op).callInt(VT_QUERY_INTERFACE, guidPtr(IID_ASYNC_INFO), infoRef)
+        if (qiHr < 0 || infoRef.value == null) {
+            smtcLog("封面: QI IAsyncInfo 失败 hr=0x${qiHr.toString(16)}")
+            return null
+        }
+        val info = ComPtr(infoRef.value!!)
+        try {
+            val deadline = System.currentTimeMillis() + 2000L
+            var status = 0
+            while (System.currentTimeMillis() < deadline) {
+                val statusMem = Memory(4)
+                val hr = info.callInt(VT_ASYNC_INFO_GET_STATUS, statusMem)
+                if (hr < 0) {
+                    smtcLog("封面: IAsyncInfo.get_Status 失败 hr=0x${hr.toString(16)}")
+                    return null
+                }
+                status = statusMem.getInt(0)
+                if (status != 0) break // 0 = Started
+                Thread.sleep(5)
+            }
+            if (status != 1) { // 1 = Completed；Canceled / Error / 超时都算失败
+                smtcLog("封面: 等待 StorageFile 失败 status=$status")
+                return null
+            }
+            val result = PointerByReference()
+            val hr = ComPtr(op).callInt(VT_ASYNC_OPERATION_GET_RESULTS, result)
+            if (hr < 0 || result.value == null) {
+                smtcLog("封面: GetResults 失败 hr=0x${hr.toString(16)}")
+                return null
+            }
+            return result.value
+        } finally {
+            info.release()
+        }
+    }
+
+    private fun activationFactory(className: String, iid: String): ComPtr? {
+        val api = winRtApi ?: return null
+        val classH = createHString(api, className) ?: return null
+        val factoryRef = PointerByReference()
+        val hr = try {
+            api.RoGetActivationFactory(classH, guidPtr(iid), factoryRef)
+        } finally {
+            api.WindowsDeleteString(classH)
+        }
+        checkHr("RoGetActivationFactory($className)", hr)
+        return factoryRef.value?.let { ComPtr(it) }
     }
 
     fun setStopped() = post {
@@ -293,20 +445,20 @@ class SystemMediaControls(
         runCatching { controls2?.release() }
         runCatching { controls?.release() }
         runCatching { mediaPlayer?.release() }
-        winRtApi?.let { api -> delegateRuntimeClassName?.let { runCatching { api.WindowsDeleteString(it) } } }
         updater = null
         timeline = null
         controls2 = null
         controls = null
         mediaPlayer = null
         buttonHandler = null
-        delegateRuntimeClassName = null
+        lastPlaybackStatus = -1
         comApi?.CoDecrementMTAUsage(mtaCookie)
         mtaCookie = null
         initialized = false
     }
 
     private fun handleButton(button: Int) {
+        smtcLog("收到系统媒体按钮: $button")
         // WinRT 事件来自系统线程，统一切回 Swing 线程操作播放器
         javax.swing.SwingUtilities.invokeLater {
             when (button) {
@@ -354,12 +506,15 @@ class SystemMediaControls(
 
     /**
      * WinRT 委托 ITypedEventHandler 的手写 COM 对象。
-     * 虚表必须包含完整 IInspectable（QI/AddRef/Release/GetIids/GetRuntimeClassName/GetTrustLevel），
-     * 第 7 个槽位才是 Invoke；缺 IInspectable 槽位时系统按 IInspectable 布局调用会读到野指针。
+     *
+     * WinRT 委托接口（含 ITypedEventHandler<TSender, TResult>）继承的是 IUnknown 而不是
+     * IInspectable：虚表只有 QueryInterface / AddRef / Release / Invoke 四个槽位，没有
+     * GetIids 等槽位。之前按 IInspectable 排了 7 个槽，系统派发按钮事件时按 IUnknown
+     * 布局调用到错误槽位，触发原生访问冲突让整个进程退出。
+     * 现在按真实布局实现 4 槽虚表，并只接受 IUnknown / 事件处理器 IID / IAgileObject。
      */
     private class ButtonHandler(
-        private val onButton: (Int) -> Unit,
-        runtimeClassNameH: Pointer?
+        private val onButton: (Int) -> Unit
     ) {
         private interface QueryInterfaceCallback : StdCallLibrary.StdCallCallback {
             fun callback(thisPtr: Pointer, riid: Pointer, ppv: Pointer): Int
@@ -373,63 +528,34 @@ class SystemMediaControls(
             fun callback(thisPtr: Pointer): Int
         }
 
-        private interface GetIidsCallback : StdCallLibrary.StdCallCallback {
-            fun callback(thisPtr: Pointer, iidCount: Pointer, iids: Pointer): Int
-        }
-
-        private interface GetRuntimeClassNameCallback : StdCallLibrary.StdCallCallback {
-            fun callback(thisPtr: Pointer, value: Pointer): Int
-        }
-
-        private interface GetTrustLevelCallback : StdCallLibrary.StdCallCallback {
-            fun callback(thisPtr: Pointer, trustLevel: Pointer): Int
-        }
-
         private interface InvokeCallback : StdCallLibrary.StdCallCallback {
-            fun callback(thisPtr: Pointer, sender: Pointer, args: Pointer): Int
+            fun callback(thisPtr: Pointer, sender: Pointer?, args: Pointer?): Int
         }
 
         private val queryInterface = object : QueryInterfaceCallback {
             override fun callback(thisPtr: Pointer, riid: Pointer, ppv: Pointer): Int {
-                // 只承认已知接口；对任意 IID 都返回 S_OK 会让系统在调用 IMarshal 等
-                // 我们没有实现的方法时读到错误函数指针，封送失败并返回 CO_E_NOT_SUPPORTED。
                 val iid = formatGuid(riid)
                 return if (iid in ACCEPTED_IIDS) {
+                    referenceCount.incrementAndGet()
                     ppv.setPointer(0, thisPtr)
                     S_OK
                 } else {
-                    if (logUnknownIid.compareAndSet(false, true)) smtcLog("委托 QI 未识别 IID: $iid")
                     -2147467262 // E_NOINTERFACE
                 }
             }
         }
         private val addRef = object : AddRefCallback {
-            override fun callback(thisPtr: Pointer): Int = 1
+            override fun callback(thisPtr: Pointer): Int = referenceCount.incrementAndGet()
         }
         private val release = object : ReleaseCallback {
-            override fun callback(thisPtr: Pointer): Int = 1
-        }
-        private val getIids = object : GetIidsCallback {
-            override fun callback(thisPtr: Pointer, iidCount: Pointer, iids: Pointer): Int {
-                iidCount.setInt(0, 0)
-                return S_OK
-            }
-        }
-        private val getRuntimeClassName = object : GetRuntimeClassNameCallback {
-            override fun callback(thisPtr: Pointer, value: Pointer): Int {
-                if (runtimeClassNameH == null) return -2147467263 // E_POINTER/E_FAIL 兜底
-                value.setPointer(0, runtimeClassNameH)
-                return S_OK
-            }
-        }
-        private val getTrustLevel = object : GetTrustLevelCallback {
-            override fun callback(thisPtr: Pointer, trustLevel: Pointer): Int {
-                trustLevel.setInt(0, 0) // BaseTrust
-                return S_OK
+            override fun callback(thisPtr: Pointer): Int {
+                // 对象长期由 buttonHandler 持有，引用计数只维护数值、不释放内存
+                val count = referenceCount.decrementAndGet()
+                return count.coerceAtLeast(1)
             }
         }
         private val invoke = object : InvokeCallback {
-            override fun callback(thisPtr: Pointer, sender: Pointer, args: Pointer): Int {
+            override fun callback(thisPtr: Pointer, sender: Pointer?, args: Pointer?): Int {
                 try {
                     if (args != null) {
                         val argsCom = ComPtr(args)
@@ -437,18 +563,19 @@ class SystemMediaControls(
                         val hr = argsCom.callInt(VT_ARGS_GET_BUTTON, buttonRef)
                         if (hr >= 0) onButton(buttonRef.value)
                     }
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
                     // 事件回调里不能抛异常到原生线程
+                    smtcLog("按钮事件异常: ${t.javaClass.simpleName}: ${t.message}")
                 }
                 return S_OK
             }
         }
 
-        private val vtable = Memory(7L * Native.POINTER_SIZE)
+        private val vtable = Memory(4L * Native.POINTER_SIZE)
         val thisPtr = Memory(Native.POINTER_SIZE.toLong())
 
         companion object {
-            private val logUnknownIid = java.util.concurrent.atomic.AtomicBoolean(false)
+            private val referenceCount = java.util.concurrent.atomic.AtomicInteger(1)
 
             /** 16 字节内存布局的 GUID 转标准字符串 */
             private fun formatGuid(p: Pointer): String {
@@ -465,19 +592,16 @@ class SystemMediaControls(
                 )
             }
 
-            // IUnknown / IInspectable / IAgileObject
+            // IUnknown / IAgileObject
             private const val IID_IUNKNOWN = "00000000-0000-0000-C000-000000000046"
-            private const val IID_IINSPECTABLE = "AF86E2E0-B12D-4C6F-9C73-234CB2AFB6E6"
             private const val IID_IAGILEOBJECT = "94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90"
-            // ITypedEventHandler<SMTC, ButtonPressedEventArgs> 的 pinterface 实例化 IID
-            // （实测系统 QI 请求值；SHA-1 计算值作兜底）
+            // ITypedEventHandler<SystemMediaTransportControls, SystemMediaTransportControlsButtonPressedEventArgs>
+            // 系统 add_ButtonPressed(QI) 时实际请求的 pinterface 实例化 IID
+            private const val IID_BUTTON_PRESSED_HANDLER = "0557E996-7B23-5BAE-AA81-EA0D671143A4"
             private val ACCEPTED_IIDS = setOf(
                 IID_IUNKNOWN,
-                IID_IINSPECTABLE,
                 IID_IAGILEOBJECT,
-                "0557E996-7B23-5BAE-AA81-EA0D671143A4",
-                "447EC1BA-460D-5B48-848C-391DD6A1A817",
-                "04F45CFC-4062-5D62-B5B8-CFC5F55EC599"
+                IID_BUTTON_PRESSED_HANDLER
             )
         }
 
@@ -485,10 +609,7 @@ class SystemMediaControls(
             vtable.setPointer(0L, CallbackReference.getFunctionPointer(queryInterface))
             vtable.setPointer(Native.POINTER_SIZE.toLong(), CallbackReference.getFunctionPointer(addRef))
             vtable.setPointer(2L * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(release))
-            vtable.setPointer(3L * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(getIids))
-            vtable.setPointer(4L * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(getRuntimeClassName))
-            vtable.setPointer(5L * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(getTrustLevel))
-            vtable.setPointer(6L * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(invoke))
+            vtable.setPointer(3L * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(invoke))
             thisPtr.setPointer(0L, vtable)
         }
     }
@@ -521,9 +642,23 @@ class SystemMediaControls(
 
         // ISystemMediaTransportControlsDisplayUpdater
         const val VT_UPDATER_PUT_TYPE = 7
+        const val VT_UPDATER_PUT_THUMBNAIL = 11
         const val VT_UPDATER_GET_MUSIC_PROPERTIES = 12
         const val VT_UPDATER_CLEAR_ALL = 16
         const val VT_UPDATER_UPDATE = 17
+
+        // 封面缩略图：StorageFile + RandomAccessStreamReference.CreateFromFile
+        const val CLASS_STORAGE_FILE = "Windows.Storage.StorageFile"
+        const val IID_STORAGE_FILE_STATICS = "5984c710-daf2-43c8-8bb4-a4d3eacfd03f"
+        const val VT_STORAGE_FILE_GET_FILE_FROM_PATH_ASYNC = 6
+        const val CLASS_RASR = "Windows.Storage.Streams.RandomAccessStreamReference"
+        const val IID_RASR_STATICS = "857309dc-3fbf-4e7d-986f-ef3b1a07a964"
+        const val VT_RASR_CREATE_FROM_FILE = 6
+
+        // IAsyncInfo / IAsyncOperation<StorageFile>
+        const val IID_ASYNC_INFO = "00000036-0000-0000-C000-000000000046"
+        const val VT_ASYNC_INFO_GET_STATUS = 7
+        const val VT_ASYNC_OPERATION_GET_RESULTS = 8
 
         // IMusicDisplayProperties（基接口只有 Title/AlbumArtist/Artist）
         const val VT_MUSIC_PUT_TITLE = 7
@@ -558,16 +693,47 @@ class SystemMediaControls(
     }
 }
 
-/** Windows 应用身份：显式 AUMID 必须在创建任何窗口之前设置，否则 SMTC 浮层显示“未知应用” */
+/**
+ * Windows 应用身份：显式 AUMID 必须在创建任何窗口之前设置，否则 SMTC 浮层显示“未知应用”。
+ * AUMID 直接使用产品名 Mizu（Butterfly Lyrics 等读取 SMTC 的软件会直接展示这个字符串），
+ * 同时在 HKCU\Software\Classes\AppUserModelId\Mizu 注册显示名与图标，
+ * 让系统媒体浮层等位置也能解析成“Mizu”加图标，而不是“未知应用”。
+ */
 object WindowsAppIdentity {
-    const val AUMID = "RainWhisper.Mizu.Player"
+    const val AUMID = "Mizu"
+    private const val APP_ID_KEY = "Software\\Classes\\AppUserModelId\\$AUMID"
 
     fun apply() {
         if (!System.getProperty("os.name", "").startsWith("Windows", ignoreCase = true)) return
+        runCatching { registerAppId() }.onFailure { smtcLog("注册 AppUserModelId 失败: ${it.message}") }
         val hr = shellApi?.let {
             runCatching { it.SetCurrentProcessExplicitAppUserModelID(WString(AUMID)) }.getOrDefault(-1)
         } ?: -1
         smtcLog("SetCurrentProcessExplicitAppUserModelID($AUMID) hr=0x${hr.toString(16)}")
+    }
+
+    /** 写入当前用户的 AppUserModelId 注册表项：DisplayName 与 IconUri */
+    private fun registerAppId() {
+        Advapi32Util.registryCreateKey(WinReg.HKEY_CURRENT_USER, APP_ID_KEY)
+        Advapi32Util.registrySetStringValue(WinReg.HKEY_CURRENT_USER, APP_ID_KEY, "DisplayName", "Mizu")
+        extractIcon()?.let { icon ->
+            Advapi32Util.registrySetStringValue(WinReg.HKEY_CURRENT_USER, APP_ID_KEY, "IconUri", icon.absolutePath)
+        }
+    }
+
+    /** 内置 mizu.ico 释放到数据目录供 IconUri 引用（发布目录里没有单独可引用的图标文件） */
+    private fun extractIcon(): File? {
+        val target = File(AppPaths.dataDir, "mizu.ico")
+        val bytes = runCatching {
+            WindowsAppIdentity::class.java.classLoader?.getResourceAsStream("mizu.ico")?.use { it.readBytes() }
+        }.getOrNull()
+        if (bytes != null && (target.length() != bytes.size.toLong())) {
+            runCatching {
+                AppPaths.dataDir.mkdirs()
+                target.writeBytes(bytes)
+            }
+        }
+        return target.takeIf { it.isFile && it.length() > 0L }
     }
 
     private interface ShellApi : StdCallLibrary {
@@ -586,7 +752,7 @@ internal fun smtcLog(message: String) {
     synchronized(SmtcLogLock) {
         runCatching {
             val file = File(AppPaths.dataDir, "smtc.log")
-            if (file.length() > 32 * 1024) file.writeText("")
+            if (file.length() > 256 * 1024) file.writeText("")
             val time = SimpleDateFormat("MM-dd HH:mm:ss").format(Date())
             file.appendText("$time $message\n")
         }

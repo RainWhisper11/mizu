@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.gestures.ScrollableDefaults
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -182,6 +183,8 @@ fun AppBottomSheetList(
     )
     // 面板实际高度：滑出时位移一整块面板的高度
     var panelHeight by remember { mutableIntStateOf(0) }
+    // 与媒体列表一致的原生惯性滚动：滚动状态固定在菜单外层，不随项数/按压重组重建
+    val scrollState = rememberScrollState()
     val configuration = LocalConfiguration.current
     // 自适应高度的菜单在横屏等较矮屏幕上同样不能占满整屏
     val wrapMaxHeight = minOf(
@@ -242,7 +245,10 @@ fun AppBottomSheetList(
                 Column(
                     modifier = Modifier
                         .then(if (wrapContent) Modifier else Modifier.weight(1f))
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(
+                            state = scrollState,
+                            flingBehavior = ScrollableDefaults.flingBehavior()
+                        )
                         .padding(top = 12.dp),
                     content = content
                 )

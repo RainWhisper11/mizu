@@ -305,6 +305,9 @@ fun SearchField(
 fun LibraryPage(
     library: LibraryStore,
     currentKey: String?,
+    continuousAdd: Boolean,
+    onToggleContinuousAdd: () -> Unit,
+    onContinuousAdd: (Song) -> Unit,
     onPlay: (Song, List<Song>) -> Unit,
     onPlayNext: (Song) -> Unit,
     onShowActions: (Song, List<Song>) -> Unit,
@@ -385,6 +388,13 @@ fun LibraryPage(
                     tint = SaltTheme.colors.subText
                 )
                 GlyphButton(
+                    glyph = Glyph.PlaylistAdd,
+                    onClick = onToggleContinuousAdd,
+                    enabled = songs.isNotEmpty(),
+                    tint = if (continuousAdd) SaltTheme.colors.highlight else SaltTheme.colors.subText,
+                    selected = continuousAdd
+                )
+                GlyphButton(
                     glyph = Glyph.Checklist,
                     onClick = {
                         selectionMode = true
@@ -434,12 +444,15 @@ fun LibraryPage(
                                     } else {
                                         selectedKeys + song.key
                                     }
+                                } else if (continuousAdd) {
+                                    onContinuousAdd(song)
                                 } else {
                                     onPlay(song, songs)
                                 }
                             },
                             onPlayNext = { onPlayNext(song) },
-                            onMore = { onShowActions(song, songs) }
+                            onMore = { onShowActions(song, songs) },
+                            onAltClick = { onContinuousAdd(song) }
                         )
                     }
                 }
@@ -467,7 +480,7 @@ fun LibraryPage(
                                 onMatchOnline(targets)
                             }
                         },
-                        matchOnlineEnabled = selectedSongs.any { it.onlineId == null },
+                        matchOnlineEnabled = selectedSongs.isNotEmpty(),
                         onPlaySelected = {
                             val queued = selectedSongs
                             if (queued.isNotEmpty()) {
@@ -555,6 +568,9 @@ fun LibraryPage(
 fun PlaylistsPage(
     playlists: List<Playlist>,
     currentKey: String? = null,
+    continuousAdd: Boolean = false,
+    onContinuousAdd: (Song) -> Unit = {},
+    onMovePlaylist: (Int, Int) -> Unit = { _, _ -> },
     onOpen: (Playlist) -> Unit,
     onCreate: () -> Unit,
     onRename: (Playlist) -> Unit,
@@ -565,6 +581,8 @@ fun PlaylistsPage(
 ) {
     val scope = rememberCoroutineScope()
     var actionPlaylist by remember { mutableStateOf<Playlist?>(null) }
+    // 长按歌单进入编辑状态：右侧换成移除键，编辑状态下可拖动排序（逻辑同播放队列页）
+    var editMode by remember { mutableStateOf(false) }
     var neteaseTab by remember { mutableStateOf(false) }
     var openedSheet by remember { mutableStateOf<DesktopNeteaseSheet?>(null) }
     var sheetSongs by remember { mutableStateOf<List<Song>?>(null) }
@@ -572,6 +590,38 @@ fun PlaylistsPage(
     var sheetError by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
     val neteaseListState = rememberLazyListState()
+    var dragIndex by remember { mutableIntStateOf(-1) }
+    var dragOffset by remember { mutableFloatStateOf(0f) }
+    var dragPointerY by remember { mutableFloatStateOf(0f) }
+    val density = LocalDensity.current
+    val rowHeightPx = with(density) { 71.dp.toPx() }
+    val hotZonePx = with(density) { 72.dp.toPx() }
+    val maxAutoScrollSpeed = with(density) { 680.dp.toPx() }
+    // 拖到列表上下边缘时自动滚动；上下对称、限速，按实际滚动量补偿拖动位移
+    LaunchedEffect(dragIndex) {
+        if (dragIndex < 0) return@LaunchedEffect
+        autoScrollForDrag(
+            listState = listState,
+            pointerYProvider = { dragPointerY },
+            hotZonePx = hotZonePx,
+            maxSpeedPxPerSec = maxAutoScrollSpeed
+        ) { actual -> dragOffset += actual }
+    }
+    val clampedDragOffset by remember {
+        derivedStateOf {
+            if (dragIndex < 0) {
+                0f
+            } else {
+                clampDragTranslation(listState, dragIndex, rowHeightPx, dragOffset)
+            }
+        }
+    }
+    LaunchedEffect(editMode) {
+        if (!editMode) {
+            dragIndex = -1
+            dragOffset = 0f
+        }
+    }
 
     LaunchedEffect(neteaseTab, NeteaseAccount.loggedIn) {
         if (!NeteaseAccount.loggedIn) {
@@ -603,11 +653,13 @@ fun PlaylistsPage(
             loading = sheetLoading,
             error = sheetError,
             currentKey = currentKey,
+            continuousAdd = continuousAdd,
             onBack = { openedSheet = null },
             onRetry = { openNeteaseSheet(opened) },
             onPlay = onPlay,
             onPlayNext = onPlayNext,
-            onShowActions = onShowActions
+            onShowActions = onShowActions,
+            onContinuousAdd = onContinuousAdd
         )
         return
     }
@@ -624,6 +676,13 @@ fun PlaylistsPage(
                     },
                     enabled = !DesktopNeteasePlaylists.loading,
                     tint = SaltTheme.colors.subText
+                )
+            } else if (editMode) {
+                ToolbarButton(
+                    glyph = Glyph.Check,
+                    text = "完成",
+                    onClick = { editMode = false },
+                    tint = SaltTheme.colors.highlight
                 )
             } else {
                 ToolbarButton(
@@ -738,20 +797,102 @@ fun PlaylistsPage(
                     }
                 }
             } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize().smoothScroll(listState),
-                    contentPadding = PaddingValues(bottom = 16.dp)
-                ) {
-                    itemsIndexed(
-                        items = playlists,
-                        key = { _, playlist -> playlist.id }
-                    ) { _, playlist ->
-                        PlaylistRow(
-                            playlist = playlist,
-                            onClick = { onOpen(playlist) },
-                            onMore = { actionPlaylist = playlist }
-                        )
+                Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .smoothScroll(listState)
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    dragPointerY = down.position.y
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        dragPointerY = change.position.y
+                                        if (!change.pressed) break
+                                    }
+                                }
+                            },
+                        contentPadding = PaddingValues(bottom = 16.dp)
+                    ) {
+                        itemsIndexed(
+                            items = playlists,
+                            key = { _, playlist -> playlist.id }
+                        ) { index, playlist ->
+                            // 拖动过程中：经过的其它行实时让位（带过渡动画），逻辑同播放队列页
+                            val targetIndex = if (dragIndex >= 0) {
+                                (dragIndex + (clampedDragOffset / rowHeightPx).roundToInt())
+                                    .coerceIn(0, playlists.lastIndex)
+                            } else {
+                                -1
+                            }
+                            val shiftTarget = when {
+                                dragIndex < 0 || index == dragIndex -> 0f
+                                dragIndex < targetIndex && index in (dragIndex + 1)..targetIndex -> -rowHeightPx
+                                targetIndex < dragIndex && index in targetIndex until dragIndex -> rowHeightPx
+                                else -> 0f
+                            }
+                            val shift by animateFloatAsState(
+                                targetValue = shiftTarget,
+                                animationSpec = tween(160),
+                                label = "desktopPlaylistShift$index"
+                            )
+                            PlaylistRow(
+                                playlist = playlist,
+                                editing = editMode,
+                                modifier = Modifier
+                                    .zIndex(if (dragIndex == index) 1f else 0f)
+                                    .graphicsLayer {
+                                        if (dragIndex == index) alpha = 0f else translationY = shift
+                                    },
+                                onDragStart = {
+                                    if (!editMode) {
+                                        editMode = true
+                                    } else {
+                                        dragIndex = index
+                                        dragOffset = 0f
+                                    }
+                                },
+                                onDrag = { dragOffset += it },
+                                onDragEnd = {
+                                    if (dragIndex >= 0) {
+                                        val target = (dragIndex + (clampedDragOffset / rowHeightPx).roundToInt())
+                                            .coerceIn(0, playlists.lastIndex)
+                                        onMovePlaylist(dragIndex, target)
+                                    }
+                                    dragIndex = -1
+                                    dragOffset = 0f
+                                },
+                                onClick = { if (!editMode) onOpen(playlist) },
+                                onRemove = { if (editMode) onDelete(playlist) },
+                                onMore = { actionPlaylist = playlist }
+                            )
+                        }
+                    }
+                    // 浮动拖动行：独立于 LazyColumn 渲染，列表滚多远都不会被回收
+                    val dragPlaylist = playlists.getOrNull(dragIndex)
+                    val dragItemOffset = if (dragIndex >= 0) {
+                        lazyItemViewportOffset(listState, dragIndex, rowHeightPx)
+                    } else {
+                        null
+                    }
+                    if (dragPlaylist != null && dragItemOffset != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .offset { IntOffset(0, (dragItemOffset + clampedDragOffset).roundToInt()) }
+                                .fillMaxWidth()
+                        ) {
+                            PlaylistRow(
+                                playlist = dragPlaylist,
+                                editing = editMode,
+                                visualOnly = true,
+                                onClick = {},
+                                onMore = {}
+                            )
+                        }
                     }
                 }
             }
@@ -780,7 +921,14 @@ fun PlaylistsPage(
 @Composable
 private fun PlaylistRow(
     playlist: Playlist,
+    editing: Boolean = false,
+    modifier: Modifier = Modifier,
+    visualOnly: Boolean = false,
+    onDragStart: () -> Unit = {},
+    onDrag: (Float) -> Unit = {},
+    onDragEnd: () -> Unit = {},
     onClick: () -> Unit,
+    onRemove: () -> Unit = {},
     onMore: () -> Unit
 ) {
     val art = playlist.songs.lastOrNull()?.let { rememberAlbumArt(it) }
@@ -795,15 +943,33 @@ private fun PlaylistRow(
         label = "playlistRowHover"
     )
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 6.dp)
             .height(71.dp)
-            .hoverable(interactionSource = interaction)
-            .clickable(
-                interactionSource = interaction,
-                indication = null,
-                onClick = onClick
+            .then(
+                if (visualOnly) {
+                    Modifier
+                } else {
+                    Modifier
+                        .hoverable(interactionSource = interaction)
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            onClick = onClick
+                        )
+                        .pointerInput(playlist.id) {
+                            detectShortLongPressDrag(
+                                onDragStart = { onDragStart() },
+                                onDrag = { change, amount ->
+                                    change.consume()
+                                    onDrag(amount.y)
+                                },
+                                onDragEnd = { onDragEnd() },
+                                onDragCancel = { onDragEnd() }
+                            )
+                        }
+                }
             )
     ) {
         Box(
@@ -847,13 +1013,39 @@ private fun PlaylistRow(
                 )
             }
             Spacer(modifier = Modifier.width(8.dp))
-            GlyphButton(
-                glyph = Glyph.More,
-                onClick = onMore,
-                size = 28.dp,
-                iconSize = 20.dp,
-                tint = SaltTheme.colors.subText
-            )
+            if (editing) {
+                // 编辑状态的移除键：红底白横杠，与安卓端一致
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFE5484D))
+                        .then(
+                            if (visualOnly) Modifier else Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onRemove
+                            )
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(9.dp)
+                            .height(2.dp)
+                            .clip(RoundedCornerShape(1.dp))
+                            .background(Color.White)
+                    )
+                }
+            } else {
+                GlyphButton(
+                    glyph = Glyph.More,
+                    onClick = onMore,
+                    size = 28.dp,
+                    iconSize = 20.dp,
+                    tint = SaltTheme.colors.subText
+                )
+            }
         }
     }
 }
@@ -957,11 +1149,13 @@ private fun NeteasePlaylistDetailPage(
     loading: Boolean,
     error: String?,
     currentKey: String?,
+    continuousAdd: Boolean,
     onBack: () -> Unit,
     onRetry: () -> Unit,
     onPlay: (Song, List<Song>) -> Unit,
     onPlayNext: (Song) -> Unit,
-    onShowActions: (Song, List<Song>) -> Unit
+    onShowActions: (Song, List<Song>) -> Unit,
+    onContinuousAdd: (Song) -> Unit
 ) {
     val listState = rememberLazyListState()
     var sort by remember(sheet.id) { mutableStateOf<LibraryStore.Sort?>(null) }
@@ -1024,9 +1218,12 @@ private fun NeteasePlaylistDetailPage(
                     SongRow(
                         song = song,
                         selected = song.key == currentKey,
-                        onClick = { onPlay(song, displaySongs) },
+                        onClick = {
+                            if (continuousAdd) onContinuousAdd(song) else onPlay(song, displaySongs)
+                        },
                         onPlayNext = { onPlayNext(song) },
-                        onMore = { onShowActions(song, displaySongs) }
+                        onMore = { onShowActions(song, displaySongs) },
+                        onAltClick = { onContinuousAdd(song) }
                     )
                 }
             }
@@ -1052,6 +1249,9 @@ private fun NeteasePlaylistDetailPage(
 fun PlaylistDetailPage(
     playlist: Playlist,
     currentKey: String?,
+    continuousAdd: Boolean,
+    onToggleContinuousAdd: () -> Unit,
+    onContinuousAdd: (Song) -> Unit,
     onBack: () -> Unit,
     onPlayAll: () -> Unit,
     onPlayShuffle: () -> Unit,
@@ -1114,6 +1314,13 @@ fun PlaylistDetailPage(
                     glyph = Glyph.Sort,
                     onClick = { sortOpen = true },
                     tint = SaltTheme.colors.subText
+                )
+                GlyphButton(
+                    glyph = Glyph.PlaylistAdd,
+                    onClick = onToggleContinuousAdd,
+                    enabled = songs.isNotEmpty(),
+                    tint = if (continuousAdd) SaltTheme.colors.highlight else SaltTheme.colors.subText,
+                    selected = continuousAdd
                 )
                 GlyphButton(
                     glyph = Glyph.Checklist,
@@ -1181,12 +1388,15 @@ fun PlaylistDetailPage(
                                     } else {
                                         selectedKeys + song.key
                                     }
+                                } else if (continuousAdd) {
+                                    onContinuousAdd(song)
                                 } else {
                                     onPlay(song, sortedSongs)
                                 }
                             },
                             onPlayNext = { onPlayNext(song) },
-                            onMore = { onShowActions(song, sortedSongs) }
+                            onMore = { onShowActions(song, sortedSongs) },
+                            onAltClick = { onContinuousAdd(song) }
                         )
                     }
                 }
@@ -1215,7 +1425,7 @@ fun PlaylistDetailPage(
                                 onMatchOnline(targets)
                             }
                         },
-                        matchOnlineEnabled = selectedSongs.any { it.onlineId == null },
+                        matchOnlineEnabled = selectedSongs.isNotEmpty(),
                         onPlaySelected = {
                             val queued = selectedSongs
                             if (queued.isNotEmpty()) {
@@ -1248,6 +1458,9 @@ fun PlaylistDetailPage(
 fun HistoryPage(
     songs: List<Song>,
     currentKey: String?,
+    continuousAdd: Boolean,
+    onToggleContinuousAdd: () -> Unit,
+    onContinuousAdd: (Song) -> Unit,
     onPlay: (Song, List<Song>) -> Unit,
     onPlayNext: (Song) -> Unit,
     onShowActions: (Song, List<Song>) -> Unit,
@@ -1287,6 +1500,13 @@ fun HistoryPage(
                     onClick = exitSelection
                 )
             } else {
+                ToolbarButton(
+                    glyph = Glyph.PlaylistAdd,
+                    text = "连续添加",
+                    enabled = songs.isNotEmpty(),
+                    tint = if (continuousAdd) SaltTheme.colors.highlight else null,
+                    onClick = onToggleContinuousAdd
+                )
                 ToolbarButton(
                     glyph = Glyph.Checklist,
                     text = "多选",
@@ -1341,12 +1561,15 @@ fun HistoryPage(
                                     } else {
                                         selectedKeys + song.key
                                     }
+                                } else if (continuousAdd) {
+                                    onContinuousAdd(song)
                                 } else {
                                     onPlay(song, songs)
                                 }
                             },
                             onPlayNext = { onPlayNext(song) },
-                            onMore = { onShowActions(song, songs) }
+                            onMore = { onShowActions(song, songs) },
+                            onAltClick = { onContinuousAdd(song) }
                         )
                     }
                 }

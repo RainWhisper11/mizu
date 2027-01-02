@@ -655,7 +655,8 @@ object OnlineMatcher {
         songs: List<Song>,
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): List<Song> = coroutineScope {
-        val targets = songs.filter { it.onlineId == null }
+        // 本地歌曲与已联网歌曲都可以重新匹配（用于更改已联网歌曲的绑定）
+        val targets = songs
         if (targets.isEmpty()) return@coroutineScope emptyList()
         val total = targets.size
         val done = AtomicInteger(0)
@@ -686,7 +687,6 @@ object OnlineMatcher {
 
     /** 匹配单首歌；找不到可信结果返回 null */
     suspend fun matchOne(song: Song): OnlineSong? = withContext(Dispatchers.IO) {
-        if (song.onlineId != null) return@withContext null
         val title = song.title.trim()
         val artist = song.artist.trim()
         if (title.isBlank() || title == "未知曲目") return@withContext null

@@ -23,7 +23,8 @@ object FuriganaEngine {
     private val initLock = Any()
 
     /** 已经解析过的行直接返回，供 Composable 首帧使用，避免闪一下再出现假名 */
-    fun peek(text: String): List<Span>? = synchronized(cacheLock) { cache[text] }
+    fun peek(text: String): List<Span>? =
+        FuriganaOverrides.custom(text) ?: synchronized(cacheLock) { cache[text] }
 
     fun hasKanji(text: String): Boolean = text.any { isKanji(it) }
 
@@ -36,6 +37,7 @@ object FuriganaEngine {
     /** 阻塞调用，必须放到后台线程；结果会缓存 */
     fun spans(text: String): List<Span> {
         if (text.isEmpty() || !hasKanji(text)) return emptyList()
+        FuriganaOverrides.custom(text)?.let { return it }
         synchronized(cacheLock) { cache[text] }?.let { return it }
         val engine = engineOrNull() ?: return emptyList()
         val spans = runCatching {

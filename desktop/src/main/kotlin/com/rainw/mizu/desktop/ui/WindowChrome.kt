@@ -512,7 +512,7 @@ fun DesktopTitleBar(
                 Text(
                     text = "Mizu",
                     fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.Medium,
                     color = SaltTheme.colors.text,
                     maxLines = 1
                 )
@@ -645,6 +645,11 @@ private enum class TitleBarIcon { Minimize, Maximize, Restore, Close, ExitFullsc
 
 @Composable
 private fun TitleBarIconView(icon: TitleBarIcon, color: Color) {
+    // 退出全屏直接用 Google Material 图标库的 FullscreenExit 图标
+    if (icon == TitleBarIcon.ExitFullscreen) {
+        GlyphIcon(glyph = Glyph.ExitFullscreen, color = color, modifier = Modifier.size(16.dp))
+        return
+    }
     Canvas(modifier = Modifier.size(16.dp)) {
         val stroke = 1.4.dp.toPx()
         when (icon) {
@@ -687,18 +692,7 @@ private fun TitleBarIconView(icon: TitleBarIcon, color: Color) {
                     style = Stroke(stroke)
                 )
             }
-            TitleBarIcon.ExitFullscreen -> {
-                // 退出全屏：四边箭头指向中心（Material fullscreen_exit 同款语义）
-                val c = size.width / 2f
-                val inset = 2.5.dp.toPx()
-                val len = 3.5.dp.toPx()
-                val cap = StrokeCap.Round
-                // 上、下、左、右各一条指向中心的短线
-                drawLine(color, Offset(c, inset), Offset(c, inset + len), stroke, cap = cap)
-                drawLine(color, Offset(c, size.height - inset), Offset(c, size.height - inset - len), stroke, cap = cap)
-                drawLine(color, Offset(inset, c), Offset(inset + len, c), stroke, cap = cap)
-                drawLine(color, Offset(size.width - inset, c), Offset(size.width - inset - len, c), stroke, cap = cap)
-            }
+            TitleBarIcon.ExitFullscreen -> Unit // 已在上面用 GlyphIcon 绘制
             TitleBarIcon.Close -> {
                 drawLine(
                     color = color,

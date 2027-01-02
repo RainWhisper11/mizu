@@ -149,6 +149,22 @@
 - 安卓 `startPingLoop` 的 `t` 用 `SystemClock.elapsedRealtime()`（单调时钟），桌面用 `System.currentTimeMillis()`；两端各自只校验自己发的 `seq/t` 回包，不跨端比较时钟。
 - 桌面端：会话读取循环在 `ioScope`，所有 Compose 状态修改通过 `withContext(Dispatchers.Main.immediate)` 或 `onMain` 回到主线程；`Connection` 写入有互斥锁与 `closed` 检查；`readActiveLoop` 对单条消息异常逐条捕获，避免一条坏消息断掉整条连接。
 
+## 网络歌曲绑定本地文件（两端一致）
+
+- 数据：key 统一为在线歌曲 key `online:<onlineId>`。
+  - 桌面 `data/LocalBindings.kt`：`%APPDATA%\Mizu\online_local_bindings.json`（JSON 对象 `{"online:wy|123":"D:\\music\\a.flac"}`）；`fileFor(onlineKey)` 只在文件仍存在时返回。
+  - 安卓 `data/LocalBindings.kt`：SharedPreferences `online_local_bindings` 的 `bindings` 键（JSON 对象，value 为 SAF `content://` uri）；选完文件后调 `takePersistableUriPermission(READ)`；`uriFor(context, onlineKey)` 返回 uri 字符串。
+  - 文件被删 / 路径失效时自动视为未绑定，回退在线播放。
+- 菜单：两端单曲菜单对在线歌曲显示「绑定本地文件」（已绑定时为「解除本地文件绑定」）。桌面用 AWT `FileDialog(LOAD)` 取绝对路径；安卓用 `ActivityResultContracts.OpenDocument`（`*/*`）取 uri。
+- 播放优先级（在线歌曲）：
+  1. 本机绑定文件：桌面 `DesktopPlayer.startCurrent` 的 `song.isOnline` 分支先查 `LocalBindings.fileFor(song.key)`；安卓 `PlayerController.start` 的 `song.onlineId != null` 分支先查 `LocalBindings.uriFor`，命中走 `startBoundLocal`（本地文件直接 `preparePlayer`，歌词优先 `TagReader.loadLyricsText` 读文件内嵌 / 同名 lrc，没有再用在线歌词）。
+  2. 局域网对端绑定的文件：`remoteSongResolver(song)`（两端 `Interconnect.resolveRemoteSong` 已支持在线 key：命中 `interconnect_cache` 直接返回，否则 `file_request {key:"online:<onlineId>"}` 拉取，缓存/淘汰规则与本地歌曲完全一致）。桌面在在线音频解析前先试；安卓在 `startOnline` 的协程开头先试，拿到 `uri` 就播传过来的本地文件，失败立即回退在线解析。
+  3. 原有在线播放：桌面 `OnlineAudio.resolve`（`online_audio` 缓存 / 向手机 `online_url_request` 取地址下载）；安卓 `startOnline` 原逻辑（`OnlineMusic.mediaSource` + `online_url_request`）。
+- 服务端优先传绑定文件：两端 `serveFile` 解析 key 时，`online:` 前缀不再一律拒绝——桌面 `keyToLocalFile` 查 `LocalBindings.fileFor(localKey)`、安卓 `keyToLocalUri` 查 `LocalBindings.uriFor(appContext, localKey)`，找到就按普通文件传输（`file_start` + `Chunk` + `file_end`）；没绑定/文件丢失就回 `file_error`，请求端立刻失败回退在线（旧版本对 `online:` key 同样回 `file_error`，天然兼容）。
+- 远程中继（安卓 `boundRemote`）仍然禁止文件传输：`resolveRemoteSong` 直接返回 null，`serveFile` 回 `file_error`，不会经公益中继传绑定文件。
+- 歌词：桌面 `LyricsLoader.load(song)` 对在线歌只在 `filePath` 非空（绑定文件或 `online_audio` 缓存）时尝试读本地 `.lrc` / 内嵌歌词，否则返回 null 继续走 `OnlineLyrics.load`。
+- 预取 `upcomingRemoteSongs` 仍只预取本地歌曲（在线歌曲不主动发 `file_request`，首次播放时才尝试拉对端绑定文件）。
+
 ## 网络歌曲绑定与远程播放
 
 - 绑定关系存在 `online_matches.json`（安卓 SharedPreferences `online_matches`）。新格式是数组：
@@ -326,3 +342,35 @@
 - 非媒体库歌曲清理：`prune(keepKeys)` 在媒体库或最近播放记录变化时调用（两端 App 的 `LaunchedEffect`）；`keepKeys` = 媒体库所有歌曲统计键 + 最近播放记录（安卓 `PlayHistoryStore.entries`、桌面 `history.entries`，最多 300 首）的统计键。媒体库歌曲永久保留，非媒体库歌曲只保留仍在最近播放里的，超出即从所有 origin 的 `plays` 中删除；空 origin 也会被移除。
 - 排序：两端排序方式统一为 标题 A→Z / Z→A、歌手、专辑、时长（短→长）、添加日期（早→晚 / 晚→早）、播放次数（高→低 / 低→高）；播放次数排序按 `totalPlayCount(statKey(song))` 排序，统计 `revision` 变化会触发列表重排。桌面 `LibraryStore.Sort` 保留旧枚举名 `Title/Artist/Album/AddedAt` 以兼容旧设置。
 - 互联消息为新增类型，旧版本会忽略 `stats_sync`，不影响原有连接流程。
+
+## 互联状态 UI 提示（两端一致）
+
+- 统一文案来源：互联管理器 `activeInterconnectHint`（桌面 / 安卓同名属性）。仅当 `connectedPeer != null`（`boundPeer != null && linkState == Connected`）且模式非 `Independent` 时非空：
+  - `Together` → `与 <设备名> 一起听`
+  - `Flow` 且 `outputDeviceId != deviceId` → `播放流转至 <设备名>`
+  - `Flow` 且 `outputDeviceId == deviceId` → `正在当前设备上流转`
+  - 设备名取 `connectedPeerDisplayName`：若连接对象是 `myDevice` 则优先用其本地备注名，否则用 `boundPeer.name`。
+- 播放器标题栏（桌面 `PadPlayerScreen.kt` 的 `PlayerHeader`、安卓 `PlayerScreen.kt` 的 `PlayerHeader`）：打开播放页时（`PlayerOverlay` 挂载）抓取初始提示，歌手行位置叠加同字号/同行高/同颜色的提示文字并隐藏原歌手名 5 秒，随后 320ms 淡入淡出恢复原歌手名；提示显示期间点击歌手行触发 `onOpenInterconnect` 跳到互联页，恢复后点击仍进艺术家页。提示文字复用歌手行的 `lineHeight`/字号，避免字形切换导致行高跳动。
+- 侧栏“我的设备”位置（桌面 `App.kt` 的 `Sidebar`、安卓 `SidebarScaffold.kt` 的 `SidebarPanel`）：显示条件为 `connectedPeer != null || myDevice != null`。已连接时优先显示已连接设备（`connectedPeerDisplayName`）并把圆点置为绿色；未连接时仍显示 `myDevice`（黄点连接中 / 灰点未连接）；其他设备只在已连接时替换该位置。
+- 手动切歌侧栏动画：Player / PlayerController 新增 `manualTrackChangeTick`，仅在用户主动 `play` / `playFromQueue`（不同歌曲）、`next`、`previous` 时递增；自动播完 `nextInternal`、`applyRemoteCommand`、远端快照与一起听同步不递增。App 监听 tick 变化，已连接且模式非独立时按模式设置 `deviceFx` 5 秒后清空：
+  - 空心文字区尺寸判定（两端一致）：侧栏底部 Column 不设右内边距（`end = 0`，其余文字各自留 22dp），设备行外层用 `BoxWithConstraints` 拿到“侧栏宽 - 左侧 22dp”的可用宽度，再用 `rememberTextMeasurer` 按 `SaltTheme.textStyles.sub` 量出设备名、`流转至`、`正在本机上流转` 的真实宽度。保留圆点的优先级：① 常规间距（流转至后 4dp、圆点前 8dp）放得下 → 右边距在 22dp..8dp 间按需收缩（`endPad = avail - need`，最少留 8dp），圆点右移；② 右边距压到 8dp 仍放不下 → 改紧凑间距（2dp / 4dp）并继续收缩右边距；③ 紧凑间距 + 8dp 最小边距也放不下 → 淡出圆点（右侧状态槽宽度变 0，右边距恢复 22dp）。圆点在合适时始终保留，不再无条件淡出。
+  - `Flow` 且输出为对端：`FlowToPeer` —— 设备名左侧展开灰色“流转至”（`expandHorizontally` + 淡入），设备名随之右移；5 秒后收起恢复。按上面的规则决定圆点保留或淡出。
+  - `Flow` 且输出为本机：`FlowLocal` —— 中间文字区淡出切换为“正在本机上流转”，设备图标与圆点保留在两侧（圆点同样按宽度判定保留/淡出）。
+  - `Together`：`Together` —— 右侧同字形灰色“一起听中”展开淡入、圆点淡出；未激活的状态不参与布局测量，不再挤压设备名。
+  - `Independent`：保持绿灯，不播动画。
+  连接断开或切到独立模式时立即清空动画状态。
+- 安卓竖屏列表顶栏（`SidebarScaffold.kt` 的 `TopBar`）：仅窄屏（`maxWidth < 600.dp`）且 `showSearch` 的列表页（媒体库、歌单详情、历史等），在搜索键左侧显示 `activeInterconnectHint`（12sp、`subText` 灰色、最大宽 160dp，内容区 148dp），进入页面 5 秒后淡出，手动切歌（`connectHintTick = manualTrackChangeTick` 变化）时也会重新显示 5 秒；点击跳转互联页（`App.kt` 的 `onConnectHintClick`）。完整文案量宽超过 148dp 时改用 `activeInterconnectHintCompact`（设备名替换为“其他设备”，且与前后文字不留空格：`与其他设备一起听` / `播放流转至其他设备`；`正在当前设备上流转` 无设备名保持不变），优先避免省略号。宽屏 / 平板 / 桌面不显示顶栏提示，只在侧栏“我的设备”位置体现。侧栏设备名仍允许省略号。
+
+
+## 编辑歌词与歌词覆盖同步（lyrics_sync）
+
+- 入口：歌曲操作菜单「编辑歌词」（原名「假名编辑」，现在对任意歌曲显示，不要求正在播放）。弹窗直接编辑 LRC 文本；汉字后可写 `<假名>` 标注读音，`FuriganaOverrides.toLrc` / `decode` 负责标记与解析，`Edit` 保存后 `FuriganaOverrides.save` 存一份带标记的覆盖，播放时 `PlayerController.useOverride` 永远优先使用这份覆盖（本地 / 在线歌曲一致）。
+- 保存实现（`LyricsEditor.save`）：
+  - 两端都先把带标记的文本存进 `FuriganaOverrides`（桌面 `furigana_overrides.json`，安卓 SharedPreferences `furigana_overrides`，每个 key 另存 `ts:<key>` 时间戳；桌面新格式值为 `{text, ts}`，读取兼容旧字符串值）。
+  - 本地歌曲再把去掉假名标记的纯 LRC 尽量写回音频文件元数据：桌面 `LyricsEditor.writeMetadata` 用 jaudiotagger 写 `FieldKey.LYRICS`；安卓 `LyricsEditor.writeMetadata` 解析本地真实路径（`file://` 或 MediaStore `DATA` 列），用 `AudioTagWriter.apply` 重写 mp3/flac/m4a 标签并保留已有封面。文件不可写、格式不支持或写失败时不报错，仅保留 Mizu 内部覆盖。
+  - 在线歌曲不写文件，只存内部覆盖，播放时优先使用。
+- 互联同步：`lyrics_sync {type:"lyrics_sync", overrides:{<songKey>:{text:"带<假名>的LRC", ts:毫秒时间戳}}}`。
+  - `FuriganaOverrides.onChange` 在本地 save/clear 后触发，互联管理器延迟 300ms 合并发送完整 `overrides`；`attachSession` 建立会话后也会立即发一份（和 `stats_sync` 一起）。
+  - 收到后按 key 合并：仅当 `ts >= 本机该 key 的时间戳` 且内容不同才覆盖；不触发回发，避免循环。`FuriganaOverrides.version` 自增后 App 的 `LaunchedEffect` 刷新当前歌曲歌词。
+  - 旧版本忽略未知类型 `lyrics_sync`，不影响连接。
+- 互联设备名：桌面 `resolveDeviceName` 读注册表 `HKLM\SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName`（其次 `ComputerName`）的 `ComputerName`，失败再退回环境变量 / 主机名；安卓优先读 `Settings.Secure "bluetooth_name"`（系统 WLAN/蓝牙界面改过的设备名称），其次 `Settings.Global "device_name"`，最后才退回厂商 + `Build.MODEL`。两端 `deviceName` 在启动时解析一次，配对 / 发现 / 消息里的 `name` 均使用该值。

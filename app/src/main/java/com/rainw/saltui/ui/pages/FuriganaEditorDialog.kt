@@ -56,25 +56,30 @@ internal fun FuriganaEditorDialog(
     lyrics: Lyrics?,
     onDismiss: () -> Unit,
     onSave: (String) -> Unit,
-    onRestore: () -> Unit
+    onRestore: () -> Unit,
+    loadLyrics: suspend (Song) -> Lyrics? = { null }
 ) {
     val context = LocalContext.current
     var text by remember(song.key) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(song.key) {
         text = withContext(Dispatchers.Default) {
-            // 已经存过就直接用存档；否则按当前自动标注展开
-            FuriganaOverrides.saved(context, song.key)
-                ?: lyrics?.let { data ->
-                    FuriganaOverrides.toLrc(data) { line ->
+            // 已经存过就直接用存档；否则按当前自动标注展开（非当前歌曲先按需读取歌词）
+            val saved = FuriganaOverrides.saved(context, song.key)
+            if (saved != null) {
+                saved
+            } else {
+                val data = lyrics ?: loadLyrics(song)
+                data?.let { d ->
+                    FuriganaOverrides.toLrc(d) { line ->
                         if (line.translation.isNullOrBlank()) {
                             emptyList()
                         } else {
                             FuriganaEngine.spans(line.text)
                         }
                     }
-                }
-                ?: ""
+                } ?: ""
+            }
         }
     }
 
@@ -91,10 +96,10 @@ internal fun FuriganaEditorDialog(
                 .imePadding()
                 .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
-            Text(text = "假名编辑", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Text(text = "编辑歌词", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "在汉字后面写 <假名>，例如 笑<わら>。保存后这首歌一直使用你写的标注。",
+                text = "直接修改歌词（LRC 格式），汉字后写 <假名> 可标注读音，例如 笑<わら>。保存后这首歌优先使用你改的歌词。",
                 color = SaltTheme.colors.subText,
                 fontSize = 12.sp
             )

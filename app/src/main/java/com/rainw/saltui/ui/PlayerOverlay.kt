@@ -72,6 +72,7 @@ import com.moriafly.salt.ui.Text
 import com.rainw.saltui.data.PlayerController
 import com.rainw.saltui.data.Song
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -137,10 +138,30 @@ fun PlayerOverlay(
     onOpenLyricStyle: () -> Unit = {},
     // 点歌手名：进入艺术家页
     onArtistClick: () -> Unit = {},
+    // 播放器打开时的互联提示：显示 5 秒后恢复歌手行，期间点击跳转互联页
+    interconnectHint: String? = null,
+    onOpenInterconnect: () -> Unit = {},
     // 底部评论区键：进入评论区
     onOpenComments: () -> Unit = {}
 ) {
     val song = controller.current ?: return
+    // 播放页完全展开后，歌手行显示互联提示 5 秒，再用动画过渡回歌手名
+    var headerHintText by remember { mutableStateOf<String?>(null) }
+    var headerHintVisible by remember { mutableStateOf(false) }
+    var headerHintStarted by remember { mutableStateOf(false) }
+    val overlayOpened = p > 0.95f
+    LaunchedEffect(overlayOpened) {
+        if (overlayOpened && !headerHintStarted) {
+            headerHintStarted = true
+            val text = interconnectHint?.takeIf { it.isNotBlank() }
+            if (text != null) {
+                headerHintText = text
+                headerHintVisible = true
+                delay(5000)
+                headerHintVisible = false
+            }
+        }
+    }
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
     val backdropArt = rememberAlbumArt(song, 160)
@@ -366,6 +387,9 @@ fun PlayerOverlay(
                 onOpenLyricStyle = onOpenLyricStyle,
                 onArtistClick = onArtistClick,
                 onOpenComments = onOpenComments,
+                interconnectHint = headerHintText,
+                showInterconnectHint = headerHintVisible,
+                onOpenInterconnect = onOpenInterconnect,
                 lyricDragModifier = if (landscapePhone) Modifier else sideDragModifier,
                 layoutMode = layoutMode,
                 queueProgress = { queueProgress.value },

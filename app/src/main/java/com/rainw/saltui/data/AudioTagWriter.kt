@@ -16,13 +16,22 @@ internal object AudioTagWriter {
 
     private enum class Format { MP3, FLAC, M4A, UNKNOWN }
 
-    fun apply(file: File, song: Song, cover: ByteArray?, lyrics: String?) {
+    fun apply(file: File, song: Song, cover: ByteArray?, lyrics: String?): Boolean {
         val text = lyrics?.takeIf { it.isNotBlank() }
-        when (detect(file)) {
-            Format.MP3 -> writeMp3(file, song, cover, text)
-            Format.FLAC -> writeFlac(file, song, cover, text)
-            Format.M4A -> writeMp4(file, song, cover, text)
-            Format.UNKNOWN -> Unit
+        return when (detect(file)) {
+            Format.MP3 -> {
+                writeMp3(file, song, cover, text)
+                true
+            }
+            Format.FLAC -> {
+                writeFlac(file, song, cover, text)
+                true
+            }
+            Format.M4A -> {
+                writeMp4(file, song, cover, text)
+                true
+            }
+            Format.UNKNOWN -> false
         }
     }
 

@@ -3,13 +3,20 @@
 package com.rainw.saltui.ui
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -68,7 +75,9 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -77,6 +86,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -106,6 +116,9 @@ class DrawerController {
         closeAction?.invoke()
     }
 }
+
+/** 侧栏设备行临时动画状态：手动切歌时按互联模式显示，5 秒后恢复 */
+enum class SidebarDeviceFx { None, FlowToPeer, FlowLocal, Together }
 
 @Composable
 fun SidebarScaffold(
@@ -139,7 +152,15 @@ fun SidebarScaffold(
     myDeviceName: String? = null,
     myDeviceConnected: Boolean = false,
     myDeviceConnecting: Boolean = false,
+    deviceFx: SidebarDeviceFx = SidebarDeviceFx.None,
     onConnectMyDevice: () -> Unit = {},
+    // 竖屏播放列表顶栏：搜索键左侧的互联提示；点击跳转互联页
+    connectHint: String? = null,
+    // 顶栏提示放不下完整设备名时的简略文案（设备名替换为“其他设备”，不留空格）
+    connectHintCompact: String? = null,
+    // 手动切歌计数：变化时重新显示顶栏互联提示 5 秒（与侧栏设备行动画同一触发时机）
+    connectHintTick: Int = 0,
+    onConnectHintClick: () -> Unit = {},
     // 被收起到“更多”菜单里的按键：moreEntry 为空时不显示“更多”键
     moreEntry: NavEntry? = null,
     moreEntries: List<NavEntry> = emptyList(),
@@ -172,6 +193,7 @@ fun SidebarScaffold(
                             myDeviceName = myDeviceName,
                             myDeviceConnected = myDeviceConnected,
                             myDeviceConnecting = myDeviceConnecting,
+                            deviceFx = deviceFx,
                             onConnectMyDevice = onConnectMyDevice,
                             moreEntry = moreEntry,
                             moreEntries = moreEntries,
@@ -270,6 +292,7 @@ fun SidebarScaffold(
                     myDeviceName = myDeviceName,
                     myDeviceConnected = myDeviceConnected,
                     myDeviceConnecting = myDeviceConnecting,
+                    deviceFx = deviceFx,
                     onConnectMyDevice = onConnectMyDevice,
                     moreEntry = moreEntry,
                     moreEntries = moreEntries,
@@ -349,7 +372,11 @@ fun SidebarScaffold(
                         onRefresh = onRefresh,
                         onExport = onExport,
                         onMore = onMore,
-                        moreGlyph = moreGlyph
+                        moreGlyph = moreGlyph,
+                        connectHint = connectHint,
+                        connectHintCompact = connectHintCompact,
+                        hintTick = connectHintTick,
+                        onConnectHintClick = onConnectHintClick
                     )
                     Box(modifier = Modifier.weight(1f).clipToBounds()) { content() }
                     miniPlayer()
@@ -388,8 +415,46 @@ private fun TopBar(
     onRefresh: (() -> Unit)? = null,
     onExport: (() -> Unit)? = null,
     onMore: (() -> Unit)? = null,
-    moreGlyph: Glyph = Glyph.MoreVert
+    moreGlyph: Glyph = Glyph.MoreVert,
+    connectHint: String? = null,
+    connectHintCompact: String? = null,
+    hintTick: Int = 0,
+    onConnectHintClick: () -> Unit = {}
 ) {
+    // 竖屏播放列表页：进入页面或手动切歌时在搜索键左侧显示互联提示 5 秒，随后淡出
+    var hintVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(title, showSearch, connectHint, hintTick) {
+        if (connectHint != null && showSearch) {
+            hintVisible = true
+            delay(5000)
+            hintVisible = false
+        } else {
+            hintVisible = false
+        }
+    }
+    // 提示区最大 160dp、左右内边距各 6dp：完整文案放不下时改用“其他设备”简略文案，不显示省略号
+    val density = LocalDensity.current
+    val measurer = rememberTextMeasurer()
+    val hintStyle = SaltTheme.textStyles.sub.copy(fontSize = 12.sp)
+    val fullHintWidthDp = remember(connectHint, hintStyle, density, measurer) {
+        if (connectHint.isNullOrEmpty()) {
+            0f
+        } else {
+            with(density) {
+                measurer.measure(
+                    text = AnnotatedString(connectHint),
+                    style = hintStyle,
+                    softWrap = false,
+                    maxLines = 1
+                ).size.width.toDp().value
+            }
+        }
+    }
+    val shownHint = if (fullHintWidthDp > 148f && !connectHintCompact.isNullOrBlank()) {
+        connectHintCompact
+    } else {
+        connectHint
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -414,9 +479,8 @@ private fun TopBar(
         AnimatedContent(
             targetState = contentState,
             modifier = Modifier.weight(1f),
-            transitionSpec = {
-                fadeIn(tween(160)) togetherWith fadeOut(tween(100))
-            },
+            // 安卓端顶栏标题切换也不做淡入淡出/位移动画
+            transitionSpec = { EnterTransition.None togetherWith ExitTransition.None },
             label = "topBarContent"
         ) { state ->
             Row(
@@ -434,6 +498,29 @@ private fun TopBar(
                     overflow = TextOverflow.Ellipsis
                 )
                 if (state.showSearch) {
+                    AnimatedVisibility(
+                        visible = hintVisible && !shownHint.isNullOrBlank(),
+                        enter = fadeIn(tween(200)),
+                        exit = fadeOut(tween(300))
+                    ) {
+                        Text(
+                            text = shownHint.orEmpty(),
+                            color = SaltTheme.colors.subText,
+                            style = SaltTheme.textStyles.sub,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .widthIn(max = 160.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = onConnectHintClick
+                                )
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+                    }
                     GlyphButton(glyph = Glyph.Search, onClick = onSearch, indication = null)
                 }
                 if (state.showRefresh) {
@@ -491,6 +578,7 @@ private fun SidebarPanel(
     myDeviceName: String? = null,
     myDeviceConnected: Boolean = false,
     myDeviceConnecting: Boolean = false,
+    deviceFx: SidebarDeviceFx = SidebarDeviceFx.None,
     onConnectMyDevice: () -> Unit = {},
     moreEntry: NavEntry? = null,
     moreEntries: List<NavEntry> = emptyList(),
@@ -596,54 +684,229 @@ private fun SidebarPanel(
                 .then(
                     if (applyNavigationBarPadding) Modifier.navigationBarsPadding() else Modifier
                 )
-                .padding(start = 22.dp, end = 22.dp, top = 22.dp, bottom = 18.dp)
+                // 右侧不设固定内边距：设备行可在侧栏范围内临时收缩右边距让绿灯右移，其余文字各自保留 22dp
+                .padding(start = 22.dp, end = 0.dp, top = 22.dp, bottom = 18.dp)
         ) {
             if (myDeviceName != null) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) { onConnectMyDevice() }
-                        .padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    GlyphIcon(
-                        glyph = Glyph.Devices,
-                        color = SaltTheme.colors.subText,
-                        modifier = Modifier.size(16.dp)
+                val localOnly = deviceFx == SidebarDeviceFx.FlowLocal
+                val flowToPeer = deviceFx == SidebarDeviceFx.FlowToPeer
+                val togetherFx = deviceFx == SidebarDeviceFx.Together
+                // 可用宽度 = 侧栏宽 - 左侧 22dp；右边距可在 8dp..22dp 之间收缩，给绿灯让位
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val density = LocalDensity.current
+                    val measurer = rememberTextMeasurer()
+                    val subStyle = SaltTheme.textStyles.sub
+                    val availDp = maxWidth.value
+                    fun textWidthDp(text: String): Float = with(density) {
+                        measurer.measure(
+                            text = AnnotatedString(text),
+                            style = subStyle,
+                            softWrap = false,
+                            maxLines = 1
+                        ).size.width.toDp().value
+                    }
+                    val nameDp = remember(measurer, myDeviceName, subStyle, density) {
+                        textWidthDp(myDeviceName)
+                    }
+                    val flowLabelDp = remember(measurer, subStyle, density) {
+                        textWidthDp("流转至")
+                    }
+                    val localTextDp = remember(measurer, subStyle, density) {
+                        textWidthDp("正在本机上流转")
+                    }
+                    // 图标 16 + 间距 8；圆点 8；常规文字间距：流转至后 4dp、圆点前 8dp；紧凑 2dp / 4dp
+                    val baseDp = 16f + 8f
+                    val dotDp = 8f
+                    val minEndPadDp = 8f
+                    val maxEndPadDp = 22f
+                    val flowNeedNormal = baseDp + flowLabelDp + 4f + nameDp + 8f + dotDp
+                    val flowNeedCompact = baseDp + flowLabelDp + 2f + nameDp + 4f + dotDp
+                    val localNeedNormal = baseDp + localTextDp + 8f + dotDp
+                    val localNeedCompact = baseDp + localTextDp + 4f + dotDp
+                    var endPadDp = maxEndPadDp
+                    var flowGapDp = 4f
+                    var dotGapDp = 8f
+                    var showDot = true
+                    when {
+                        togetherFx -> {
+                            showDot = false
+                        }
+                        flowToPeer -> {
+                            when {
+                                flowNeedNormal <= availDp - minEndPadDp -> {
+                                    // 常规间距放得下：右边距按需收缩，绿灯随之右移
+                                    endPadDp = (availDp - flowNeedNormal)
+                                        .coerceIn(minEndPadDp, maxEndPadDp)
+                                }
+                                flowNeedCompact <= availDp - minEndPadDp -> {
+                                    flowGapDp = 2f
+                                    dotGapDp = 4f
+                                    endPadDp = (availDp - flowNeedCompact)
+                                        .coerceIn(minEndPadDp, maxEndPadDp)
+                                }
+                                else -> {
+                                    // 边距压到最小仍放不下：绿灯淡出（不占位）
+                                    showDot = false
+                                    endPadDp = maxEndPadDp
+                                }
+                            }
+                        }
+                        localOnly -> {
+                            when {
+                                localNeedNormal <= availDp - minEndPadDp -> {
+                                    endPadDp = (availDp - localNeedNormal)
+                                        .coerceIn(minEndPadDp, maxEndPadDp)
+                                }
+                                localNeedCompact <= availDp - minEndPadDp -> {
+                                    dotGapDp = 4f
+                                    endPadDp = (availDp - localNeedCompact)
+                                        .coerceIn(minEndPadDp, maxEndPadDp)
+                                }
+                                else -> {
+                                    showDot = false
+                                    endPadDp = maxEndPadDp
+                                }
+                            }
+                        }
+                    }
+                    // 右边距与文字间距用动画过渡，绿灯右移是滑过去而不是瞬间跳位
+                    val animatedEndPad by animateDpAsState(
+                        targetValue = endPadDp.dp,
+                        animationSpec = tween(260),
+                        label = "sidebarDeviceEndPad"
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = myDeviceName,
-                        modifier = Modifier.weight(1f),
-                        color = SaltTheme.colors.subText,
-                        style = SaltTheme.textStyles.sub,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                    val animatedFlowGap by animateDpAsState(
+                        targetValue = flowGapDp.dp,
+                        animationSpec = tween(220),
+                        label = "sidebarDeviceFlowGap"
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    // 连接状态圆点：绿色已连接、黄色正在扫描、灰色未连接
+                    val animatedDotGap by animateDpAsState(
+                        targetValue = dotGapDp.dp,
+                        animationSpec = tween(260),
+                        label = "sidebarDeviceDotGap"
+                    )
                     Box(
                         modifier = Modifier
-                            .size(8.dp)
-                            .background(
-                                color = when {
-                                    myDeviceConnecting -> Color(0xFFF2B84B)
-                                    myDeviceConnected -> Color(0xFF4CD964)
-                                    else -> SaltTheme.colors.subText.copy(alpha = 0.4f)
-                                },
-                                shape = CircleShape
+                            .fillMaxWidth()
+                            .padding(end = animatedEndPad)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { onConnectMyDevice() }
+                            .padding(vertical = 6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            GlyphIcon(
+                                glyph = Glyph.Devices,
+                                color = SaltTheme.colors.subText,
+                                modifier = Modifier.size(16.dp)
                             )
-                    )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            // 中间文字区：本机流转时整段换成“正在本机上流转”，其余状态是“流转至 + 设备名”
+                            Crossfade(
+                                targetState = localOnly,
+                                modifier = Modifier.weight(1f),
+                                animationSpec = tween(220),
+                                label = "sidebarDeviceLocal"
+                            ) { local ->
+                                if (local) {
+                                    Text(
+                                        text = "正在本机上流转",
+                                        color = SaltTheme.colors.subText,
+                                        style = SaltTheme.textStyles.sub,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        // 流转到对端：设备名左侧展开“流转至”，设备名随之右移
+                                        AnimatedVisibility(
+                                            visible = flowToPeer,
+                                            enter = fadeIn(tween(220)) +
+                                                expandHorizontally(tween(260), expandFrom = Alignment.Start),
+                                            exit = fadeOut(tween(160)) +
+                                                shrinkHorizontally(tween(220), shrinkTowards = Alignment.Start)
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text(
+                                                    text = "流转至",
+                                                    color = SaltTheme.colors.subText,
+                                                    style = SaltTheme.textStyles.sub,
+                                                    maxLines = 1
+                                                )
+                                                Spacer(modifier = Modifier.width(animatedFlowGap))
+                                            }
+                                        }
+                                        Text(
+                                            text = myDeviceName,
+                                            modifier = Modifier.weight(1f),
+                                            color = SaltTheme.colors.subText,
+                                            style = SaltTheme.textStyles.sub,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                            // 右侧状态槽：连接圆点 / “一起听中”；隐藏的状态不占布局宽度
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                AnimatedVisibility(
+                                    visible = showDot,
+                                    enter = fadeIn(tween(220)) +
+                                        expandHorizontally(tween(220), expandFrom = Alignment.End),
+                                    exit = fadeOut(tween(220)) +
+                                        shrinkHorizontally(tween(220), shrinkTowards = Alignment.End)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Spacer(modifier = Modifier.width(animatedDotGap))
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .background(
+                                                    color = when {
+                                                        myDeviceConnecting -> Color(0xFFF2B84B)
+                                                        myDeviceConnected -> Color(0xFF4CD964)
+                                                        else -> SaltTheme.colors.subText.copy(alpha = 0.4f)
+                                                    },
+                                                    shape = CircleShape
+                                                )
+                                        )
+                                    }
+                                }
+                                AnimatedVisibility(
+                                    visible = togetherFx,
+                                    enter = fadeIn(tween(220)) +
+                                        expandHorizontally(tween(220), expandFrom = Alignment.End),
+                                    exit = fadeOut(tween(160)) +
+                                        shrinkHorizontally(tween(160), shrinkTowards = Alignment.End)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "一起听中",
+                                            color = SaltTheme.colors.subText,
+                                            style = SaltTheme.textStyles.sub,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 Spacer(modifier = Modifier.height(6.dp))
             }
             if (signature.isNotBlank()) {
                 Text(
                     text = signature,
+                    modifier = Modifier.padding(end = 22.dp),
                     color = SaltTheme.colors.subText,
                     style = SaltTheme.textStyles.sub,
                     maxLines = 1,
@@ -655,7 +918,7 @@ private fun SidebarPanel(
                 text = "phase 3 · build 0.5",
                 color = SaltTheme.colors.subText,
                 style = SaltTheme.textStyles.sub,
-                modifier = if (onOpenSettings != null) {
+                modifier = (if (onOpenSettings != null) {
                     Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .clickable(
@@ -666,7 +929,7 @@ private fun SidebarPanel(
                         .padding(vertical = 2.dp)
                 } else {
                     Modifier
-                }
+                }).padding(end = 22.dp)
             )
         }
     }
