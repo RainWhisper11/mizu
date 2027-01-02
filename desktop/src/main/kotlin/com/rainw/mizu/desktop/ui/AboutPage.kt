@@ -1,9 +1,13 @@
 
 package com.rainw.mizu.desktop.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,9 +23,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -66,7 +73,9 @@ private fun licenseText(file: String?): String? {
 /** 关于页内容：与安卓端关于页一致，Windows 上在组件库下方额外显示字体项 */
 @Composable
 fun AboutPageContent(onOpenLicenses: () -> Unit) {
-    var showArtDialog by remember { mutableStateOf(false) }
+    var showContactDialog by remember { mutableStateOf(false) }
+    var pendingQr by remember { mutableStateOf<String?>(null) }
+    var qrDialog by remember { mutableStateOf<String?>(null) }
     // 用系统浏览器打开链接
     val open: (String) -> Unit = { url ->
         runCatching {
@@ -84,14 +93,21 @@ fun AboutPageContent(onOpenLicenses: () -> Unit) {
                 SettingRow(
                     title = "作者",
                     sub = "望霂",
-                    onClick = { open("https://space.bilibili.com/1204994206") }
+                    onClick = { showContactDialog = true }
                 )
             }
             item {
                 SettingRow(
-                    title = "原画",
-                    sub = "WY & lcl",
-                    onClick = { showArtDialog = true }
+                    title = "高级首席美术总监设计师",
+                    sub = "lcl",
+                    onClick = { open("https://space.bilibili.com/1148655874") }
+                )
+            }
+            item {
+                SettingRow(
+                    title = "一些图标",
+                    sub = "WY",
+                    onClick = { open("https://space.bilibili.com/3493078392375995") }
                 )
             }
             item {
@@ -145,43 +161,73 @@ fun AboutPageContent(onOpenLicenses: () -> Unit) {
                 )
             }
         }
-    if (showArtDialog) {
-        AppDialog(onDismiss = { showArtDialog = false }) { close ->
+
+    if (showContactDialog) {
+        CenterOptionDialog(
+            title = "联系作者",
+            options = listOf(
+                "bilibili" to "Bilibili",
+                "qq" to "QQ",
+                "wechat" to "微信"
+            ),
+            selected = null,
+            onPick = { key ->
+                when (key) {
+                    "bilibili" -> open("https://space.bilibili.com/1204994206")
+                    "qq" -> pendingQr = "qq"
+                    "wechat" -> pendingQr = "wechat"
+                }
+            },
+            onDismiss = {
+                showContactDialog = false
+                pendingQr?.let {
+                    qrDialog = it
+                    pendingQr = null
+                }
+            }
+        )
+    }
+
+    qrDialog?.let { which ->
+        val isQq = which == "qq"
+        val aspect = if (isQq) 1107f / 2007f else 968f / 1433f
+        AppDialog(onDismiss = { qrDialog = null }) { close ->
             Column(
                 modifier = Modifier
-                    .width(300.dp)
+                    .width(320.dp)
                     .clip(RoundedCornerShape(20.dp))
                     .background(SaltTheme.colors.popup)
-                    .padding(vertical = 16.dp)
+                    .padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    text = "负责了一些作画",
+                    text = if (isQq) "QQ" else "微信",
                     color = SaltTheme.colors.text,
                     fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 20.dp)
+                    fontWeight = FontWeight.SemiBold
                 )
-                Spacer(modifier = Modifier.height(8.dp))
-                listOf(
-                    "https://space.bilibili.com/3493078392375995" to "WY",
-                    "https://space.bilibili.com/1148655874" to "lcl"
-                ).forEach { (url, label) ->
-                    HoverRow(
-                        onClick = {
-                            open(url)
-                            close()
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 1.dp)
-                    ) {
-                        Text(
-                            text = label,
-                            color = SaltTheme.colors.text,
-                            fontSize = 15.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)
-                        )
-                    }
+                Spacer(modifier = Modifier.height(12.dp))
+                Image(
+                    painter = painterResource(if (isQq) "qq_qr.png" else "wechat_qr.png"),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .height(360.dp)
+                        .width((360f * aspect).dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .border(1.dp, SaltTheme.colors.stroke, RoundedCornerShape(12.dp))
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    DialogActionButton(
+                        text = "关闭",
+                        color = SaltTheme.colors.highlight,
+                        fontWeight = FontWeight.Medium,
+                        onClick = close
+                    )
                 }
             }
         }

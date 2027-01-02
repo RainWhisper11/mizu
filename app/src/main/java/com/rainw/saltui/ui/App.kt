@@ -1094,12 +1094,18 @@ fun App() {
                 navBackward = true
                 openedNeteaseSheet = null
             }
-            // 设置子页面按返回：许可详情回到许可列表，其它回到设置列表
+            // 设置子页面按返回：许可详情回到许可列表，其余回到设置列表；
+            // 开源许可列表是从关于页进入的，返回直接回关于页
             BackHandler(enabled = current == SaltPage.Settings && settingsSubPage != null) {
                 navBackward = true
-                settingsSubName = if (settingsSubName == SettingsSub.LicenseDetail.name) {
-                    SettingsSub.Licenses.name
-                } else null
+                when (settingsSubName) {
+                    SettingsSub.LicenseDetail.name -> settingsSubName = SettingsSub.Licenses.name
+                    SettingsSub.Licenses.name -> {
+                        settingsSubName = null
+                        pageName = SaltPage.About.name
+                    }
+                    else -> settingsSubName = null
+                }
             }
             // 艺术家页按返回：回到进入前的页面
             BackHandler(enabled = artistName != null) {
@@ -1234,9 +1240,16 @@ fun App() {
                     current == SaltPage.Settings && settingsSubPage != null -> {
                         {
                             navBackward = true
-                            settingsSubName = if (settingsSubName == SettingsSub.LicenseDetail.name) {
-                                SettingsSub.Licenses.name
-                            } else null
+                            when (settingsSubName) {
+                                SettingsSub.LicenseDetail.name ->
+                                    settingsSubName = SettingsSub.Licenses.name
+                                // 开源许可列表从关于页进入，返回回关于页
+                                SettingsSub.Licenses.name -> {
+                                    settingsSubName = null
+                                    pageName = SaltPage.About.name
+                                }
+                                else -> settingsSubName = null
+                            }
                         }
                     }
                     current == SaltPage.Interconnect &&
@@ -1516,12 +1529,43 @@ fun App() {
                         }
                     ),
                     // 侧栏切页不做任何过渡动画，直接切换页面；
-                    // 但设置页内部的子页面（列表 ↔ 子页、子页之间）仍保留左右位移动画
+                    // 页面内的子页面（设置子页、歌单详情/网易云歌单、艺术家页、评论/匹配失败页、
+                    // 互联子路由）进入与返回都保留左右位移动画
                     transitionSpec = {
-                        val subPageSwitch = initialState.page == SaltPage.Settings &&
-                            targetState.page == SaltPage.Settings &&
-                            initialState.settingsSub != targetState.settingsSub
-                        if (!subPageSwitch) {
+                        val samePage = initialState.page == targetState.page
+                        val routeChanged = initialState.playlistId != targetState.playlistId ||
+                            initialState.neteaseSheetId != targetState.neteaseSheetId ||
+                            initialState.settingsSub != targetState.settingsSub ||
+                            initialState.artist != targetState.artist ||
+                            initialState.matchFailed != targetState.matchFailed ||
+                            initialState.comment != targetState.comment ||
+                            initialState.interconnectRoute != targetState.interconnectRoute
+                        val targetHasSubPage = targetState.playlistId != null ||
+                            targetState.neteaseSheetId != null ||
+                            targetState.settingsSub != null ||
+                            targetState.artist != null ||
+                            targetState.matchFailed ||
+                            targetState.comment ||
+                            targetState.interconnectRoute != InterconnectRoute.Home.name
+                        // 同页子路由切换：进入子页或按返回退出都做动画；
+                        // 停在子页时点侧栏回根页（非返回操作）直接切换，不做动画
+                        val samePageSubSwitch = samePage && routeChanged &&
+                            (targetHasSubPage || targetState.backward)
+                        // 从其它页面直接进入设置子页（如关于页 → 开源许可）或互联子路由（扫码直达远程页）
+                        val enterSubPage = !samePage && when (targetState.page) {
+                            SaltPage.Settings -> targetState.settingsSub != null
+                            SaltPage.Interconnect ->
+                                targetState.interconnectRoute != InterconnectRoute.Home.name
+                            else -> false
+                        }
+                        val licensesBackToAbout = initialState.page == SaltPage.Settings &&
+                            initialState.settingsSub == SettingsSub.Licenses.name &&
+                            targetState.page == SaltPage.About
+                        // 从其它页面按返回回到媒体库列表时保留位移动画（侧栏切页仍直接切换）
+                        val backToLibrary = targetState.page == SaltPage.Library &&
+                            initialState.page != SaltPage.Library &&
+                            targetState.backward
+                        if (!samePageSubSwitch && !enterSubPage && !licensesBackToAbout && !backToLibrary) {
                             EnterTransition.None togetherWith ExitTransition.None
                         } else {
                             // 与旧版整页切换一致：前进时新页从右滑入、旧页向左让开，返回反过来
