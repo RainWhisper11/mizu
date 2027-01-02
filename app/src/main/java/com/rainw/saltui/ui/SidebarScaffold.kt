@@ -479,8 +479,10 @@ private fun TopBar(
         AnimatedContent(
             targetState = contentState,
             modifier = Modifier.weight(1f),
-            // 安卓端顶栏标题切换也不做淡入淡出/位移动画
-            transitionSpec = { EnterTransition.None togetherWith ExitTransition.None },
+            // 标题与右侧按键原地淡入淡出，不做上下/左右位移
+            transitionSpec = {
+                fadeIn(tween(160)) togetherWith fadeOut(tween(100))
+            },
             label = "topBarContent"
         ) { state ->
             Row(

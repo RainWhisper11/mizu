@@ -272,6 +272,7 @@ private data class InputDialogState(
     val initial: String = "",
     val description: String? = null,
     val confirmText: String = "确定",
+    val allowBlank: Boolean = false,
     val onConfirm: (String) -> Unit
 )
 
@@ -1477,6 +1478,7 @@ fun DesktopApp(
                                         hint = "请输入签名",
                                         description = "在侧栏下方显示自定义文本",
                                         initial = settings.signature,
+                                        allowBlank = true,
                                         onConfirm = { settings.updateSignature(it) }
                                     )
                                 },
@@ -1878,6 +1880,7 @@ fun DesktopApp(
                     initial = dialog.initial,
                     description = dialog.description,
                     confirmText = dialog.confirmText,
+                    allowBlank = dialog.allowBlank,
                     onDismiss = {
                         inputDialog = null
                         pendingAddSongs = null

@@ -1626,6 +1626,8 @@ fun TextInputDialog(
     initial: String = "",
     description: String? = null,
     confirmText: String = "确定",
+    // true 时允许留空确认（例如清空签名）
+    allowBlank: Boolean = false,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
@@ -1673,9 +1675,19 @@ fun TextInputDialog(
             Spacer(modifier = Modifier.width(6.dp))
             DialogActionButton(
                 text = confirmText,
-                color = if (value.isBlank()) SaltTheme.colors.subText else SaltTheme.colors.highlight,
+                color = if (allowBlank || value.isNotBlank()) {
+                    SaltTheme.colors.highlight
+                } else {
+                    SaltTheme.colors.subText
+                },
                 fontWeight = FontWeight.Medium,
-                onClick = { if (value.isNotBlank()) onConfirm(value.trim()) }
+                onClick = {
+                    if (allowBlank) {
+                        onConfirm(if (value.isBlank()) "" else value.trim())
+                    } else if (value.isNotBlank()) {
+                        onConfirm(value.trim())
+                    }
+                }
             )
         }
     }

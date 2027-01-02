@@ -22,6 +22,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
@@ -69,6 +70,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -186,6 +188,16 @@ private data class PageState(
     val interconnectRoute: String = InterconnectRoute.Home.name,
     val interconnectPeer: BoundPeer? = null
 )
+
+/** 当前状态是否停在某个页面内部子页/浮层上 */
+private fun PageState.hasSubPage(): Boolean =
+    playlistId != null ||
+        neteaseSheetId != null ||
+        settingsSub != null ||
+        artist != null ||
+        matchFailed ||
+        comment ||
+        interconnectRoute != InterconnectRoute.Home.name
 
 /** 歌曲操作菜单的来源：列表 / 底栏横三点 / 播放页横三点 */
 private enum class ActionSource { List, BottomBar, Player }
@@ -1188,6 +1200,9 @@ fun App() {
                 interconnectRouteName = InterconnectRoute.Home.name
                 pageName = pageId
             }
+            // 平板（≥600dp，侧栏常驻）沿用 Windows 侧栏切页的上下微移距离
+            val isWideLayout = LocalConfiguration.current.screenWidthDp >= 600
+            val sidebarShiftPx = with(LocalDensity.current) { 24.dp.roundToPx() }
 
             SidebarScaffold(
                 title = when {
@@ -1528,9 +1543,10 @@ fun App() {
                             interconnect.linkState == LinkState.Connected
                         }
                     ),
-                    // 侧栏切页不做任何过渡动画，直接切换页面；
-                    // 页面内的子页面（设置子页、歌单详情/网易云歌单、艺术家页、评论/匹配失败页、
-                    // 互联子路由）进入与返回都保留左右位移动画
+                    // 侧栏切页：手机恢复整页左右滑入；平板常驻侧栏（与 Windows 相同布局）
+                    // 在根页面之间切换时沿用 Windows 侧栏切页的上下微移 + 淡入淡出。
+                    // 页面内子页面（设置子页、歌单详情/网易云歌单、艺术家页、评论/匹配失败页、
+                    // 互联子路由）进入与返回仍用左右位移动画
                     transitionSpec = {
                         val samePage = initialState.page == targetState.page
                         val routeChanged = initialState.playlistId != targetState.playlistId ||
@@ -1540,15 +1556,8 @@ fun App() {
                             initialState.matchFailed != targetState.matchFailed ||
                             initialState.comment != targetState.comment ||
                             initialState.interconnectRoute != targetState.interconnectRoute
-                        val targetHasSubPage = targetState.playlistId != null ||
-                            targetState.neteaseSheetId != null ||
-                            targetState.settingsSub != null ||
-                            targetState.artist != null ||
-                            targetState.matchFailed ||
-                            targetState.comment ||
-                            targetState.interconnectRoute != InterconnectRoute.Home.name
-                        // 同页子路由切换：进入子页或按返回退出都做动画；
-                        // 停在子页时点侧栏回根页（非返回操作）直接切换，不做动画
+                        val targetHasSubPage = targetState.hasSubPage()
+                        // 同页子路由切换：进入子页或按返回退出都做位移动画
                         val samePageSubSwitch = samePage && routeChanged &&
                             (targetHasSubPage || targetState.backward)
                         // 从其它页面直接进入设置子页（如关于页 → 开源许可）或互联子路由（扫码直达远程页）
@@ -1561,30 +1570,62 @@ fun App() {
                         val licensesBackToAbout = initialState.page == SaltPage.Settings &&
                             initialState.settingsSub == SettingsSub.Licenses.name &&
                             targetState.page == SaltPage.About
-                        // 从其它页面按返回回到媒体库列表时保留位移动画（侧栏切页仍直接切换）
+                        // 从其它页面按返回回到媒体库列表
                         val backToLibrary = targetState.page == SaltPage.Library &&
                             initialState.page != SaltPage.Library &&
                             targetState.backward
-                        if (!samePageSubSwitch && !enterSubPage && !licensesBackToAbout && !backToLibrary) {
-                            EnterTransition.None togetherWith ExitTransition.None
-                        } else {
-                            // 与旧版整页切换一致：前进时新页从右滑入、旧页向左让开，返回反过来
-                            val dir = if (targetState.backward) -1 else 1
-                            (
-                                slideInHorizontally(
-                                    animationSpec = tween(
-                                        durationMillis = 320,
-                                        easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                        val horizontalSwitch = samePageSubSwitch || enterSubPage ||
+                            licensesBackToAbout || backToLibrary
+                        val pageSwitch = !samePage && !horizontalSwitch
+                        // 平板常驻侧栏根页面切换：只在两边都不在子页/浮层时使用上下微移动画
+                        val padSidebarSwitch = pageSwitch && isWideLayout &&
+                            !initialState.hasSubPage() && !targetHasSubPage
+                        when {
+                            padSidebarSwitch -> {
+                                val from = SaltPage.entries.indexOf(initialState.page)
+                                val to = SaltPage.entries.indexOf(targetState.page)
+                                val sign = if (to > from) 1 else -1
+                                (
+                                    slideInVertically(
+                                        animationSpec = tween(
+                                            durationMillis = 190,
+                                            delayMillis = 45,
+                                            easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                                        )
+                                    ) { sign * sidebarShiftPx } +
+                                        fadeIn(
+                                            tween(durationMillis = 150, delayMillis = 45)
+                                        )
+                                    ) togetherWith (
+                                    slideOutVertically(
+                                        animationSpec = tween(
+                                            durationMillis = 120,
+                                            easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                                        )
+                                    ) { -sign * sidebarShiftPx } +
+                                        fadeOut(tween(durationMillis = 80))
                                     )
-                                ) { dir * it } + fadeIn(tween(220))
-                            ) togetherWith (
-                                slideOutHorizontally(
-                                    animationSpec = tween(
-                                        durationMillis = 320,
-                                        easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
-                                    )
-                                ) { -dir * it } + fadeOut(tween(220))
-                            )
+                            }
+                            horizontalSwitch || pageSwitch -> {
+                                // 与旧版整页切换一致：前进时新页从右滑入、旧页向左让开，返回反过来
+                                val dir = if (targetState.backward) -1 else 1
+                                (
+                                    slideInHorizontally(
+                                        animationSpec = tween(
+                                            durationMillis = 320,
+                                            easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                                        )
+                                    ) { dir * it } + fadeIn(tween(220))
+                                ) togetherWith (
+                                    slideOutHorizontally(
+                                        animationSpec = tween(
+                                            durationMillis = 320,
+                                            easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                                        )
+                                    ) { -dir * it } + fadeOut(tween(220))
+                                )
+                            }
+                            else -> EnterTransition.None togetherWith ExitTransition.None
                         }
                     },
                     label = "pageSwitch"
